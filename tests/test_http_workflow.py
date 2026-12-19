@@ -80,7 +80,13 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 201, result)
         draft_token = result["token"]
         boundary = "----codex-test-boundary"
-        pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF"
+        from pypdf import PdfWriter
+        import io
+        writer = PdfWriter()
+        writer.add_blank_page(595, 842)
+        pdf_buffer = io.BytesIO()
+        writer.write(pdf_buffer)
+        pdf = pdf_buffer.getvalue()
         multipart = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"notes.pdf\"\r\n"
                      "Content-Type: application/pdf\r\n\r\n").encode() + pdf + f"\r\n--{boundary}--\r\n".encode()
         status, result = self.call("POST", "/api/public/shops/north-copy/documents", raw=multipart,
@@ -92,6 +98,21 @@ class HttpWorkflowTests(unittest.TestCase):
                                      headers={"X-Order-Draft": draft_token})
         self.assertEqual(status, 200, restored)
         self.assertEqual(restored["documents"][0]["original_name"], "notes.pdf")
+        preview_path = f"/api/public/shops/north-copy/documents/{restored['documents'][0]['id']}/preview"
+        status, image = self.call("GET", preview_path, headers={"X-Order-Draft": draft_token})
+        self.assertEqual(status, 200)
+        self.assertTrue(image.startswith(b"\x89PNG"))
+        status, _ = self.call("GET", preview_path, headers={"X-Order-Draft": "wrong"})
+        self.assertEqual(status, 401)
+        old_id = restored["documents"][0]["id"]
+        replace_path = f"/api/public/shops/north-copy/documents/{old_id}/replace"
+        status, _ = self.call("POST", replace_path, raw=b"invalid", content_type=f"multipart/form-data; boundary={boundary}", headers={"X-Order-Draft": draft_token})
+        self.assertEqual(status, 400)
+        status, intact = self.call("GET", "/api/public/shops/north-copy/documents", headers={"X-Order-Draft": draft_token})
+        self.assertEqual(intact["documents"][0]["id"], old_id)
+        status, replaced = self.call("POST", replace_path, raw=multipart, content_type=f"multipart/form-data; boundary={boundary}", headers={"X-Order-Draft": draft_token})
+        self.assertEqual(status, 200, replaced)
+        self.assertNotEqual(replaced["document"]["id"], old_id)
         status, denied_restore = self.call("GET", "/api/public/shops/north-copy/documents",
                                            headers={"X-Order-Draft": "invalid-draft-token"})
         self.assertEqual(status, 404, denied_restore)

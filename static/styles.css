@@ -677,3 +677,15 @@ tbody tr[data-open-order]:focus-visible { background: var(--surface-soft); }
   *::before,
   *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }
+
+.preview-modal { width: min(1000px, 100%); }
+.preview-tools { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+.preview-tools select { min-height: 44px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 8px; }
+.preview-stage { overflow: auto; max-height: 60vh; min-height: 200px; padding: 16px; background: var(--surface-soft); border-radius: 12px; }
+.preview-stage img { display: block; max-width: none; box-shadow: var(--shadow-float); background: white; }
+@media (prefers-reduced-motion: no-preference) { .file-card { animation: appear 160ms ease-out; } @keyframes appear { from { opacity: .4; transform: translateY(4px); } to { opacity: 1; transform: none; } } }
+
+.quote-details { border-bottom: 1px dashed var(--line); padding-bottom: 8px; }
+.quote-details p { margin: 12px 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.quote-details span, .quote-details strong { display: block; }
+.quote-details span { color: var(--muted); }

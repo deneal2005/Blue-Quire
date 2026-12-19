@@ -175,7 +175,7 @@ function customerAside(checkoutAction = "") {
       <div class="summary-total"><span>Estimated total</span><span>—</span></div>
       <p class="micro">${state.documents.length ? "Price unavailable" : "Upload a file to see your price."}</p>`;
   const action = checkoutAction || `<button class="btn accent full" type="button" data-go-checkout ${!state.documents.length || !breakdown || !shop.available ? "disabled" : ""}>Review order ${icon("arrow")}</button>`;
-  return `<aside class="customer-aside"><section class="surface sticky-summary"><h2 class="summary-title">${icon("receipt")}Order summary</h2>${total}${action}</section>
+  return `<aside class="customer-aside"><section class="surface sticky-summary"><h2 class="summary-title">${icon("receipt")}Order summary</h2>${breakdown ? `<div class="quote-details">${breakdown.items.map(item => `<p><strong>${esc(item.name)}</strong><span>${item.pages ?? "Unconfirmed"} pages · ${item.pages_per_sheet || 1} per side · ${item.copies} ${item.copies === 1 ? "copy" : "copies"}</span><span>${item.physical_sheets ?? "—"} sheets · ${esc(item.paper_size)} · ${item.color === "bw" ? "Black & white" : "Color"} · ${item.sides === "double" ? "Double-sided" : "Single-sided"}</span></p>`).join("")}</div>` : ""}${total}${action}</section>
     <section class="surface panel"><h2 class="summary-title">${icon("shop")}Shop details</h2>
       ${profile.address ? `<div class="info-line">${icon("pin")}${esc(profile.address)}</div>` : ""}
       ${profile.phone ? `<div class="info-line"><a href="tel:${esc(profile.phone)}">${esc(profile.phone)}</a></div>` : ""}
@@ -247,57 +247,34 @@ async function restoreDraft() {
   }
 }
 
-function uploadFiles(files) {
+async function uploadFiles(files) {
   const chosen = Array.from(files || []);
   if (!chosen.length || state.uploadXhr) return;
-  if (chosen.some((file) => file.size > state.shop.max_file_bytes)) {
-    toast(`Each file must be at most ${sizeLabel(state.shop.max_file_bytes)}.`, "error");
-    return;
-  }
-  if (state.documents.length + chosen.length > state.shop.max_files) {
-    toast(`This shop accepts up to ${state.shop.max_files} documents per order.`, "error");
-    return;
-  }
-  document.querySelector("[data-go-checkout]").disabled = true;
-  const browse = document.querySelector("[data-browse]");
-  browse.disabled = true;
-  browse.textContent = "Preparing upload…";
-  document.querySelectorAll(".file-card").forEach(card => { card.inert = true; });
+  if (chosen.some(file => file.size > state.shop.max_file_bytes)) return toast(`Each file must be at most ${sizeLabel(state.shop.max_file_bytes)}.`, "error");
+  if (state.documents.length + chosen.length > state.shop.max_files) return toast(`This shop accepts up to ${state.shop.max_files} documents per order.`, "error");
   state.uploadXhr = new XMLHttpRequest();
-  void ensureDraft().then(() => new Promise((resolve, reject) => {
-    const form = new FormData();
-    chosen.forEach((file) => form.append("files", file, file.name));
-    const xhr = state.uploadXhr;
-    const uploadZone = document.querySelector(".upload-zone");
-    if (uploadZone) uploadZone.innerHTML = `<span class="upload-icon">${icon("upload")}</span><h3>Uploading documents</h3><p>Keep this page open while files are checked.</p><progress class="upload-progress" max="100" value="0" aria-label="Upload progress"></progress><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
-    xhr.open("POST", `/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`);
-    xhr.setRequestHeader("X-Order-Draft", state.draftToken);
-    xhr.upload.onprogress = (event) => {
-      const progress = document.querySelector(".upload-progress");
-      if (progress && event.lengthComputable) progress.value = Math.round((event.loaded / event.total) * 100);
-    };
-    xhr.onload = () => {
-      let response;
-      try { response = JSON.parse(xhr.responseText); } catch { response = {}; }
-      if (xhr.status < 200 || xhr.status >= 300) reject(new Error(response?.error?.message || "Upload failed."));
-      else resolve(response);
-    };
-    xhr.onerror = () => { state.uploadXhr = null; reject(new Error("Upload interrupted. Check your connection and try again.")); };
-    xhr.onabort = () => { state.uploadXhr = null; reject(new Error("Upload cancelled.")); };
-    document.querySelector("[data-cancel-upload]")?.addEventListener("click", () => xhr.abort());
-    xhr.send(form);
-  })).then(async (result) => {
-    state.documents.push(...result.documents.map((doc, index) => ({
-      ...doc, localPreviewUrl: URL.createObjectURL(chosen[index]),
-    })));
-    await refreshQuote();
-    state.uploadXhr = null;
-    renderCustomerOrder();
-  }).catch((error) => {
-    state.uploadXhr = null;
-    if (error.message !== "Upload cancelled.") toast(error.message, "error");
-    renderCustomerOrder();
-  });
+  document.querySelector('[data-go-checkout]').disabled = true;
+  document.querySelectorAll('.file-card').forEach(card => { card.inert = true; });
+  try {
+    await ensureDraft();
+    for (const [index, file] of chosen.entries()) {
+      const xhr = state.uploadXhr = new XMLHttpRequest();
+      document.querySelector('.upload-zone').innerHTML = `<span class="upload-icon">${icon('upload')}</span><h3>Uploading ${index + 1} of ${chosen.length}</h3><p>${esc(file.name)}</p><progress class="upload-progress" max="100" value="0" aria-label="Upload progress"></progress><button class="btn secondary small" data-cancel-upload>Cancel upload</button>`;
+      const result = await new Promise((resolve, reject) => {
+        const data = new FormData(); data.append('files', file, file.name);
+        xhr.open('POST', `/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`);
+        xhr.setRequestHeader('X-Order-Draft', state.draftToken);
+        xhr.upload.onprogress = event => { if (event.lengthComputable) document.querySelector('.upload-progress').value = event.loaded * 100 / event.total; };
+        xhr.onload = () => { let result; try { result = JSON.parse(xhr.responseText); } catch { result = {}; } if (xhr.status >= 200 && xhr.status < 300) resolve(result); else reject(new Error(result.error?.message || 'Upload failed.')); };
+        xhr.onerror = () => reject(new Error('Upload interrupted. Check your connection and try again.'));
+        xhr.onabort = () => reject(new Error('Upload cancelled. Files already uploaded are kept.'));
+        document.querySelector('[data-cancel-upload]').onclick = () => xhr.abort();
+        xhr.send(data);
+      });
+      state.documents.push(...result.documents);
+    }
+  } catch(error) { toast(error.message, 'error'); }
+  finally { await refreshQuote(); state.uploadXhr = null; renderCustomerOrder(); }
 }
 
 async function refreshQuote() {
@@ -330,12 +307,14 @@ function renderDocumentCard(doc) {
       <div class="field"><label for="color-${esc(doc.id)}">Color</label><select id="color-${esc(doc.id)}" data-doc-setting="color" data-doc-id="${esc(doc.id)}"><option value="bw" ${settings.color === "bw" ? "selected" : ""}>Black & white</option><option value="color" ${settings.color === "color" ? "selected" : ""}>Color</option></select></div>
       <div class="field"><label for="sides-${esc(doc.id)}">Sides</label><select id="sides-${esc(doc.id)}" data-doc-setting="sides" data-doc-id="${esc(doc.id)}"><option value="single" ${settings.sides === "single" ? "selected" : ""}>Single side</option><option value="double" ${settings.sides === "double" ? "selected" : ""}>Double side</option></select></div>
       <div class="field"><label for="paper-${esc(doc.id)}">Paper</label><select id="paper-${esc(doc.id)}" data-doc-setting="paper_size" data-doc-id="${esc(doc.id)}">${paperOptions}</select></div>
+      <div class="field"><label for="nup-${esc(doc.id)}">Pages per sheet</label><select id="nup-${esc(doc.id)}" data-doc-setting="pages_per_sheet" data-doc-id="${esc(doc.id)}">${[1,2,4].map(n => `<option value="${n}" ${(settings.pages_per_sheet || 1) === n ? "selected" : ""}>${n} page${n === 1 ? "" : "s"} per side</option>`).join("")}</select></div>
+      ${["margin_mm", "gap_mm"].map((key,i) => `<div class="field"><label for="${key}-${esc(doc.id)}">${i ? "Page spacing" : "Paper margin"} (mm)</label><input type="number" min="0" max="20" step="1" id="${key}-${esc(doc.id)}" data-doc-setting="${key}" data-doc-id="${esc(doc.id)}" value="${esc(settings[key] ?? (i ? 4 : 6))}"></div>`).join("")}
       <div class="field"><label for="copies-${esc(doc.id)}">Copies</label><input id="copies-${esc(doc.id)}" data-doc-setting="copies" data-doc-id="${esc(doc.id)}" type="number" min="1" max="20" value="${esc(settings.copies || 1)}"></div>
       <div class="field"><label for="pages-${esc(doc.id)}">Pages</label><input id="pages-${esc(doc.id)}" data-doc-setting="page_selection" data-doc-id="${esc(doc.id)}" value="${esc(settings.page_selection || "all")}" placeholder="all or 1-5, 8" ${doc.page_count ? `maxlength="${doc.page_count * 8}"` : ""}></div>
       <div class="field"><label for="orientation-${esc(doc.id)}">Orientation</label><select id="orientation-${esc(doc.id)}" data-doc-setting="orientation" data-doc-id="${esc(doc.id)}"><option value="auto" ${settings.orientation === "auto" ? "selected" : ""}>Auto</option><option value="portrait" ${settings.orientation === "portrait" ? "selected" : ""}>Portrait</option><option value="landscape" ${settings.orientation === "landscape" ? "selected" : ""}>Landscape</option></select></div>
     </div>
     ${addOns ? `<div class="file-extras">${addOns}</div>` : ""}
-    <div class="file-footer"><span class="micro">${line?.needs_review ? "Price after shop review" : line ? `${line.print_units} print units` : "Set options for this file"}</span><div class="detail-actions">${doc.localPreviewUrl ? `<button class="btn secondary small" type="button" data-preview-upload="${esc(doc.id)}">Preview</button>` : ""}<span class="file-line-price">${line?.needs_review ? "To confirm" : line ? money(line.total_paise) : "—"}</span></div></div></article>`;
+    <div class="file-footer"><span class="micro">${line?.needs_review ? "Price after shop review" : line ? `${line.physical_sheets} sheet${line.physical_sheets === 1 ? "" : "s"} · ${settings.copies || 1} ${(settings.copies || 1) === 1 ? "copy" : "copies"} included` : "Set options for this file"}</span><div class="detail-actions"><button class="btn subtle small" type="button" data-replace-doc="${esc(doc.id)}">Replace file</button><button class="btn secondary small" type="button" data-preview-upload="${esc(doc.id)}">Preview print layout</button><span class="file-line-price">${line?.needs_review ? "To confirm" : line ? money(line.total_paise) : "—"}</span></div></div></article>`;
 }
 
 function renderCustomerOrder() {
@@ -372,7 +351,7 @@ function bindCustomerUpload() {
   zone.addEventListener("dragleave", () => zone.classList.remove("dragging"));
   zone.addEventListener("drop", (event) => { event.preventDefault(); zone.classList.remove("dragging"); uploadFiles(event.dataTransfer.files); });
   document.querySelectorAll("[data-doc-setting]").forEach((input) => {
-    input.addEventListener("change", () => saveDocumentSetting(input.dataset.docId, input.dataset.docSetting, input.type === "number" ? Number(input.value) : input.value));
+    input.addEventListener("change", () => saveDocumentSetting(input.dataset.docId, input.dataset.docSetting, ["copies", "pages_per_sheet", "margin_mm", "gap_mm"].includes(input.dataset.docSetting) ? Number(input.value) : input.value));
   });
   document.querySelectorAll("[data-doc-addon]").forEach((input) => input.addEventListener("change", () => {
     const doc = state.documents.find((entry) => entry.id === input.dataset.docId);
@@ -380,6 +359,24 @@ function bindCustomerUpload() {
     input.checked ? addOns.add(input.dataset.docAddon) : addOns.delete(input.dataset.docAddon);
     void saveDocumentSetting(doc.id, "add_ons", [...addOns]);
   }));
+  document.querySelectorAll('[data-replace-doc]').forEach(button => button.onclick = () => {
+    const input = document.createElement('input'); input.type = 'file'; input.accept = state.shop.formats.map(format => '.' + format).join(',');
+    input.onchange = async () => {
+      const file = input.files[0]; if (!file) return;
+      if (file.size > state.shop.max_file_bytes) return toast(`Each file must be at most ${sizeLabel(state.shop.max_file_bytes)}.`, 'error');
+      const main = document.querySelector('.customer-main'); main.inert = true; main.setAttribute('aria-busy', 'true');
+      button.textContent = 'Replacing…';
+      try {
+        const form = new FormData(); form.append('files', file, file.name);
+        const response = await fetch(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(button.dataset.replaceDoc)}/replace`, {method: 'POST', headers: {'X-Order-Draft': state.draftToken}, body: form});
+        const result = await response.json(); if (!response.ok) throw new Error(result.error?.message || 'Replacement failed.');
+        state.documents = state.documents.map(doc => doc.id === button.dataset.replaceDoc ? result.document : doc);
+        await refreshQuote(); toast('File replaced. Review the new print settings.', 'success');
+      } catch(error) { toast(error.message, 'error'); }
+      finally { renderCustomerOrder(); }
+    };
+    input.click();
+  });
   document.querySelectorAll("[data-remove-doc]").forEach((button) => button.addEventListener("click", () => void removeDocument(button.dataset.removeDoc)));
   document.querySelectorAll("[data-preview-upload]").forEach((button) => button.addEventListener("click", () => openUploadedPreview(button.dataset.previewUpload)));
   document.querySelector("[data-go-checkout]")?.addEventListener("click", () => {
@@ -427,13 +424,54 @@ async function removeDocument(id) {
   } catch (error) { toast(error.message, "error"); }
 }
 
-function openUploadedPreview(id) {
-  const doc = state.documents.find((item) => item.id === id);
-  if (!doc?.localPreviewUrl) return;
-  const preview = doc.mime_type === "application/pdf"
-    ? `<iframe class="document-preview" title="Preview ${esc(doc.original_name)}" src="${esc(doc.localPreviewUrl)}"></iframe>`
-    : `<img class="image-preview" src="${esc(doc.localPreviewUrl)}" alt="Preview of ${esc(doc.original_name)}">`;
-  showModal(`Preview ${doc.original_name}`, preview);
+async function openUploadedPreview(id) {
+  const doc = state.documents.find(item => item.id === id);
+  if (!doc) return;
+  const settings = doc.settings;
+  const line = state.quote?.items.find(item => item.document_id === id);
+  showModal(`Print preview · ${doc.original_name}`, `<p class="micro">${settings.color === "bw" ? "Black & white" : "Color"} · ${esc(settings.paper_size)} · ${settings.pages_per_sheet || 1} page(s) per side · ${settings.copies} ${settings.copies === 1 ? "copy" : "copies"}. ${settings.sides === "double" ? "Two preview sides make one physical sheet." : "Each preview side is one physical sheet."}</p><div class="preview-tools">${[["pages_per_sheet", "Pages per side", [[1,"1"],[2,"2"],[4,"4"]]], ["color", "Color", [["bw","Black & white"],["color","Color"]]], ["orientation", "Orientation", [["auto","Auto"],["portrait","Portrait"],["landscape","Landscape"]]]].map(([key,label,options]) => `<label>${label} <select data-preview-setting="${key}">${options.map(([value,text]) => `<option value="${value}" ${String(settings[key] ?? (key === "pages_per_sheet" ? 1 : "auto")) === String(value) ? "selected" : ""}>${text}</option>`).join("")}</select></label>`).join("")}</div><div class="preview-tools"><button class="btn secondary small" data-prev>Previous</button><span role="status" data-preview-position></span><button class="btn secondary small" data-next>Next</button><label>Zoom <select data-zoom aria-label="Preview zoom"><option value="100">Fit</option><option value="125">125%</option><option value="150">150%</option><option value="200">200%</option></select></label></div><div class="preview-stage" aria-busy="true"><p role="status">Preparing your print layout…</p></div><p class="micro">${line?.physical_sheets ?? "—"} physical sheets, including copies. Preview uses the same PDF as the shop download. Printer color and printable margins may vary.</p>`);
+  const modal = state.modal;
+  modal.querySelector('.modal').classList.add('preview-modal');
+  modal.querySelectorAll('[data-preview-setting]').forEach(select => select.onchange = async () => {
+    const key = select.dataset.previewSetting, value = key === 'pages_per_sheet' ? Number(select.value) : select.value;
+    closeModal();
+    await saveDocumentSetting(id, key, value);
+    await openUploadedPreview(id);
+  });
+  let page = 1, total = line?.printed_sides || 1, url = null, controller;
+  const stage = modal.querySelector('.preview-stage');
+  modal.cleanup = () => { controller?.abort(); if (url) URL.revokeObjectURL(url); };
+  const render = async () => {
+    controller?.abort(); controller = new AbortController();
+    stage.setAttribute('aria-busy', 'true');
+    stage.innerHTML = '<p role="status">Preparing your print layout…</p>';
+    modal.querySelector('[data-prev]').disabled = true;
+    modal.querySelector('[data-next]').disabled = true;
+    try {
+      const response = await fetch(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/preview?page=${page}`, { headers: { 'X-Order-Draft': state.draftToken }, signal: controller.signal });
+      if (!response.ok) { const result = await response.json(); throw new Error(result.error?.message || 'Preview unavailable.'); }
+      total = Number(response.headers.get('X-Preview-Pages'));
+      const blob = await response.blob();
+      if (!modal.isConnected) return;
+      if (url) URL.revokeObjectURL(url);
+      url = URL.createObjectURL(blob);
+      stage.innerHTML = `<img alt="Printed side ${page} of ${total}" src="${url}">`;
+      stage.querySelector('img').style.width = `${modal.querySelector('[data-zoom]').value}%`;
+    } catch(error) {
+      if (error.name === 'AbortError') return;
+      stage.innerHTML = `<div role="alert">${esc(error.message)} <button class="btn secondary small" data-retry-preview>Retry</button></div>`;
+      stage.querySelector('[data-retry-preview]').onclick = render;
+    } finally {
+      stage.setAttribute('aria-busy', 'false');
+      modal.querySelector('[data-preview-position]').textContent = `Side ${page} of ${total}`;
+      modal.querySelector('[data-prev]').disabled = page <= 1;
+      modal.querySelector('[data-next]').disabled = page >= total;
+    }
+  };
+  modal.querySelector('[data-prev]').onclick = () => { page--; void render(); };
+  modal.querySelector('[data-next]').onclick = () => { page++; void render(); };
+  modal.querySelector('[data-zoom]').onchange = event => { const img = stage.querySelector('img'); if (img) img.style.width = `${event.target.value}%`; };
+  await render();
 }
 
 async function renderCheckout() {
@@ -445,7 +483,7 @@ async function renderCheckout() {
   ].filter(Boolean).join("");
   const placeButton = `<button class="btn accent full" type="button" data-place-order ${!quote.needs_review && !paymentMethods ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
   const content = `<div class="customer-main"><div class="customer-content"><section class="surface panel"><div class="panel-head"><div><h2>Order details</h2></div></div>
-      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
+      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side · ${item.pages_per_sheet || 1} per side · ${item.physical_sheets ?? "—"} sheets</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
       <div class="ticket-divider"></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="For order updates"></div></div>
       <div class="field spaced"><span class="field-label">${quote.needs_review ? "Before payment" : "Payment method"}</span>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</div>
       <div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div>
@@ -847,9 +885,9 @@ async function loadOrderDetail(orderId) {
   const order = result.order;
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
-    const opts = `${pretty(settings.color)}, ${pretty(settings.sides)}, ${esc(settings.paper_size)}, ${settings.copies} copy${settings.copies === 1 ? "" : "ies"}, ${esc(settings.page_selection || "all pages")}`;
+    const opts = `${pretty(settings.color)}, ${pretty(settings.sides)}, ${esc(settings.paper_size)}, ${settings.copies} copy${settings.copies === 1 ? "" : "ies"}, ${esc(settings.page_selection || "all pages")}, ${settings.pages_per_sheet || 1} per side`;
     return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small></div>
-      <button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">Download</button></div>`;
+      <button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview print layout</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">Print-ready PDF</button><button class="btn subtle small" data-doc-original="${esc(doc.id)}">Original file</button></div>`;
   }).join("");
   const pageReview = order.status === "payment_verification" ? `<section class="surface detail-section"><h2>Verify pages and confirm the price</h2><p class="micro">Enter the page count you checked. The server will recalculate the order total and notify the customer before payment.</p>
     <form class="settings-form" data-page-review>${order.documents.filter((doc) => doc.needs_review).map((doc) => `<label class="field"><span>${esc(doc.original_name)}, verify page count</span><input data-review-pages="${esc(doc.id)}" type="number" min="1" max="${state.settings?.general?.max_pages || 5000}" required></label>`).join("")}
@@ -881,6 +919,7 @@ async function loadOrderDetail(orderId) {
   document.querySelector("[data-refresh-order]")?.addEventListener("click", () => void loadOrderDetail(orderId));
   document.querySelector("[data-counter-paid]")?.addEventListener("click", () => void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", {}, "Counter payment recorded."));
   document.querySelectorAll("[data-doc-preview]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docPreview, true)));
+  document.querySelectorAll('[data-doc-original]').forEach(button => button.addEventListener('click', () => void openAdminDocument(orderId, button.dataset.docOriginal, false, true)));
   document.querySelectorAll("[data-doc-download]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docDownload, false)));
   document.querySelectorAll("[data-create-print]").forEach((button) => button.addEventListener("click", () => void createPrintJobs(orderId, button.dataset.createPrint, button.dataset.confirmReprint === "true")));
   document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualStart}/state`, "POST", { status: "printing" }, "Print marked as started.")));
@@ -947,25 +986,25 @@ async function resolvePrintJob(jobId, result) {
   catch (error) { toast(error.message, "error"); }
 }
 
-async function openAdminDocument(orderId, documentId, preview) {
+async function openAdminDocument(orderId, documentId, preview, original = false) {
   try {
-    const response = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(documentId)}/download`, {
+    const response = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(documentId)}/${original ? "original" : "download"}`, {
       credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store",
     });
     if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || "Document could not be opened."); }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
     if (!preview) {
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = "print-document"; anchor.click();
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = original ? "original-document" : "print-document.pdf"; anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       return;
     }
-    showModal("Document preview", `<iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`);
+    showModal("Prepared print layout", `<p class="micro">Print all pages at actual size, with one PDF page per side. Apply the ordered copies and duplex setting. Page ranges, margins, color and N-up are already applied.</p><iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`);
     document.querySelector("[data-modal-print]")?.addEventListener("click", () => {
       const frame = document.querySelector(".document-preview");
       try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch { toast("Use the browser preview's print command.", "error"); }
     });
-    document.querySelector("[data-modal-close]")?.addEventListener("click", () => { closeModal(); URL.revokeObjectURL(url); });
+    state.modal.cleanup = () => URL.revokeObjectURL(url);
   } catch (error) { toast(error.message, "error"); }
 }
 
@@ -1143,7 +1182,7 @@ function renderGeneralSettings() {
   const formats = ["pdf", "jpg", "jpeg", "png", "doc", "docx"];
   const sizes = ["A4", "A3", "LEGAL", "LETTER"];
   return `<h2>Customer orders</h2><p>Control uploads and customer checkout for this shop.</p>
-    <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="100" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
+    <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="30" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
     <label class="field"><span>Maximum files per order</span><input name="max_files" type="number" min="1" max="30" value="${g.max_files}" required></label><label class="field"><span>Maximum pages per file</span><input name="max_pages" type="number" min="1" max="5000" value="${g.max_pages}" required></label></div>
     <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
     <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Requires LibreOffice to be installed on this server\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", LibreOffice required" : ""}</label>`).join("")}</div><p class="micro">Word files are only enabled when the server can convert them with LibreOffice.</p></fieldset>
@@ -1409,6 +1448,7 @@ function showModal(title, content) {
 
 function closeModal() {
   if (!state.modal) return;
+  state.modal.cleanup?.();
   state.modal.remove();
   state.modal = null;
   root.inert = false;

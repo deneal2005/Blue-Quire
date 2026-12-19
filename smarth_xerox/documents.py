@@ -33,6 +33,14 @@ def safe_original_name(name: str) -> str:
 def _page_count(data: bytes, extension: str) -> int | None:
     if extension in ("jpg", "jpeg", "png"):
         return 1
+    from pypdf import PdfReader
+    import io
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        if not reader.is_encrypted:
+            return len(reader.pages)
+    except Exception:
+        pass
     page_nodes = len(PDF_PAGE.findall(data))
     if page_nodes:
         return page_nodes
@@ -68,7 +76,7 @@ def validate_document(data: bytes, original_name: str, settings: dict) -> tuple[
         raise ValueError(f"{extension.upper() or 'This'} format is not enabled by the shop.")
     if not data:
         raise ValueError("The selected file is empty.")
-    if len(data) > settings["general"]["max_file_bytes"]:
+    if len(data) > min(settings["general"]["max_file_bytes"], 30 * 1024 * 1024):
         raise ValueError("This file is larger than the shop's upload limit.")
     if extension in ("doc", "docx"):
         data, extension = _convert_office(data, name)

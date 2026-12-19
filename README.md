@@ -12,7 +12,7 @@ A QR based print ordering and shop operations app. Customers place orders withou
 
 ## Requirements
 
-- Python 3.13 or later. The web application uses only the Python standard library; no `pip install` step is needed.
+- Python 3.13 or later. Install the Python dependencies with `python3 -m pip install -r requirements.txt`. PDF layout uses pypdf and Pillow. Install Ghostscript and Poppler (`ghostscript` and `poppler-utils` on Debian/Ubuntu) for grayscale output and previews. Docker includes these dependencies.
 - Linux printing requires CUPS commands (`lp`, `lpstat`) on the computer connected to the printer. Windows automatic printing requires SumatraPDF on that computer.
 - LibreOffice is optional. DOC/DOCX uploads are only enabled when LibreOffice is installed; PDF, JPG, JPEG, and PNG are supported by default.
 
@@ -103,3 +103,9 @@ Printer discovery is best effort and reflects the OS spooler, not a guaranteed h
 ## Current deployment limits
 
 This V1 supports a shop-wide percentage discount. It does not have customer-category, time-based, bulk-tier, page-range, or paper-type pricing, scanning, shop logo upload, business hours/holiday schedules, SMS/WhatsApp/email delivery, built-in malware scanning, subscriptions, or platform health settings. It also has no multi-instance PostgreSQL adapter. Validate HTTPS, backups, a Razorpay test transaction and webhook, and physical printer behavior in the target installation before accepting live orders.
+
+## Print layout and previews
+
+Customer previews and staff/agent downloads use the same imposed PDF. The generated file contains selected pages, arranged 1, 2, or 4 per printed side on the selected paper with configurable margins and spacing. Auto uses landscape for 2-up and 4-up. Black-and-white output is converted to grayscale. Copies and duplex are applied by the print driver. For manual printing, print all pages of the prepared PDF at actual size, with one page per side, and apply the ordered copy count and duplex mode. Do not apply the original page range or N-up setting again.
+
+Uploads default to 30 MiB per file. Migration 003 updates shops still using the former 10 MiB default. Smaller custom shop limits are retained; limits above 30 MiB are capped at 30 MiB. Files in a batch upload sequentially to stay within the 32 MiB request limit. Deployments overriding SMX_MAX_REQUEST_BYTES must set it to at least 33554432.

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .layout import landscape
+
 import json
 import sqlite3
 import uuid
@@ -220,13 +222,13 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)",
                  (str(uuid.uuid4()), agent["shop_id"], candidate["id"], agent["id"], now_iso()))
     return {"id": candidate["id"], "ticket": candidate["ticket"], "name": candidate["original_name"],
-            "mime_type": candidate["mime_type"], "page_count": candidate["page_count"],
-            "settings": settings, "printer": printer["name"], "download_path": f"/api/agent/jobs/{candidate['id']}/document"}
+            "mime_type": "application/pdf", "page_count": candidate["page_count"],
+            "settings": {**settings, "page_selection": "all", "pages_per_sheet": 1, "orientation": "landscape" if landscape(settings) else "portrait"}, "printer": printer["name"], "download_path": f"/api/agent/jobs/{candidate['id']}/document"}
 
 
 def agent_document(conn: sqlite3.Connection, agent: dict, job_id: str) -> dict | None:
     row = conn.execute(
-        "SELECT d.shop_id, d.storage_name, d.original_name, d.mime_type FROM print_jobs j "
+        "SELECT d.shop_id, d.storage_name, d.original_name, d.mime_type, d.settings_json FROM print_jobs j "
         "JOIN documents d ON d.id = j.document_id AND d.shop_id = j.shop_id "
         "WHERE j.id = ? AND j.shop_id = ? AND j.agent_id = ? AND j.status IN ('claimed','downloading')",
         (job_id, agent["shop_id"], agent["id"]),
