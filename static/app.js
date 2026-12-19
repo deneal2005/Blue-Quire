@@ -660,13 +660,13 @@ function ownerNotice(text, kind = "") {
 
 function renderOwnerLogin(message = "") {
   state.owner = null;
-  root.innerHTML = `<main class="customer-page"><section class="surface admin-login">
+  root.innerHTML = `<main class="customer-page admin-login-page"><section class="surface admin-login">
     <div class="wordmark">${brandMark()}<span>Smart Xerox <small class="micro">Shop workspace</small></span></div>
     <h1>Shop sign in</h1><p>Manage orders, payments, and printing from one place.</p>${ownerNotice(message, "error")}
     <form data-owner-login><div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" required></div>
     <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
     <button class="btn full" type="submit">Sign in</button></form>
-    <p class="micro"><a href="/">Place a print order</a></p></section></main>`;
+    <p class="micro"><a href="/">Place a print order</a></p></section><aside class="admin-login-intro"><span>Smart Xerox · Shop workspace</span><h2>Everything happening at the counter, in one place.</h2><p>Review customer files, confirm payments and move print jobs through the queue with a clear record of each order.</p><div class="admin-login-points"><span>${icon("receipt")}Orders and payments</span><span>${icon("queue")}Print queue</span><span>${icon("staff")}Staff access</span></div></aside></main>`;
   document.querySelector("[data-owner-login]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = event.currentTarget.querySelector("button[type=submit]");
@@ -722,7 +722,14 @@ function renderOwnerShell() {
   const nav = [...platformNav, ...(owner.shop ? OWNER_NAV : [])];
   const shopSelect = isPlatformAdmin && owner.shops.length ? `<label class="sidebar-shop-select"><span>Manage a shop</span><select data-shop-select><option value="">Platform view</option>${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? ", suspended" : ""}</option>`).join("")}</select></label>` :
     `<div class="sidebar-shop"><strong>${esc(owner.shop?.name || "No shop yet")}</strong><span>${esc(owner.shop ? `/${owner.shop.slug}` : "Create your first shop")}</span></div>`;
-  const navButtons = nav.map(([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`).join("");
+  const navSections = nav.reduce((groups, item) => {
+    const id = item[0];
+    const group = id === "platform" ? "Platform" : ["overview", "orders", "queue", "payments"].includes(id) ? "Workspace" : "Manage";
+    (groups[group] ||= []).push(item);
+    return groups;
+  }, {});
+  const navButtons = Object.entries(navSections).map(([group, items]) => `<div class="nav-group"><p class="nav-group-label">${group}</p>${items.map(([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`).join("")}</div>`).join("");
+  // The mobile navigation uses the flat list below.
   const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", platform: "Platform" };
   const mobileNav = nav.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
   const titles = {
@@ -740,7 +747,8 @@ function renderOwnerShell() {
   root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar"><div class="wordmark">${brandMark()}<span>Smart Xerox</span></div>${shopSelect}
       <nav class="side-nav" aria-label="Shop navigation">${navButtons}</nav>
       <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">Customer order page</a><button type="button" data-owner-logout>Sign out</button></div></aside>
-    <main class="admin-main"><header class="admin-topbar"><div class="admin-heading"><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
+    <main class="admin-main"><header class="admin-topbar"><div class="admin-heading"><p class="admin-eyebrow">${esc(owner.shop?.name || "Platform workspace")}</p><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
+      ${owner.shop ? `<a class="btn secondary small storefront-link" aria-label="View customer order page" href="/?shop=${encodeURIComponent(owner.shop.slug)}" target="_blank" rel="noopener">${icon("shop")}View order page</a>` : ""}
       <button class="btn secondary small" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Notifications</span> <span data-unread-count></span></button>
       ${owner.shop ? `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>` : `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>`}</div></header>
       <div class="admin-content" id="owner-content"><div class="loading-block">Loading shop data…</div></div></main>
@@ -806,7 +814,7 @@ async function loadOverview() {
     ["Printing", d.printing_orders, "Currently being handled"],
     ["Completed", d.completed_orders, `${d.failed_orders} failed or needs review`],
   ];
-  const cardHtml = cards.map(([label, value, foot]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div><div class="stat-foot">${esc(foot)}</div></article>`).join("");
+  const cardHtml = cards.map(([label, value, foot], index) => `<article class="surface stat-card ${index === 1 ? "priority" : ""}"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div><div class="stat-foot">${esc(foot)}</div></article>`).join("");
   const facts = [
     ["Total orders", d.total_orders, "All tickets in this shop"],
     ["Today's revenue", money(d.today_revenue_paise), "Verified payments received"],
@@ -815,11 +823,13 @@ async function loadOverview() {
     ["Print Agents", d.print_agents_online ? "Online" : "Offline", `${d.print_agents_online} connected device${d.print_agents_online === 1 ? "" : "s"}`],
   ];
   const factHtml = facts.map(([label, value, detail]) => `<div class="overview-fact"><dt>${esc(label)}</dt><dd>${esc(value)}</dd><small>${esc(detail)}</small></div>`).join("");
-  const recent = orders.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Customer</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead><tbody>${orders.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in customer")}<div class="table-secondary">${esc(order.customer_phone || "No phone provided")}</div></td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No orders yet", "New QR orders will appear here.");
-  ownerContent(`<div class="stats-grid">${cardHtml}</div><dl class="overview-facts">${factHtml}</dl><section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Recent orders</h2><p>Latest customer tickets across this shop.</p></div><button class="btn secondary small" data-go-orders>All orders</button></div>${recent}</section>
+  const recent = orders.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Customer</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead><tbody>${orders.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in customer")}<div class="table-secondary">${esc(order.customer_phone || "No phone provided")}</div></td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No orders yet", "Share your shop order page or QR code to start receiving requests.");
+  const attention = d.pending_orders || d.failed_orders ? `<p><strong>${d.pending_orders} waiting</strong> · ${d.failed_orders} failed or needing review</p>` : `<p><strong>All caught up</strong> · New work will appear as customers place orders.</p>`;
+  ownerContent(`<section class="admin-welcome"><div><span class="admin-welcome-label">Live shop activity</span><h2>Keep the counter moving.</h2>${attention}</div><div class="admin-welcome-actions"><button class="btn" data-go-orders>Review orders ${icon("arrow")}</button><button class="btn secondary" data-go-queue>Print queue</button></div></section><div class="stats-grid">${cardHtml}</div><dl class="overview-facts">${factHtml}</dl><section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Recent orders</h2><p>Latest customer tickets across this shop.</p></div><button class="btn secondary small" data-go-orders>All orders</button></div>${recent}</section>
     ${state.agents.length ? `<section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Printer connections</h2><p>Agent heartbeat and local printer status.</p></div><button class="btn secondary small" data-go-agent>Manage agents</button></div>${state.agents.map(renderAgentCard).join("")}</section>` : `<section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Automatic printing</h2><p>Pair the shop computer to receive approved print jobs.</p></div><button class="btn secondary small" data-go-agent>Set up Print Agent</button></div><p class="micro">Manual printing is available now. Automatic printing requires an agent paired to a local printer.</p></section>`}`);
   bindOrderRows();
-  document.querySelector("[data-go-orders]")?.addEventListener("click", () => setOwnerView("orders"));
+  document.querySelectorAll("[data-go-orders]").forEach(button => button.addEventListener("click", () => setOwnerView("orders")));
+  document.querySelector("[data-go-queue]")?.addEventListener("click", () => setOwnerView("queue"));
   document.querySelector("[data-go-agent]")?.addEventListener("click", () => setOwnerView("agent"));
 }
 
@@ -851,16 +861,23 @@ function setOwnerView(view) {
 async function loadOrders() {
   if (state.selectedOrder) return loadOrderDetail(state.selectedOrder);
   const filters = state.ownerFilters;
+  const searchInput = document.activeElement?.matches('[data-filter="search"]') ? document.activeElement : null;
+  const selection = searchInput ? [searchInput.selectionStart, searchInput.selectionEnd] : null;
   const params = new URLSearchParams({ limit: "25", offset: String(filters.offset || 0) });
   for (const key of ["search", "status", "payment_status", "from", "to"]) if (filters[key]) params.set(key, filters[key]);
   const result = await api(`/api/admin/orders?${params}`);
-  const rows = result.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket / created</th><th>Customer</th><th>Documents</th><th>Pages</th><th>Total</th><th>Payment</th><th>Order</th></tr></thead><tbody>${result.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in")}<div class="table-secondary">${esc(order.customer_phone || "—")}</div></td><td>${order.document_count}</td><td>${order.pages}</td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No matching orders", "Try clearing a filter or wait for a new customer order.");
-  ownerContent(`<section class="surface admin-panel"><div class="toolbar"><label class="field search"><span class="sr-only">Search orders</span><input data-filter="search" type="search" value="${esc(filters.search)}" placeholder="Ticket, customer, phone, or file"></label>
-    <label class="field"><span class="sr-only">Order status</span><select data-filter="status"><option value="">All order statuses</option>${ORDER_STATUSES.map((status) => `<option value="${status}" ${filters.status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
-    <label class="field"><span class="sr-only">Payment status</span><select data-filter="payment_status"><option value="">All payment statuses</option>${["pending", "paid", "failed", "refunded"].map((status) => `<option value="${status}" ${filters.payment_status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
-    <label class="field"><span class="sr-only">From</span><input data-filter="from" type="date" value="${esc(filters.from)}" aria-label="From date"></label><label class="field"><span class="sr-only">To</span><input data-filter="to" type="date" value="${esc(filters.to)}" aria-label="To date"></label>
-    <button class="btn secondary small" data-clear-filters>Clear</button></div><p class="micro">${result.total} order${result.total === 1 ? "" : "s"} found, newest first</p>${rows}
+  const rows = result.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket / created</th><th>Customer</th><th>Documents</th><th>Pages</th><th>Total</th><th>Payment</th><th>Order</th></tr></thead><tbody>${result.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in")}<div class="table-secondary">${esc(order.customer_phone || "—")}</div></td><td>${order.document_count}</td><td>${order.pages}</td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No matching orders", "Try another search or clear the filters to see all orders.");
+  ownerContent(`<section class="surface admin-panel"><div class="orders-filter-head"><div><h2>Find an order</h2><p>Search tickets, names, phone numbers and files.</p></div><span class="order-count">${result.total} result${result.total === 1 ? "" : "s"}</span></div><div class="toolbar"><label class="field search"><span>Search</span><input data-filter="search" type="search" value="${esc(filters.search)}" placeholder="Ticket, customer, phone, or file"></label>
+    <details class="advanced-filters" ${filters.status || filters.payment_status || filters.from || filters.to ? "open" : ""}><summary>More filters</summary><div class="advanced-filter-fields"><label class="field"><span>Order status</span><select data-filter="status"><option value="">All order statuses</option>${ORDER_STATUSES.map((status) => `<option value="${status}" ${filters.status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
+    <label class="field"><span>Payment</span><select data-filter="payment_status"><option value="">All payment statuses</option>${["pending", "paid", "failed", "refunded"].map((status) => `<option value="${status}" ${filters.payment_status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
+    <label class="field"><span>From</span><input data-filter="from" type="date" value="${esc(filters.from)}" aria-label="From date"></label><label class="field"><span>To</span><input data-filter="to" type="date" value="${esc(filters.to)}" aria-label="To date"></label>
+    <button class="btn secondary small" data-clear-filters>Clear filters</button></div></details></div><p class="micro orders-sort">Newest orders first</p>${rows}
     <div class="pagination"><span>Showing ${result.orders.length ? result.offset + 1 : 0}–${result.offset + result.orders.length} of ${result.total}</span><div class="detail-actions"><button class="btn secondary small" data-page="prev" ${result.offset <= 0 ? "disabled" : ""}>Previous</button><button class="btn secondary small" data-page="next" ${result.offset + result.orders.length >= result.total ? "disabled" : ""}>Next</button></div></div></section>`);
+  if (selection) {
+    const replacement = document.querySelector('[data-filter="search"]');
+    replacement?.focus({ preventScroll: true });
+    replacement?.setSelectionRange(...selection);
+  }
   bindOrderRows();
   document.querySelectorAll("[data-filter]").forEach((input) => input.addEventListener(input.type === "search" ? "input" : "change", () => {
     state.ownerFilters[input.dataset.filter] = input.value;
