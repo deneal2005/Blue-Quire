@@ -30,7 +30,10 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
 }[char]));
 const money = (paise) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format((Number(paise) || 0) / 100);
 const dateTime = (value) => value ? new Date(value).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—";
-const pretty = (value) => String(value || "—").replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+const pretty = (value) => {
+  const text = String(value || "—").replaceAll("_", " ").replaceAll(".", " ").toLowerCase();
+  return text.charAt(0).toUpperCase() + text.slice(1).replace(/\bbw\b/g, "B&W");
+};
 const sizeLabel = (bytes) => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 
 function toast(message, kind = "") {
@@ -69,8 +72,60 @@ async function api(path, options = {}) {
   return result;
 }
 
-function brandMark(letter = "S") {
-  return `<span class="wordmark-mark" aria-hidden="true">${esc(letter.slice(0, 1).toUpperCase())}</span>`;
+const paths = {
+  upload: "M7 18H6a5 5 0 0 1-.6-10A7 7 0 0 1 19 9a4.5 4.5 0 0 1-1 9h-1M12 21V10m-4 4 4-4 4 4",
+  file: "M14 2H5v20h14V7l-5-5v5h5M9 12h6m-6 4h4",
+  receipt: "M5 3l3 2 4-2 4 2 3-2v18l-3-2-4 2-4-2-3 2zM9 10h6m-6 4h4",
+  shop: "M3 10l2-7h14l2 7a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0M5 14v7h14v-7M10 21v-5h4v5",
+  pin: "M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0M15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+  clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2",
+  shield: "M12 2 3 6v5q0 7 9 11 9-4 9-11V6zM8 12l3 3 5-6",
+  arrow: "M4 12h16m-7-7 7 7-7 7",
+  track: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6",
+  overview: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  queue: "M3 5h18M3 12h18M3 19h12",
+  payments: "M2 5h20v14H2zM2 10h20M6 15h3",
+  settings: "M3 7h5m4 0h9M3 17h9m4 0h5M8 4h4v6H8zM12 14h4v6h-4z",
+  agent: "M6 8V3h12v5M6 17H2V8h20v9h-4M6 14h12v7H6z",
+  staff: "M3 21v-2a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v2M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4a4 4 0 0 1 0 7m1 4q4 0 4 6",
+  bell: "M4 17h16l-2-4V9a6 6 0 0 0-12 0v4zM10 21h4",
+};
+
+function icon(name) {
+  return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name] || paths.receipt}"/></svg>`;
+}
+
+function brandMark() {
+  return '<img class="wordmark-mark" src="/static/icon.svg" alt="">';
+}
+
+function printerArt() {
+  return `<svg class="printer-art" aria-hidden="true" viewBox="0 0 470 200" fill="none" stroke="#162c69" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
+    <ellipse cx="252" cy="164" rx="147" ry="12" fill="#bdceff" stroke="none"/>
+    <path d="M3 146C110 146 108 54 68 80S100 155 169 88M322 137C380 150 420 120 411 83" stroke="#5b7bdc" stroke-width="1.7" stroke-dasharray="5 7"/>
+    <g transform="translate(376 24) rotate(8)" stroke-width="2">
+      <path d="M0 26 66 0 46 55 27 36 17 45 16 32Z" fill="white"/>
+      <path d="M16 32 66 0 27 36 17 45Z" fill="#83a9ff"/>
+    </g>
+    <path fill="#ffbe45" d="M126 28q1 15 15 16-14 1-15 16-2-15-16-16 14-1 16-16ZM371 122q1 12 13 13-12 1-13 13-1-12-13-13 12-1 13-13Z"/>
+    <path d="m96 119 8 8m0-8-8 8m249-92 6 6m0-6-6 6" stroke="#3965e9"/>
+    <g transform="rotate(-4 248 105)">
+      <rect x="163" y="58" width="178" height="90" rx="13" fill="#243f97"/>
+      <path d="M189 80 180 14h113l10 66" fill="#fff"/>
+      <path d="m197 30 40 0m-39 10h75m-73 10h62" stroke="#87aafa" stroke-width="4"/>
+      <path d="m147 87 19-23q3-5 11-5h151q13 0 13 14v69q0 9-11 12l-22 7H158Z" fill="#335be0"/>
+      <path d="m148 87 18-23q3-5 11-5h151q7 0 10 5l-25 23Z" fill="#87afff"/>
+      <path d="M182 68h116"/>
+      <rect x="143" y="80" width="176" height="81" rx="12" fill="#507eff"/>
+      <path d="M145 112h172M325 109l11-5m-11 12 11-5m-11 12 11-5"/>
+      <rect x="161" y="121" width="139" height="28" rx="5" fill="#182d69"/>
+      <rect x="157" y="91" width="39" height="10" rx="3" fill="#cbe5ff"/>
+      <circle cx="298" cy="96" r="6" fill="#ffc458"/><circle cx="278" cy="96" r="4" fill="white"/>
+      <path d="M175 131h112q-5 36-29 55H143q27-21 32-55Z" fill="white"/>
+      <path d="M189 143h74m-78 9h56m-62 9h72m-80 9h48" stroke="#98b5ff" stroke-width="4"/>
+      <path d="m259 158 12-15h-17l-12 15Z" fill="#ffba4b" stroke="none"/>
+    </g>
+  </svg>`;
 }
 
 function renderNotice(text, kind = "") {
@@ -78,24 +133,35 @@ function renderNotice(text, kind = "") {
 }
 
 function renderSteps(active) {
-  const steps = [["upload", "Documents"], ["configure", "Print setup"], ["checkout", "Review & pay"], ["ticket", "Ticket"]];
+  const steps = [["upload", "Upload"], ["configure", "Print setup"], ["checkout", "Review"], ["ticket", "Ticket"]];
   const current = steps.findIndex(([key]) => key === active);
   return `<nav class="steps" aria-label="Order progress">${steps.map(([key, label], index) =>
-    `${index ? '<span class="step-line" aria-hidden="true"></span>' : ""}<span class="step ${index === current ? "active" : index < current ? "done" : ""}"><span class="step-num">${index < current ? "✓" : index + 1}</span>${esc(label)}</span>`).join("")}</nav>`;
+    `${index ? '<span class="step-line" aria-hidden="true"></span>' : ""}<span ${index === current ? 'aria-current="step"' : ""} class="step ${index === current ? "active" : index < current ? "done" : ""}"><span class="step-num">${index < current ? "✓" : index + 1}</span><span class="step-label">${esc(label)}</span></span>`).join("")}</nav>`;
 }
 
 function customerHeader() {
   const shop = state.shop;
-  return `<div class="customer-topbar"><div class="wordmark">${brandMark(shop?.name || "S")}<span>${esc(shop?.name || "Print shop")}</span></div><span class="shop-status ${shop?.available ? "" : "closed"}">${shop?.available ? "Accepting orders" : "Not accepting orders"}</span></div>`;
+  return `<div class="customer-topbar"><div class="wordmark">${brandMark()}<span>${esc(shop?.name || "Print shop")}</span></div><div class="shop-tools"><span class="shop-status ${shop?.available ? "" : "closed"}">${shop?.available ? "Accepting orders" : "Orders paused"}</span><a class="track-link" href="/track">${icon("track")} Track order</a></div></div>`;
 }
 
 function renderCustomerShell(content, stage = state.customerStage) {
+  const titles = { upload: "Start a print order", configure: "Print settings", checkout: "Review your order" };
+  const title = titles[stage];
+  const instructions = {
+    upload: "Upload your files, choose print settings and pick up at the counter.",
+    configure: "Choose paper, color and copies for each file.",
+    checkout: "Check your files and total before placing your order.",
+  };
+  document.title = `${title || "Print ticket"} · ${state.shop.name}`;
   root.innerHTML = `<main class="customer-page"><div class="customer-wrap">${customerHeader()}
-    <section class="customer-hero"><div><p class="eyebrow">Print orders, made simple</p><h1>${esc(state.shop?.name || "Your local print shop")}</h1><p>${esc(state.shop?.profile?.instructions || "Send your documents ahead. Choose how each one should print, then collect it from the counter.")}</p></div><div class="hero-mark" aria-hidden="true">${esc((state.shop?.name || "P").slice(0, 1).toUpperCase())}</div></section>
-    ${renderSteps(stage)}${content}</div></main>`;
+    ${title ? `<section class="customer-hero ${stage === "upload" ? "" : "compact"}">
+      <div><h1>${title}</h1><p>${esc(state.shop.profile?.instructions || instructions[stage])}</p></div>
+      ${stage === "upload" ? printerArt() : ""}
+    </section>` : ""}
+    ${location.pathname === "/track" ? "" : renderSteps(stage)}${content}</div></main>`;
 }
 
-function customerAside() {
+function customerAside(checkoutAction = "") {
   const shop = state.shop || {};
   const profile = shop.profile || {};
   const breakdown = state.quote;
@@ -105,18 +171,21 @@ function customerAside() {
     ${breakdown.discount_paise ? `<div class="summary-line"><span>Shop discount</span><strong>−${money(breakdown.discount_paise)}</strong></div>` : ""}
     ${breakdown.service_fee_paise ? `<div class="summary-line"><span>Service fee</span><strong>${money(breakdown.service_fee_paise)}</strong></div>` : ""}
     <div class="summary-line"><span>Tax</span><strong>${money(breakdown.tax_paise)}</strong></div><div class="summary-total"><span>Total</span><span>${money(breakdown.total_paise)}</span></div>`
-    : `<div class="summary-line"><span>Upload documents to see your price</span></div>`;
-  return `<aside class="customer-aside"><section class="surface sticky-summary"><h2 class="summary-title">Order summary</h2>${total}</section>
-    <section class="surface panel"><div class="panel-head"><div><h3>Shop details</h3><p>Need help with your order?</p></div></div>
-      ${profile.address ? `<div class="info-line"><span class="info-dot">⌖</span><span>${esc(profile.address)}</span></div>` : ""}
-      ${profile.phone ? `<div class="info-line"><span class="info-dot">☎</span><a href="tel:${esc(profile.phone)}">${esc(profile.phone)}</a></div>` : ""}
-      ${profile.estimated_minutes ? `<div class="info-line"><span class="info-dot">◷</span><span>Estimated wait: about ${esc(profile.estimated_minutes)} minutes</span></div>` : ""}
-      <div class="info-line"><span class="info-dot">✓</span><span>PDF and image uploads are checked before printing.</span></div>
+    : `<div class="summary-line"><span>Documents</span><strong>${state.documents.length}</strong></div>
+      <div class="summary-total"><span>Estimated total</span><span>—</span></div>
+      <p class="micro">${state.documents.length ? "Price unavailable" : "Upload a file to see your price."}</p>`;
+  const action = checkoutAction || `<button class="btn accent full" type="button" data-go-checkout ${!state.documents.length || !breakdown || !shop.available ? "disabled" : ""}>Review order ${icon("arrow")}</button>`;
+  return `<aside class="customer-aside"><section class="surface sticky-summary"><h2 class="summary-title">${icon("receipt")}Order summary</h2>${total}${action}</section>
+    <section class="surface panel"><h2 class="summary-title">${icon("shop")}Shop details</h2>
+      ${profile.address ? `<div class="info-line">${icon("pin")}${esc(profile.address)}</div>` : ""}
+      ${profile.phone ? `<div class="info-line"><a href="tel:${esc(profile.phone)}">${esc(profile.phone)}</a></div>` : ""}
+      ${profile.estimated_minutes ? `<div class="info-line">${icon("clock")}About ${esc(profile.estimated_minutes)} minutes</div>` : ""}
+      <div class="info-line">${icon("agent")}Paper sizes: ${shop.paper_sizes.map(esc).join(", ") || "Ask at the counter"}</div>
     </section></aside>`;
 }
 
 function renderShopPicker(shops) {
-  root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark("S")}<span>Choose a print shop</span></div></div><section class="surface panel"><div class="panel-head"><div><h1>Where would you like to print?</h1><p>Select the shop shown on the QR code or shared order link.</p></div></div><div class="file-list">${shops.map((shop) => `<button class="btn secondary full" data-shop-select="${esc(shop.slug)}">${esc(shop.name)} <span aria-hidden="true">→</span></button>`).join("")}</div></section></div></main>`;
+  root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark()}<span>Choose a print shop</span></div></div><section class="surface panel"><div class="panel-head"><div><h1>Where would you like to print?</h1><p>Select the shop shown on the QR code or shared order link.</p></div></div><div class="file-list">${shops.map((shop) => `<button class="btn secondary full" data-shop-select="${esc(shop.slug)}">${esc(shop.name)}</button>`).join("")}</div></section></div></main>`;
   root.querySelectorAll("[data-shop-select]").forEach((button) => button.addEventListener("click", () => {
     location.href = `/?shop=${encodeURIComponent(button.dataset.shopSelect)}`;
   }));
@@ -189,13 +258,18 @@ function uploadFiles(files) {
     toast(`This shop accepts up to ${state.shop.max_files} documents per order.`, "error");
     return;
   }
+  document.querySelector("[data-go-checkout]").disabled = true;
+  const browse = document.querySelector("[data-browse]");
+  browse.disabled = true;
+  browse.textContent = "Preparing upload…";
+  document.querySelectorAll(".file-card").forEach(card => { card.inert = true; });
+  state.uploadXhr = new XMLHttpRequest();
   void ensureDraft().then(() => new Promise((resolve, reject) => {
     const form = new FormData();
     chosen.forEach((file) => form.append("files", file, file.name));
-    const xhr = new XMLHttpRequest();
-    state.uploadXhr = xhr;
+    const xhr = state.uploadXhr;
     const uploadZone = document.querySelector(".upload-zone");
-    if (uploadZone) uploadZone.innerHTML = `<span class="upload-icon" aria-hidden="true">↑</span><h3>Uploading documents</h3><p>Keep this page open while files are checked.</p><progress class="upload-progress" max="100" value="0" aria-label="Upload progress"></progress><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
+    if (uploadZone) uploadZone.innerHTML = `<span class="upload-icon">${icon("upload")}</span><h3>Uploading documents</h3><p>Keep this page open while files are checked.</p><progress class="upload-progress" max="100" value="0" aria-label="Upload progress"></progress><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
     xhr.open("POST", `/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`);
     xhr.setRequestHeader("X-Order-Draft", state.draftToken);
     xhr.upload.onprogress = (event) => {
@@ -203,7 +277,6 @@ function uploadFiles(files) {
       if (progress && event.lengthComputable) progress.value = Math.round((event.loaded / event.total) * 100);
     };
     xhr.onload = () => {
-      state.uploadXhr = null;
       let response;
       try { response = JSON.parse(xhr.responseText); } catch { response = {}; }
       if (xhr.status < 200 || xhr.status >= 300) reject(new Error(response?.error?.message || "Upload failed."));
@@ -217,10 +290,11 @@ function uploadFiles(files) {
     state.documents.push(...result.documents.map((doc, index) => ({
       ...doc, localPreviewUrl: URL.createObjectURL(chosen[index]),
     })));
-    state.customerStage = "configure";
     await refreshQuote();
+    state.uploadXhr = null;
     renderCustomerOrder();
   }).catch((error) => {
+    state.uploadXhr = null;
     if (error.message !== "Upload cancelled.") toast(error.message, "error");
     renderCustomerOrder();
   });
@@ -232,6 +306,7 @@ async function refreshQuote() {
     const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/quote`, {
       method: "POST", headers: { "X-Order-Draft": state.draftToken }, body: {},
     });
+    state.quoteError = "";
     state.quote = result.quote;
     return result.quote;
   } catch (error) {
@@ -249,7 +324,7 @@ function renderDocumentCard(doc) {
   const addOns = (state.shop.add_ons || []).map((service) => `<label class="checkbox-line"><input type="checkbox" data-doc-addon="${esc(service)}" data-doc-id="${esc(doc.id)}" ${settings.add_ons?.includes(service) ? "checked" : ""}> ${esc(pretty(service))}</label>`).join("");
   const pages = doc.page_count ? `${doc.page_count} page${doc.page_count === 1 ? "" : "s"}` : "Page count needs shop review";
   const line = state.quote?.items.find((item) => item.document_id === doc.id);
-  return `<article class="file-card" data-document="${esc(doc.id)}"><div class="file-head"><span class="file-type">${esc(doc.mime_type?.split("/").pop()?.toUpperCase() || "FILE")}</span><div class="file-head-main"><div class="file-name" title="${esc(doc.original_name)}">${esc(doc.original_name)}</div><div class="file-size">${sizeLabel(doc.size_bytes)} · ${esc(pages)}</div></div><button class="icon-btn" type="button" data-remove-doc="${esc(doc.id)}" aria-label="Remove ${esc(doc.original_name)}">×</button></div>
+  return `<article class="file-card" data-document="${esc(doc.id)}"><div class="file-head"><span class="file-type">${esc(doc.mime_type?.split("/").pop()?.toUpperCase() || "FILE")}</span><div class="file-head-main"><div class="file-name" title="${esc(doc.original_name)}">${esc(doc.original_name)}</div><div class="file-size">${sizeLabel(doc.size_bytes)}, ${esc(pages)}</div></div><button class="icon-btn" type="button" data-remove-doc="${esc(doc.id)}" aria-label="Remove ${esc(doc.original_name)}">×</button></div>
     ${doc.needs_review ? renderNotice("Page count could not be verified. The shop must check this document before pricing.", "error") : ""}
     <div class="file-settings">
       <div class="field"><label for="color-${esc(doc.id)}">Color</label><select id="color-${esc(doc.id)}" data-doc-setting="color" data-doc-id="${esc(doc.id)}"><option value="bw" ${settings.color === "bw" ? "selected" : ""}>Black & white</option><option value="color" ${settings.color === "color" ? "selected" : ""}>Color</option></select></div>
@@ -266,16 +341,22 @@ function renderDocumentCard(doc) {
 function renderCustomerOrder() {
   if (!state.shop) return;
   if (state.placedOrder) return renderCustomerTicket();
-  const upload = `<section class="surface panel"><div class="panel-head"><div><h2>1. Add your documents</h2><p>Upload one or more files. PDF gives the clearest page estimate.</p></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} file${state.documents.length === 1 ? "" : "s"}</span>` : ""}</div>
+  state.customerStage = state.documents.length ? "configure" : "upload";
+  const upload = `<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Your documents</h2></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} file${state.documents.length === 1 ? "" : "s"}</span>` : ""}</div>
     ${state.shop.available ? "" : renderNotice("The shop has temporarily paused new orders. Please try again later.", "error")}
     ${state.shop.pricing_ready ? "" : renderNotice("This shop has not finished configuring print prices yet. Please ask at the counter.", "error")}
-    <div class="upload-zone" role="group" aria-label="Upload print documents" tabindex="0"><span class="upload-icon" aria-hidden="true">↑</span><h3>Choose files from your phone or computer</h3><p>PDF, JPG, JPEG, PNG${state.shop.formats.includes("docx") ? ", DOCX" : ""} · up to ${sizeLabel(state.shop.max_file_bytes)} each</p><button class="btn secondary" type="button" data-browse>Browse documents</button><input id="file-picker" class="sr-only" type="file" accept="${(state.shop.formats || []).map((format) => `.${format}`).join(",")}" multiple><div class="format-list">${(state.shop.formats || []).map((format) => `<span class="format-pill">${esc(format.toUpperCase())}</span>`).join("")}</div></div>
+    <div class="upload-zone" role="group" aria-label="Upload print documents">
+      <span class="upload-icon">${icon("upload")}</span>
+      <h3>${state.documents.length ? "Add more files" : '<span class="drop-label">Drag and drop files here</span><span class="tap-label">Choose files to print</span>'}</h3>
+      <p>${state.shop.formats.map(format => esc(format.toUpperCase())).join(", ")} · Up to ${sizeLabel(state.shop.max_file_bytes)} per file</p>
+      <button class="btn accent" type="button" data-browse>Browse files</button>
+      <input id="file-picker" hidden type="file" accept="${state.shop.formats.map(format => `.${esc(format)}`).join(",")}" multiple>
+    </div>
     ${state.documents.length ? `<div class="file-list spaced">${state.documents.map(renderDocumentCard).join("")}</div>` : ""}
     ${state.quoteError && state.documents.length ? renderNotice(state.quoteError, "error") : ""}
-    <div class="action-row"><span class="micro">No account needed. Your files stay private to this shop.</span><button class="btn accent" type="button" data-go-checkout ${!state.documents.length || !state.quote || !state.shop.available ? "disabled" : ""}>Review order <span aria-hidden="true">→</span></button></div>
+    <div class="privacy micro">${icon("shield")}Your files stay private to this shop. No account needed.</div>
   </section>`;
-  const summary = `<div class="customer-main"><div class="customer-content">${upload}</div>${customerAside()}</div>`;
-  renderCustomerShell(summary, state.customerStage === "checkout" ? "checkout" : state.customerStage);
+  renderCustomerShell(`<div class="customer-main"><div class="customer-content">${upload}</div>${customerAside()}</div>`);
   bindCustomerUpload();
 }
 
@@ -283,11 +364,10 @@ function bindCustomerUpload() {
   const zone = document.querySelector(".upload-zone");
   if (!zone) return;
   const picker = zone.querySelector("#file-picker");
-  zone.querySelector("[data-browse]")?.addEventListener("click", () => picker.click());
-  picker?.addEventListener("change", () => { uploadFiles(picker.files); picker.value = ""; });
-  zone.addEventListener("keydown", (event) => {
-    if ((event.key === "Enter" || event.key === " ") && !event.target.matches("button,input")) { event.preventDefault(); picker.click(); }
+  zone.addEventListener("click", (event) => {
+    if (!state.uploadXhr && event.target !== picker && picker.isConnected) picker.click();
   });
+  picker.addEventListener("change", () => { uploadFiles(picker.files); picker.value = ""; });
   zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("dragging"); });
   zone.addEventListener("dragleave", () => zone.classList.remove("dragging"));
   zone.addEventListener("drop", (event) => { event.preventDefault(); zone.classList.remove("dragging"); uploadFiles(event.dataTransfer.files); });
@@ -305,13 +385,19 @@ function bindCustomerUpload() {
   document.querySelector("[data-go-checkout]")?.addEventListener("click", () => {
     state.customerStage = "checkout";
     void renderCheckout();
+    window.scrollTo(0, 0);
   });
 }
 
 async function saveDocumentSetting(id, key, value) {
   const doc = state.documents.find((entry) => entry.id === id);
   if (!doc) return;
+  const focusId = document.activeElement.id;
   const settings = { ...doc.settings, [key]: value };
+  const main = document.querySelector(".customer-main");
+  main.inert = true;
+  main.setAttribute("aria-busy", "true");
+  document.querySelector("[data-go-checkout]").textContent = "Updating price…";
   try {
     const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/settings`, {
       method: "PATCH", headers: { "X-Order-Draft": state.draftToken }, body: { settings },
@@ -319,11 +405,12 @@ async function saveDocumentSetting(id, key, value) {
     doc.settings = result.settings;
     state.quote = result.quote;
     state.quoteError = "";
-    renderCustomerOrder();
   } catch (error) {
     state.quoteError = error.message;
     toast(error.message, "error");
+  } finally {
     renderCustomerOrder();
+    document.getElementById(focusId)?.focus({ preventScroll: true });
   }
 }
 
@@ -354,14 +441,15 @@ async function renderCheckout() {
   if (!quote) { state.customerStage = "configure"; renderCustomerOrder(); return; }
   const paymentMethods = quote.needs_review ? renderNotice("The shop will check the page count and confirm your final price. No payment is collected yet.") : [
     state.shop.cash_allowed ? `<label class="payment-choice"><input type="radio" name="payment-method" value="counter" checked><span><strong>Pay at the counter</strong><small>Shop staff will verify payment when you arrive.</small></span></label>` : "",
-    state.shop.online_payment_available ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay"><span><strong>Pay online</strong><small>UPI, cards, and other methods enabled for the shop.</small></span></label>` : "",
+    state.shop.online_payment_available ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay" ${state.shop.cash_allowed ? "" : "checked"}><span><strong>Pay online</strong><small>UPI, cards, and other methods enabled for the shop.</small></span></label>` : "",
   ].filter(Boolean).join("");
-  const content = `<div class="customer-main"><div class="customer-content"><section class="surface panel"><div class="panel-head"><div><p class="eyebrow">Final check</p><h2>Review and place your order</h2><p>Prices are calculated by the shop server using its current rate card.</p></div></div>
-      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">PDF</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages ?? "Page count to confirm"}${item.pages === null ? "" : " pages"} · ${item.copies} copies · ${esc(item.paper_size)} · ${esc(item.color === "bw" ? "Black & white" : "Color")} · ${esc(item.sides)}-side</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
+  const placeButton = `<button class="btn accent full" type="button" data-place-order ${!quote.needs_review && !paymentMethods ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
+  const content = `<div class="customer-main"><div class="customer-content"><section class="surface panel"><div class="panel-head"><div><h2>Order details</h2></div></div>
+      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
       <div class="ticket-divider"></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="For order updates"></div></div>
       <div class="field spaced"><span class="field-label">${quote.needs_review ? "Before payment" : "Payment method"}</span>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</div>
-      <div class="action-row"><button class="btn secondary" type="button" data-back-upload>← Edit documents</button><button class="btn accent" type="button" data-place-order ${!quote.needs_review && !paymentMethods ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"} <span aria-hidden="true">→</span></button></div>
-    </section></div>${customerAside()}</div>`;
+      <div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div>
+    </section></div>${customerAside(placeButton)}</div>`;
   renderCustomerShell(content, "checkout");
   document.querySelector("[data-back-upload]")?.addEventListener("click", () => { state.customerStage = "configure"; renderCustomerOrder(); });
   document.querySelector("[data-place-order]")?.addEventListener("click", () => void placeOrder());
@@ -371,6 +459,7 @@ async function placeOrder() {
   const button = document.querySelector("[data-place-order]");
   if (!button) return;
   button.disabled = true;
+  const label = button.textContent;
   button.textContent = "Placing order…";
   const paymentMethod = state.quote?.needs_review ? "review" : document.querySelector("[name=payment-method]:checked")?.value;
   try {
@@ -381,6 +470,7 @@ async function placeOrder() {
     state.placedOrder = response.order;
     state.trackingToken = response.tracking_token;
     state.customerStage = "ticket";
+    window.scrollTo(0, 0);
     sessionStorage.removeItem(`smx-draft:${state.shopSlug}`);
     if (paymentMethod === "razorpay") {
       renderCustomerTicket("Preparing secure payment…");
@@ -389,7 +479,7 @@ async function placeOrder() {
   } catch (error) {
     toast(error.message, "error");
     button.disabled = false;
-    button.textContent = "Place order →";
+    button.textContent = label;
   }
 }
 
@@ -457,16 +547,16 @@ function renderCustomerTicket(note = "") {
   if (!order) return;
   const trackingUrl = `${location.origin}/track?shop=${encodeURIComponent(state.shopSlug)}&ticket=${encodeURIComponent(order.ticket)}#${state.trackingToken}`;
   const message = STATUS_COPY[order.status] || STATUS_COPY.awaiting_payment;
-  const summaryItems = (order.items || []).map((item) => `<div class="summary-line"><span>${esc(item.name)} · ${item.pages ?? "Pages to confirm"}${item.pages == null ? "" : ` pages × ${item.copies}`}</span><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div>`).join("");
-  const content = `<section class="surface ticket-card"><p class="eyebrow">Your print ticket</p><h1 class="ticket-number">${esc(order.ticket)}</h1><span class="ticket-status">${esc(pretty(order.status))}</span><p>${esc(message)}</p>${renderNotice(note)}
-    <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " · at counter" : ""}</strong></div>
+  const summaryItems = (order.items || []).map((item) => `<div class="summary-line"><span>${esc(item.name)}, ${item.pages ?? "Pages to confirm"}${item.pages == null ? "" : ` pages × ${item.copies}`}</span><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div>`).join("");
+  const content = `<section class="surface ticket-card"><h1 class="ticket-heading">Your print ticket</h1><p class="ticket-number">${esc(order.ticket)}</p><span class="ticket-status">${esc(pretty(order.status))}</span><p>${esc(message)}</p>${renderNotice(note)}
+    <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>
     ${summaryItems}${order.status === "payment_verification" ? `<div class="notice">No payment has been collected. The shop will confirm the page count and final price first.</div>` : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`}<p class="micro">Keep this ticket and show it at ${esc(state.shop.name)}.</p>
     <div class="ticket-actions"><button class="btn" type="button" data-share-ticket>Share ticket</button><button class="btn secondary" type="button" data-print-ticket>Save / print ticket</button><a class="btn secondary" href="${esc(trackingUrl)}">Open tracking link</a></div>
   </section>`;
   renderCustomerShell(content, "ticket");
   document.querySelector("[data-share-ticket]")?.addEventListener("click", async () => {
     try {
-      if (navigator.share) await navigator.share({ title: `Print ticket ${order.ticket}`, text: `${state.shop.name} · ${order.ticket}`, url: trackingUrl });
+      if (navigator.share) await navigator.share({ title: `Print ticket ${order.ticket}`, text: `${state.shop.name}, ${order.ticket}`, url: trackingUrl });
       else { await navigator.clipboard.writeText(trackingUrl); toast("Tracking link copied.", "success"); }
     } catch (error) { if (error.name !== "AbortError") toast("Could not share the tracking link.", "error"); }
   });
@@ -477,11 +567,12 @@ async function renderTrackingPage() {
   const params = new URLSearchParams(location.search);
   const slug = params.get("shop") || "";
   const ticket = params.get("ticket") || "";
-  const token = decodeURIComponent(location.hash.slice(1));
+  let token;
+  try { token = decodeURIComponent(location.hash.slice(1)); } catch { token = ""; }
   if (!slug || !ticket || !token) {
-    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark("S")}<span>Track an order</span></div></div><section class="surface ticket-card"><h1>Open your secure tracking link</h1><p>The link includes a private verification token. Open the link from the order ticket to see progress.</p><div class="field"><label for="ticket-link">Tracking link</label><input id="ticket-link" type="url" placeholder="Paste the complete link from your ticket"></div><button class="btn" type="button" data-open-track>Open tracking</button></section></div></main>`;
+    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark()}<span>Track an order</span></div></div><section class="surface ticket-card"><h1>Open your secure tracking link</h1><p>Paste the private link from your print ticket to see the latest status.</p><div class="field"><label for="ticket-link">Tracking link</label><input id="ticket-link" type="url"></div><button class="btn accent spaced" type="button" data-open-track>Open tracking</button> <a class="btn subtle" href="/">New order</a></section></div></main>`;
     document.querySelector("[data-open-track]")?.addEventListener("click", () => {
-      try { const target = new URL(document.getElementById("ticket-link").value); if (target.origin !== location.origin) throw new Error(); location.href = target.href; }
+      try { const target = new URL(document.getElementById("ticket-link").value); if (target.origin !== location.origin || target.pathname !== "/track" || !target.searchParams.get("ticket") || !target.searchParams.get("shop") || !target.hash) throw new Error(); location.href = target.href; }
       catch { toast("Paste a valid tracking link for this shop.", "error"); }
     });
     return;
@@ -499,23 +590,23 @@ async function renderTrackingPage() {
       ? `<button class="btn accent" data-track-pay>Pay online</button>` : "";
     const price = order.status === "payment_verification" ? `<div class="notice">The shop has not collected payment. The final total will appear here after page-count review.</div>`
       : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`;
-    const content = `<section class="surface ticket-card"><p class="eyebrow">Order tracking</p><h1 class="ticket-number">${esc(order.ticket)}</h1><span class="ticket-status">${esc(pretty(order.status))}</span><p>${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${order.customer_notice ? renderNotice(order.customer_notice) : ""}
+    const content = `<section class="surface ticket-card"><h1 class="ticket-heading">Order tracking</h1><p class="ticket-number">${esc(order.ticket)}</p><span class="ticket-status">${esc(pretty(order.status))}</span><p>${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${order.customer_notice ? renderNotice(order.customer_notice) : ""}
       <div class="timeline">${["payment_verification", "awaiting_payment", "confirmed", "queued", "printing", "ready_for_collection", "completed"].map((status) => `<div class="timeline-row ${status === order.status ? "current" : ""}"><span class="timeline-dot"></span><span>${esc(pretty(status))}</span>${status === order.status ? `<small class="micro">Current</small>` : ""}</div>`).join("")}</div>
-      <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " · at counter" : ""}</strong></div>${price}<div class="ticket-actions">${payButton}<a class="btn secondary" href="${esc(location.href)}">Copyable tracking link</a></div><p class="micro">Last updated ${esc(dateTime(order.updated_at))}. This page refreshes automatically.</p></section>`;
+      <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>${price}<div class="ticket-actions">${payButton}<a class="btn secondary" href="/?shop=${encodeURIComponent(slug)}">New order</a></div><p class="micro">Last updated ${esc(dateTime(order.updated_at))}. This page refreshes automatically.</p></section>`;
     renderCustomerShell(content, "ticket");
     document.querySelector("[data-track-pay]")?.addEventListener("click", async () => {
       state.placedOrder = { ...order, items: [] };
       await launchRazorpay(state.placedOrder);
     });
   } catch (error) {
-    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark("S")}<span>Order tracking</span></div></div><section class="surface ticket-card">${renderNotice("This ticket could not be verified. Open the private tracking link that came with your order.", "error")}<p>${esc(error.message)}</p></section></div></main>`;
+    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark()}<span>Order tracking</span></div></div><section class="surface ticket-card">${renderNotice("This ticket could not be verified. Open the private tracking link that came with your order.", "error")}<p>${esc(error.message)}</p></section></div></main>`;
   }
 }
 
 const OWNER_NAV = [
-  ["overview", "Overview", "◷"], ["orders", "Orders", "▤"], ["queue", "Print queue", "▧"],
-  ["payments", "Payments & reports", "₹"], ["settings", "Shop settings", "⚙"],
-  ["agent", "Print Agent", "⌁"], ["staff", "Staff access", "♙"],
+  ["overview", "Overview"], ["orders", "Orders"], ["queue", "Print queue"],
+  ["payments", "Payments & reports"], ["settings", "Shop settings"],
+  ["agent", "Print Agent"], ["staff", "Staff access"],
 ];
 const ORDER_STATUSES = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing",
   "printing", "partially_completed", "ready_for_collection", "completed", "cancelled", "failed"];
@@ -533,12 +624,12 @@ function ownerNotice(text, kind = "") {
 function renderOwnerLogin(message = "") {
   state.owner = null;
   root.innerHTML = `<main class="customer-page"><section class="surface admin-login">
-    <div class="wordmark">${brandMark("S")}<span>Smart Xerox <small class="micro">Shop workspace</small></span></div>
-    <h1>Welcome back</h1><p>Sign in to manage shop orders, payments, and printing.</p>${ownerNotice(message, "error")}
+    <div class="wordmark">${brandMark()}<span>Smart Xerox <small class="micro">Shop workspace</small></span></div>
+    <h1>Shop sign in</h1><p>Manage orders, payments, and printing from one place.</p>${ownerNotice(message, "error")}
     <form data-owner-login><div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" required></div>
     <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
     <button class="btn full" type="submit">Sign in</button></form>
-    <p class="micro">Customer orders are placed from your shop QR code.</p></section></main>`;
+    <p class="micro"><a href="/">Place a print order</a></p></section></main>`;
   document.querySelector("[data-owner-login]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = event.currentTarget.querySelector("button[type=submit]");
@@ -590,12 +681,13 @@ function renderOwnerShell() {
   const owner = state.owner;
   if (!owner) return renderOwnerLogin();
   const isPlatformAdmin = owner.user.global_role === "super_admin";
-  const platformNav = isPlatformAdmin ? [["platform", "Platform", "◈"]] : [];
+  const platformNav = isPlatformAdmin ? [["platform", "Platform"]] : [];
   const nav = [...platformNav, ...(owner.shop ? OWNER_NAV : [])];
-  const shopSelect = isPlatformAdmin && owner.shops.length ? `<label class="sidebar-shop-select"><span>Manage a shop</span><select data-shop-select><option value="">Platform view</option>${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? " · suspended" : ""}</option>`).join("")}</select></label>` :
+  const shopSelect = isPlatformAdmin && owner.shops.length ? `<label class="sidebar-shop-select"><span>Manage a shop</span><select data-shop-select><option value="">Platform view</option>${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? ", suspended" : ""}</option>`).join("")}</select></label>` :
     `<div class="sidebar-shop"><strong>${esc(owner.shop?.name || "No shop yet")}</strong><span>${esc(owner.shop ? `/${owner.shop.slug}` : "Create your first shop")}</span></div>`;
-  const navButtons = nav.map(([id, label, icon]) => `<button type="button" data-owner-view="${id}" class="${state.ownerView === id ? "active" : ""}"><span class="nav-icon" aria-hidden="true">${icon}</span>${label}</button>`).join("");
-  const mobileNav = nav.filter((item) => item[0] !== "staff").slice(0, 5).map(([id, label, icon]) => `<button type="button" data-owner-view="${id}" class="${state.ownerView === id ? "active" : ""}"><span class="nav-icon" aria-hidden="true">${icon}</span><span>${esc(label.split(" ")[0])}</span></button>`).join("");
+  const navButtons = nav.map(([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`).join("");
+  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", platform: "Platform" };
+  const mobileNav = nav.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
   const titles = {
     overview: ["Shop overview", "A live view of today's shop activity."],
     orders: ["Orders", "Search and manage customer print orders."],
@@ -608,14 +700,14 @@ function renderOwnerShell() {
   };
   const [title, subtitle] = titles[state.ownerView] || titles.overview;
   const initials = (owner.user.name || owner.user.email || "S").slice(0, 1).toUpperCase();
-  root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar"><div class="wordmark">${brandMark("S")}<span>Smart Xerox</span></div>${shopSelect}
+  root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar"><div class="wordmark">${brandMark()}<span>Smart Xerox</span></div>${shopSelect}
       <nav class="side-nav" aria-label="Shop navigation">${navButtons}</nav>
-      <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">↗ Customer order page</a><button type="button" data-owner-logout>Sign out</button></div></aside>
+      <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">Customer order page</a><button type="button" data-owner-logout>Sign out</button></div></aside>
     <main class="admin-main"><header class="admin-topbar"><div class="admin-heading"><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
-      <button class="btn secondary small" type="button" data-notifications>Notifications <span data-unread-count></span></button>
+      <button class="btn secondary small" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Notifications</span> <span data-unread-count></span></button>
       ${owner.shop ? `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>` : `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>`}</div></header>
       <div class="admin-content" id="owner-content"><div class="loading-block">Loading shop data…</div></div></main>
-    <nav class="admin-mobilebar" aria-label="Mobile navigation">${mobileNav}</nav></div>`;
+    <nav class="admin-mobilebar" aria-label="Mobile navigation">${mobileNav}<button type="button" data-owner-logout>Sign out</button></nav></div>`;
   document.querySelectorAll("[data-owner-view]").forEach((button) => button.addEventListener("click", () => {
     state.ownerView = button.dataset.ownerView;
     state.selectedOrder = null;
@@ -629,11 +721,12 @@ function renderOwnerShell() {
     renderOwnerShell();
     void loadOwnerView();
   });
-  document.querySelector("[data-owner-logout]")?.addEventListener("click", async () => {
+  document.querySelectorAll("[data-owner-logout]").forEach(button => button.addEventListener("click", async () => {
     try { await api("/api/auth/logout", { method: "POST", body: {} }); } catch {}
     state.owner = null; state.csrf = ""; state.selectedOrder = null;
     renderOwnerLogin("You have signed out.");
-  });
+  }));
+  document.querySelector(".admin-mobilebar .active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   document.querySelector("[data-notifications]")?.addEventListener("click", () => void showNotifications());
 }
 
@@ -646,7 +739,7 @@ async function loadOwnerView() {
   if (!state.owner) return;
   if (state.ownerView === "platform") return loadPlatformView();
   if (!state.owner.shop) {
-    ownerContent(`<section class="surface empty-state"><span class="empty-mark">＋</span><h3>No shop is connected</h3><p>Create a shop from the platform view to start receiving print orders.</p><button class="btn" data-platform-open>Open platform</button></section>`);
+    ownerContent(`<section class="surface empty-state"><h3>No shop is connected</h3><p>Create a shop from the platform view to start receiving print orders.</p><button class="btn" data-platform-open>Open platform</button></section>`);
     document.querySelector("[data-platform-open]")?.addEventListener("click", () => { state.ownerView = "platform"; renderOwnerShell(); void loadOwnerView(); });
     return;
   }
@@ -671,27 +764,44 @@ async function loadOverview() {
   state.agents = agentResult.agents || [];
   const d = dashboard.dashboard;
   const cards = [
-    ["Today's orders", d.today_orders, "New tickets today", "◷"],
-    ["Total orders", d.total_orders, "All tickets in this shop", "▤"],
-    ["Waiting", d.pending_orders, "Orders not yet completed", "▤"],
-    ["Printing", d.printing_orders, "Currently being handled", "▧"],
-    ["Completed", d.completed_orders, `${d.failed_orders} failed or needs review`, "✓"],
-    ["Today's revenue", money(d.today_revenue_paise), "Verified payments received", "₹"],
-    ["Payments pending", money(d.pending_amount_paise), "Orders not yet paid", "◌"],
-    ["Pages printed", d.printed.pages, `${d.printed.bw_pages} B&W · ${d.printed.color_pages} color`, "▤"],
-    ["Print Agents", d.print_agents_online ? "Online" : "Offline", `${d.print_agents_online} connected device${d.print_agents_online === 1 ? "" : "s"}`, "⌁"],
+    ["Today's orders", d.today_orders, "New tickets today"],
+    ["Waiting", d.pending_orders, "Orders not yet completed"],
+    ["Printing", d.printing_orders, "Currently being handled"],
+    ["Completed", d.completed_orders, `${d.failed_orders} failed or needs review`],
   ];
-  const cardHtml = cards.map(([label, value, foot, icon]) => `<article class="surface stat-card"><div class="stat-top"><span>${esc(label)}</span><span class="stat-icon">${icon}</span></div><div class="stat-value">${esc(value)}</div><div class="stat-foot">${esc(foot)}</div></article>`).join("");
+  const cardHtml = cards.map(([label, value, foot]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div><div class="stat-foot">${esc(foot)}</div></article>`).join("");
+  const facts = [
+    ["Total orders", d.total_orders, "All tickets in this shop"],
+    ["Today's revenue", money(d.today_revenue_paise), "Verified payments received"],
+    ["Payments pending", money(d.pending_amount_paise), "Orders not yet paid"],
+    ["Pages printed", d.printed.pages, `${d.printed.bw_pages} B&W, ${d.printed.color_pages} color`],
+    ["Print Agents", d.print_agents_online ? "Online" : "Offline", `${d.print_agents_online} connected device${d.print_agents_online === 1 ? "" : "s"}`],
+  ];
+  const factHtml = facts.map(([label, value, detail]) => `<div class="overview-fact"><dt>${esc(label)}</dt><dd>${esc(value)}</dd><small>${esc(detail)}</small></div>`).join("");
   const recent = orders.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Customer</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead><tbody>${orders.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in customer")}<div class="table-secondary">${esc(order.customer_phone || "No phone provided")}</div></td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No orders yet", "New QR orders will appear here.");
-  ownerContent(`<div class="stats-grid">${cardHtml}</div><section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Recent orders</h2><p>Latest customer tickets across this shop.</p></div><button class="btn secondary small" data-go-orders>All orders</button></div>${recent}</section>
+  ownerContent(`<div class="stats-grid">${cardHtml}</div><dl class="overview-facts">${factHtml}</dl><section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Recent orders</h2><p>Latest customer tickets across this shop.</p></div><button class="btn secondary small" data-go-orders>All orders</button></div>${recent}</section>
     ${state.agents.length ? `<section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Printer connections</h2><p>Agent heartbeat and local printer status.</p></div><button class="btn secondary small" data-go-agent>Manage agents</button></div>${state.agents.map(renderAgentCard).join("")}</section>` : `<section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Automatic printing</h2><p>Pair the shop computer to receive approved print jobs.</p></div><button class="btn secondary small" data-go-agent>Set up Print Agent</button></div><p class="micro">Manual printing is available now. Automatic printing requires an agent paired to a local printer.</p></section>`}`);
-  document.querySelectorAll("[data-open-order]").forEach((row) => row.addEventListener("click", () => openOrder(row.dataset.openOrder)));
+  bindOrderRows();
   document.querySelector("[data-go-orders]")?.addEventListener("click", () => setOwnerView("orders"));
   document.querySelector("[data-go-agent]")?.addEventListener("click", () => setOwnerView("agent"));
 }
 
 function emptyState(title, message) {
-  return `<div class="empty-state"><span class="empty-mark">⌁</span><h3>${esc(title)}</h3><p>${esc(message)}</p></div>`;
+  return `<div class="empty-state"><h3>${esc(title)}</h3><p>${esc(message)}</p></div>`;
+}
+
+function bindOrderRows() {
+  document.querySelectorAll("tr[data-open-order]").forEach((row) => {
+    row.tabIndex = 0;
+    row.setAttribute("aria-label", `Open order ${row.querySelector(".table-primary")?.textContent || ""}`);
+    row.addEventListener("click", () => openOrder(row.dataset.openOrder));
+    row.addEventListener("keydown", (event) => {
+      if (event.target === row && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        openOrder(row.dataset.openOrder);
+      }
+    });
+  });
 }
 
 function setOwnerView(view) {
@@ -712,9 +822,9 @@ async function loadOrders() {
     <label class="field"><span class="sr-only">Order status</span><select data-filter="status"><option value="">All order statuses</option>${ORDER_STATUSES.map((status) => `<option value="${status}" ${filters.status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
     <label class="field"><span class="sr-only">Payment status</span><select data-filter="payment_status"><option value="">All payment statuses</option>${["pending", "paid", "failed", "refunded"].map((status) => `<option value="${status}" ${filters.payment_status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
     <label class="field"><span class="sr-only">From</span><input data-filter="from" type="date" value="${esc(filters.from)}" aria-label="From date"></label><label class="field"><span class="sr-only">To</span><input data-filter="to" type="date" value="${esc(filters.to)}" aria-label="To date"></label>
-    <button class="btn secondary small" data-clear-filters>Clear</button></div><p class="micro">${result.total} order${result.total === 1 ? "" : "s"} found · newest first</p>${rows}
+    <button class="btn secondary small" data-clear-filters>Clear</button></div><p class="micro">${result.total} order${result.total === 1 ? "" : "s"} found, newest first</p>${rows}
     <div class="pagination"><span>Showing ${result.orders.length ? result.offset + 1 : 0}–${result.offset + result.orders.length} of ${result.total}</span><div class="detail-actions"><button class="btn secondary small" data-page="prev" ${result.offset <= 0 ? "disabled" : ""}>Previous</button><button class="btn secondary small" data-page="next" ${result.offset + result.orders.length >= result.total ? "disabled" : ""}>Next</button></div></div></section>`);
-  document.querySelectorAll("[data-open-order]").forEach((row) => row.addEventListener("click", () => openOrder(row.dataset.openOrder)));
+  bindOrderRows();
   document.querySelectorAll("[data-filter]").forEach((input) => input.addEventListener(input.type === "search" ? "input" : "change", () => {
     state.ownerFilters[input.dataset.filter] = input.value;
     state.ownerFilters.offset = 0;
@@ -737,16 +847,16 @@ async function loadOrderDetail(orderId) {
   const order = result.order;
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
-    const opts = `${pretty(settings.color)} · ${pretty(settings.sides)} · ${esc(settings.paper_size)} · ${settings.copies} copy${settings.copies === 1 ? "" : "ies"} · ${esc(settings.page_selection || "all pages")}`;
-    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages · ${sizeLabel(doc.size_bytes)} · ${opts}</small></div>
+    const opts = `${pretty(settings.color)}, ${pretty(settings.sides)}, ${esc(settings.paper_size)}, ${settings.copies} copy${settings.copies === 1 ? "" : "ies"}, ${esc(settings.page_selection || "all pages")}`;
+    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small></div>
       <button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">Download</button></div>`;
   }).join("");
   const pageReview = order.status === "payment_verification" ? `<section class="surface detail-section"><h2>Verify pages and confirm the price</h2><p class="micro">Enter the page count you checked. The server will recalculate the order total and notify the customer before payment.</p>
-    <form class="settings-form" data-page-review>${order.documents.filter((doc) => doc.needs_review).map((doc) => `<label class="field"><span>${esc(doc.original_name)} · verify page count</span><input data-review-pages="${esc(doc.id)}" type="number" min="1" max="${state.settings?.general?.max_pages || 5000}" required></label>`).join("")}
+    <form class="settings-form" data-page-review>${order.documents.filter((doc) => doc.needs_review).map((doc) => `<label class="field"><span>${esc(doc.original_name)}, verify page count</span><input data-review-pages="${esc(doc.id)}" type="number" min="1" max="${state.settings?.general?.max_pages || 5000}" required></label>`).join("")}
     <label class="field"><span>Customer payment method</span><select name="payment_method" required>${order.available_payment_methods?.counter ? `<option value="counter">Pay at the counter</option>` : ""}${order.available_payment_methods?.razorpay ? `<option value="razorpay">Pay online using Razorpay</option>` : ""}</select></label>
     <button class="btn" type="submit" ${!order.available_payment_methods?.counter && !order.available_payment_methods?.razorpay ? "disabled" : ""}>Confirm count and final price</button></form>
     ${!order.available_payment_methods?.counter && !order.available_payment_methods?.razorpay ? ownerNotice("Enable counter payments or configure Razorpay before confirming a price.", "error") : ""}</section>` : "";
-  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)} · ${esc(job.error_message || job.status)} · attempt ${job.attempts + 1}</small></div>${statusBadge(job.status)}
+  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small></div>${statusBadge(job.status)}
     ${job.status === "queued" && job.method === "manual" ? `<button class="btn secondary small" data-manual-start="${job.id}">Mark printing</button>` : ""}
     ${["printing", "queued"].includes(job.status) && job.method === "manual" ? `<button class="btn secondary small" data-manual-done="${job.id}">Mark printed</button>` : ""}
     ${job.status === "failed" ? `<button class="btn secondary small" data-retry-method="${job.method}" data-retry-job="${job.id}">Retry ${job.method}</button>` : ""}
@@ -755,16 +865,16 @@ async function loadOrderDetail(orderId) {
   const statuses = ORDER_STATUSES.map((status) => `<option value="${status}" ${order.status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("");
   const jobsStarted = order.print_jobs.some((job) => ["claimed", "downloading", "submitting", "submitted", "spooler_reported", "printing", "completed"].includes(job.status));
   const canCancel = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing"].includes(order.status) && !jobsStarted;
-  ownerContent(`<div class="detail-actions"><button class="btn subtle small" data-back-orders>← All orders</button><button class="btn secondary small" data-refresh-order>Refresh order</button></div>
-    <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><p class="eyebrow">Order ticket</p><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
-      <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)} · ${esc(pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${money(order.total_paise)}</dd><dt>Subtotal / tax</dt><dd>${money(order.subtotal_paise)} / ${money(order.tax_paise)}</dd></dl>
+  ownerContent(`<div class="detail-actions"><button class="btn subtle small" data-back-orders>All orders</button><button class="btn secondary small" data-refresh-order>Refresh order</button></div>
+    <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
+      <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${money(order.total_paise)}</dd><dt>Subtotal / tax</dt><dd>${money(order.subtotal_paise)} / ${money(order.tax_paise)}</dd></dl>
       <div class="detail-actions">${order.payment_method === "counter" && order.payment_status !== "paid" ? `<button class="btn accent" data-counter-paid>Record counter payment received</button>` : ""}
         ${order.payment_status === "paid" && !order.print_jobs.some((job) => !["completed", "failed", "cancelled"].includes(job.status)) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="${order.print_jobs.some((job) => job.method === "manual")}">Create manual print jobs</button>${state.settings?.printing?.automatic_enabled !== false ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="${order.print_jobs.some((job) => job.method === "automatic")}">Approve automatic jobs</button>` : ""}` : ""}
         ${canCancel ? `<button class="btn danger small" data-cancel-order>Cancel order</button>` : ""}</div>
       <div class="detail-section"><h2>Uploaded documents</h2>${docs || emptyState("Documents unavailable", "No documents are attached to this order.")}</div>
       </section>${pageReview}<section class="surface detail-section"><h2>Print jobs</h2>${jobs}</section>
       <section class="surface detail-section"><h2>Order status</h2><form class="action-row" data-order-status><label class="field"><span class="sr-only">Status</span><select name="status">${statuses}</select></label><button class="btn secondary" type="submit">Update status</button></form><p class="micro">The server checks allowed status changes and requires verified payment before production.</p></section></div>
-      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(pretty(payment.provider))} · ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || "Counter record")} · ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
+      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(pretty(payment.provider))}, ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || "Counter record")}, ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
       ${order.payment_status === "paid" ? `<button class="btn secondary small" data-refund-order>Issue or record refund</button>` : ""}</section>
       <section class="surface detail-section"><h2>Pricing at order time</h2><pre class="code-box">${esc(JSON.stringify(order.pricing_snapshot, null, 2))}</pre></section></aside></div>`);
   document.querySelector("[data-back-orders]")?.addEventListener("click", () => { state.selectedOrder = null; void loadOrders(); });
@@ -863,8 +973,8 @@ async function loadQueue() {
   const result = await api("/api/admin/print-jobs");
   const jobs = result.jobs || [];
   const body = jobs.length ? jobs.map((job, index) => `<tr><td>${index + 1}</td><td><button class="table-link" data-open-order="${esc(job.order_id)}">${esc(job.ticket)}</button><div class="table-secondary">${esc(dateTime(job.created_at))}</div></td>
-    <td><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${job.page_count ?? "?"} pages · ${pretty(job.settings.color)} · ${pretty(job.settings.sides)} · ${esc(job.settings.paper_size)} · ${job.settings.copies} copies</div></td>
-    <td>${statusBadge(job.payment_status)}</td><td>${statusBadge(job.status)}<div class="table-secondary">${esc(job.method)}${job.agent_id ? ` · agent ${esc(job.agent_id.slice(0, 8))}` : ""}</div></td>
+    <td><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${job.page_count ?? "?"} pages, ${pretty(job.settings.color)}, ${pretty(job.settings.sides)}, ${esc(job.settings.paper_size)}, ${job.settings.copies} copies</div></td>
+    <td>${statusBadge(job.payment_status)}</td><td>${statusBadge(job.status)}<div class="table-secondary">${esc(job.method)}${job.agent_id ? `, agent ${esc(job.agent_id.slice(0, 8))}` : ""}</div></td>
     <td><div class="detail-actions">${job.status === "queued" ? `<button class="btn secondary small" data-queue-action="pause" data-job="${job.id}">Pause</button>` : ""}${job.status === "paused" ? `<button class="btn secondary small" data-queue-action="resume" data-job="${job.id}">Resume</button>` : ""}
       ${["queued", "paused"].includes(job.status) ? `<button class="btn subtle small" data-priority="-1" data-job="${job.id}" aria-label="Lower priority">↓</button><button class="btn subtle small" data-priority="1" data-job="${job.id}" aria-label="Raise priority">↑</button><button class="btn danger small" data-queue-action="cancel" data-job="${job.id}">Cancel job</button>` : ""}
       ${job.method === "automatic" && job.status === "failed" ? `<button class="btn secondary small" data-fallback="${job.order_id}">Move to manual</button>` : ""}
@@ -872,7 +982,7 @@ async function loadQueue() {
       ${job.method === "manual" && ["queued", "printing"].includes(job.status) ? `<button class="btn secondary small" data-manual-done="${job.id}">Confirm printed</button>` : ""}
       ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-queue="${job.id}" data-result="printed">Printed</button><button class="btn secondary small" data-resolve-queue="${job.id}" data-result="not_printed">Not printed</button>` : ""}
     </div></td></tr>`).join("") : "";
-  ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>All print jobs</h2><p>${jobs.length} tracked job${jobs.length === 1 ? "" : "s"} · queued work runs only after payment is verified.</p></div><button class="btn secondary small" data-refresh-queue>Refresh</button></div>
+  ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>All print jobs</h2><p>${jobs.length} tracked job${jobs.length === 1 ? "" : "s"}, queued work runs only after payment is verified.</p></div><button class="btn secondary small" data-refresh-queue>Refresh</button></div>
     ${jobs.length ? `<div class="table-wrap"><table><thead><tr><th>Position</th><th>Ticket</th><th>Document / settings</th><th>Payment</th><th>Job state</th><th>Actions</th></tr></thead><tbody>${body}</tbody></table></div>` : emptyState("Queue is clear", "Approved manual and automatic jobs will appear here.")}</section>
     <section class="notice detail-section spaced"><span>Automatic submissions can stay in “Submitting” if the connection drops. Check the local spooler before resolving that job as printed or not printed.</span></section>`);
   document.querySelector("[data-refresh-queue]")?.addEventListener("click", () => void loadQueue());
@@ -960,7 +1070,6 @@ function startRefund(order) {
     <form class="settings-form" data-refund-form><label class="field"><span>Amount (₹)</span><input name="amount" type="number" min="0.01" max="${(remaining / 100).toFixed(2)}" step="0.01" value="${(remaining / 100).toFixed(2)}" required></label>
     <label class="field"><span>Reason</span><input name="reason" maxlength="240" placeholder="Duplicate print, cancelled order, adjustment"></label>
     <div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Keep payment</button><button class="btn danger" type="submit">Submit refund</button></div></form>`);
-  document.querySelector("[data-modal-close]")?.addEventListener("click", closeModal);
   document.querySelector("[data-refund-form]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
@@ -1037,10 +1146,10 @@ function renderGeneralSettings() {
     <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="100" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
     <label class="field"><span>Maximum files per order</span><input name="max_files" type="number" min="1" max="30" value="${g.max_files}" required></label><label class="field"><span>Maximum pages per file</span><input name="max_pages" type="number" min="1" max="5000" value="${g.max_pages}" required></label></div>
     <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
-    <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Requires LibreOffice to be installed on this server\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? " · LibreOffice required" : ""}</label>`).join("")}</div><p class="micro">Word files are only enabled when the server can convert them with LibreOffice.</p></fieldset>
+    <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Requires LibreOffice to be installed on this server\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", LibreOffice required" : ""}</label>`).join("")}</div><p class="micro">Word files are only enabled when the server can convert them with LibreOffice.</p></fieldset>
     <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
     <fieldset class="option-box"><legend>Extra services</legend><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
-    <div class="action-row"><span class="micro">Currency is INR · time zone is Asia/Kolkata</span><button class="btn" type="submit">Save order settings</button></div></form>`;
+    <div class="action-row"><span class="micro">Currency is INR, time zone is Asia/Kolkata</span><button class="btn" type="submit">Save order settings</button></div></form>`;
 }
 
 function renderPrintingSettings() {
@@ -1156,7 +1265,7 @@ function renderPricingPreview() {
   const discount = beforeDiscount * discountRate / 100;
   const taxable = beforeDiscount - discount + fee;
   const tax = taxable * Number(form.querySelector('[name="tax_rate"]').value || 0) / 100;
-  output.textContent = `${pages} pages × ${copies} copies · ${units} billable ${duplex ? "sheets" : "sides"} per copy · ${money(Math.round(beforeDiscount * 100))} before discount · ${money(Math.round(discount * 100))} discount · ${money(Math.round((taxable + tax) * 100))} total (sample)`;
+  output.textContent = `${pages} pages × ${copies} copies, ${units} billable ${duplex ? "sheets" : "sides"} per copy, ${money(Math.round(beforeDiscount * 100))} before discount, ${money(Math.round(discount * 100))} discount, ${money(Math.round((taxable + tax) * 100))} total (sample)`;
 }
 
 async function loadShopQr() {
@@ -1208,8 +1317,8 @@ async function loadAgents() {
 }
 
 function renderAgentCard(agent) {
-  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? " · default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"} · ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
-  return `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(agent.name)}</strong><div class="table-secondary">${esc(agent.version || "Agent version unknown")} · last heartbeat ${esc(dateTime(agent.last_heartbeat_at))}</div></div>${statusBadge(agent.revoked_at ? "revoked" : agent.status)}</div>
+  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? ", default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"}, ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
+  return `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(agent.name)}</strong><div class="table-secondary">${esc(agent.version || "Agent version unknown")}, last heartbeat ${esc(dateTime(agent.last_heartbeat_at))}</div></div>${statusBadge(agent.revoked_at ? "revoked" : agent.status)}</div>
     <div class="printer-list">${printers}</div>${agent.active_job_id ? `<p class="micro">Active job: ${esc(agent.active_job_id)}</p>` : ""}${agent.last_error ? ownerNotice(agent.last_error, "error") : ""}
     ${!agent.revoked_at ? `<div class="detail-actions"><button class="btn danger small" data-revoke-agent="${esc(agent.id)}">Revoke device</button></div>` : ""}</article>`;
 }
@@ -1219,11 +1328,11 @@ async function loadStaff() {
   const staff = result.staff || [];
   const activity = activityResult.activity || [];
   const permissionInputs = (selected = {}) => STAFF_PERMISSIONS.map((permission) => `<label class="checkbox-line"><input type="checkbox" name="permission" value="${permission}" ${selected[permission] ? "checked" : ""}> ${esc(pretty(permission))}</label>`).join("");
-  const cards = staff.map((member) => `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(member.name)}</strong><div class="table-secondary">${esc(member.email)} · added ${esc(dateTime(member.created_at))}</div></div>${statusBadge(member.is_active ? "active" : "offline")}</div>
+  const cards = staff.map((member) => `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(member.name)}</strong><div class="table-secondary">${esc(member.email)}, added ${esc(dateTime(member.created_at))}</div></div>${statusBadge(member.is_active ? "active" : "offline")}</div>
     <form class="settings-form staff-permissions" data-staff-permissions="${esc(member.id)}"><div class="option-grid">${permissionInputs(member.permissions)}</div><div class="detail-actions"><button class="btn secondary small" type="submit">Save permissions</button><button class="btn subtle small" type="button" data-staff-toggle="${esc(member.id)}" data-enabled="${member.is_active ? "1" : "0"}">${member.is_active ? "Disable access" : "Re-enable access"}</button></div></form></article>`).join("");
   const activityRows = activity.map((item) => {
-    const details = Object.entries(item.details || {}).slice(0, 4).map(([key, value]) => `${pretty(key)}: ${String(value)}`).join(" · ");
-    return `<tr><td><span class="table-primary">${esc(pretty(item.action))}</span><div class="table-secondary">${esc(pretty(item.entity_type))}${item.entity_id ? ` · ${esc(item.entity_id.slice(0, 8))}` : ""}</div></td><td>${esc(item.actor_name || "System")}${details ? `<div class="table-secondary">${esc(details)}</div>` : ""}</td><td>${esc(dateTime(item.created_at))}</td></tr>`;
+    const details = Object.entries(item.details || {}).slice(0, 4).map(([key, value]) => `${pretty(key)}: ${String(value)}`).join(", ");
+    return `<tr><td><span class="table-primary">${esc(pretty(item.action))}</span><div class="table-secondary">${esc(pretty(item.entity_type))}${item.entity_id ? `, ${esc(item.entity_id.slice(0, 8))}` : ""}</div></td><td>${esc(item.actor_name || "System")}${details ? `<div class="table-secondary">${esc(details)}</div>` : ""}</td><td>${esc(dateTime(item.created_at))}</td></tr>`;
   }).join("");
   ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Add staff login</h2><p>Staff can only use the permissions you select for this shop.</p></div></div>
     <form class="settings-form" data-create-staff><div class="field-row three"><label class="field"><span>Full name</span><input name="name" maxlength="120" required></label><label class="field"><span>Email address</span><input name="email" type="email" required></label><label class="field"><span>Temporary password</span><input name="password" type="password" minlength="12" autocomplete="new-password" required></label></div><fieldset class="option-box"><legend>Permissions</legend><div class="option-grid">${permissionInputs({ "orders.view": true })}</div></fieldset><div class="action-row"><span class="micro">Share the temporary password securely and ask staff to change it.</span><button class="btn" type="submit">Create staff login</button></div></form></section>
@@ -1256,7 +1365,7 @@ async function loadPlatformView() {
   const [shops, stats] = await Promise.all([api("/api/super-admin/shops"), api("/api/super-admin/analytics")]);
   state.owner.shops = shops.shops;
   const a = stats.analytics;
-  const rows = shops.shops.map((shop) => `<tr><td><span class="table-primary">${esc(shop.name)}</span><div class="table-secondary">/${esc(shop.slug)} · created ${esc(dateTime(shop.created_at))}</div></td><td>${shop.order_count}</td><td>${statusBadge(shop.status)}</td><td><div class="detail-actions"><button class="btn secondary small" data-manage-shop="${esc(shop.slug)}">Manage shop</button><button class="btn ${shop.status === "active" ? "danger" : "secondary"} small" data-shop-action="${shop.status === "active" ? "suspend" : "activate"}" data-shop-id="${esc(shop.id)}">${shop.status === "active" ? "Suspend" : "Activate"}</button></div></td></tr>`).join("");
+  const rows = shops.shops.map((shop) => `<tr><td><span class="table-primary">${esc(shop.name)}</span><div class="table-secondary">/${esc(shop.slug)}, created ${esc(dateTime(shop.created_at))}</div></td><td>${shop.order_count}</td><td>${statusBadge(shop.status)}</td><td><div class="detail-actions"><button class="btn secondary small" data-manage-shop="${esc(shop.slug)}">Manage shop</button><button class="btn ${shop.status === "active" ? "danger" : "secondary"} small" data-shop-action="${shop.status === "active" ? "suspend" : "activate"}" data-shop-id="${esc(shop.id)}">${shop.status === "active" ? "Suspend" : "Activate"}</button></div></td></tr>`).join("");
   ownerContent(`<div class="stats-grid"><article class="surface stat-card"><div class="stat-top">Registered shops</div><div class="stat-value">${a.shops}</div></article><article class="surface stat-card"><div class="stat-top">Active shops</div><div class="stat-value">${a.active_shops}</div></article><article class="surface stat-card"><div class="stat-top">Platform orders</div><div class="stat-value">${a.orders}</div></article><article class="surface stat-card"><div class="stat-top">Verified revenue</div><div class="stat-value">${money(a.revenue_paise)}</div></article></div>
     <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Registered shops</h2><p>Create an isolated shop workspace or temporarily suspend customer checkout.</p></div><button class="btn secondary small" data-create-shop-open>Create shop</button></div>
     ${rows ? `<div class="table-wrap"><table><thead><tr><th>Shop</th><th>Orders</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyState("No shops yet", "Create a shop account to start onboarding.")}</section>`);
@@ -1278,7 +1387,6 @@ function showCreateShopModal() {
     <label class="field"><span>Shop name</span><input name="name" maxlength="120" required></label><div class="field-row"><label class="field"><span>Public URL slug</span><input name="slug" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="campus-copy" required></label><label class="field"><span>Contact phone</span><input name="phone"></label></div>
     <label class="field"><span>Address</span><input name="address"></label><div class="field-row"><label class="field"><span>Owner name</span><input name="owner_name" required></label><label class="field"><span>Owner email</span><input name="owner_email" type="email" required></label></div><label class="field"><span>Temporary password (12+ characters)</span><input name="owner_password" type="password" minlength="12" required></label>
     <div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Cancel</button><button class="btn" type="submit">Create shop</button></div></form>`);
-  document.querySelector("[data-modal-close]")?.addEventListener("click", closeModal);
   document.querySelector("[data-create-shop]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const data = Object.fromEntries(new FormData(event.currentTarget));
     try { await api("/api/super-admin/shops", { method: "POST", body: data }); closeModal(); toast("Shop created.", "success"); await startOwner(); }
@@ -1293,12 +1401,19 @@ function showModal(title, content) {
   backdrop.innerHTML = `<section class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="icon-btn" aria-label="Close dialog" data-modal-close>×</button></div>${content}</section>`;
   document.body.append(backdrop); state.modal = backdrop;
   backdrop.addEventListener("click", (event) => { if (event.target === backdrop) closeModal(); });
-  backdrop.querySelector("[data-modal-close]")?.addEventListener("click", closeModal);
+  state.previousFocus = document.activeElement;
+  root.inert = true;
+  backdrop.querySelectorAll("[data-modal-close]").forEach(button => button.addEventListener("click", closeModal));
   backdrop.querySelector("input,button,select")?.focus();
 }
 
 function closeModal() {
-  state.modal?.remove(); state.modal = null;
+  if (!state.modal) return;
+  state.modal.remove();
+  state.modal = null;
+  root.inert = false;
+  state.previousFocus?.focus();
+  state.previousFocus = null;
 }
 
 async function refreshNotifications() {
@@ -1308,7 +1423,7 @@ async function refreshNotifications() {
     state.notifications = result.notifications || [];
     const unread = state.notifications.filter((item) => !item.read_at).length;
     const badge = document.querySelector("[data-unread-count]");
-    if (badge) badge.textContent = unread ? `· ${unread}` : "";
+    if (badge) badge.textContent = unread ? String(unread) : "";
   } catch {}
 }
 
@@ -1330,7 +1445,7 @@ function startApplication() {
     void startOwner();
     clearInterval(state.ownerPoll);
     state.ownerPoll = setInterval(() => {
-      if (!state.owner || !["overview", "orders", "queue", "payments"].includes(state.ownerView) || state.modal) return;
+      if (!state.owner || !["overview", "orders", "queue", "payments"].includes(state.ownerView) || state.modal || document.activeElement?.closest("input,select,textarea")) return;
       void loadOwnerView(); void refreshNotifications();
     }, 15000);
   } else if (location.pathname.startsWith("/track")) {
