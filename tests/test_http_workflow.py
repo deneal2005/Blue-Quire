@@ -67,6 +67,118 @@ class HttpWorkflowTests(unittest.TestCase):
     def admin_headers(self):
         return {"X-CSRF-Token": self.csrf, "X-Shop-Slug": "north-copy"}
 
+    def test_live_print_layout_quote_replacement_and_private_output(self):
+        import io
+        from pypdf import PdfWriter, PdfReader
+        prices = {"rates": {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125,
+                                  "color_simplex_per_side": 1000, "color_duplex_per_sheet": 750}},
+                  "minimum_order_paise": 0, "service_fee_paise": 0, "tax_rate_bps": 0,
+                  "binding_per_copy_paise": 0, "stapling_per_copy_paise": 0}
+        self.assertEqual(self.call("PUT", "/api/admin/settings", {"key": "pricing", "value": prices}, self.admin_headers())[0], 200)
+        base = "/api/public/shops/north-copy"
+        _, draft = self.call("POST", base + "/drafts", headers={"Idempotency-Key": "layout-draft-001"})
+        headers = {"X-Order-Draft": draft["token"]}
+        writer = PdfWriter()
+        for _ in range(16): writer.add_blank_page(595, 842)
+        buff = io.BytesIO(); writer.write(buff); pdf = buff.getvalue()
+        boundary = "layout-test"
+        def upload(path, data, name="study.pdf"):
+            body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+            return self.call("POST", path, headers=headers, raw=body, content_type=f"multipart/form-data; boundary={boundary}")
+        status, doc = upload(base + "/documents", pdf)
+        self.assertEqual(status, 201, doc)
+        doc_id = doc["documents"][0]["id"]
+        route = base + "/documents/" + doc_id
+        self.assertEqual(upload(route + "/replace", b"invalid")[0], 422)
+        self.assertEqual(self.call("GET", base + "/documents", headers=headers)[1]["documents"][0]["id"], doc_id)
+        status, replaced = upload(route + "/replace", pdf, "updated.pdf")
+        self.assertEqual(status, 200, replaced)
+        doc_id = replaced["document"]["id"]
+        route = base + "/documents/" + doc_id
+        self.assertEqual(self.call("GET", route + "/preview", headers={"X-Order-Draft": "wrong"})[0], 401)
+        self.assertEqual(self.call("GET", route + "/preview", headers={"X-Order-Draft": draft["token"]})[0], 200)
+        for n, singles, doubles in ((1,16,8),(2,8,4),(4,4,2)):
+            for sides, sheets in (("single", singles), ("double", doubles)):
+                status, updated = self.call("PATCH", route + "/settings", {"settings": {"pages_per_sheet": n, "sides": sides}}, headers)
+                self.assertEqual(status, 200, updated)
+                self.assertEqual(updated["quote"]["items"][0]["physical_sheets"], sheets)
+                self.assertEqual(updated["quote"]["total_paise"], sheets * (125 if sides == "double" else 200))
+        request = urllib.request.Request(self.base + route + "/preview?page=4", headers=headers)
+        with self.client.open(request, timeout=15) as response:
+            self.assertEqual(response.headers["X-Preview-Pages"], "4")
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+            self.assertTrue(response.read().startswith(b"\x89PNG"))
+        status, placed = self.call("POST", base + "/orders", {"customer_name": "Study user", "customer_phone": "9876543210", "payment_method": "counter"}, {**headers, "Idempotency-Key": "layout-order-001"})
+        self.assertEqual(status, 201, placed)
+        order_id = placed["order"]["id"]
+        self.assertEqual(self.call("GET", route + "/preview", headers=headers)[0], 404)
+        admin_route = f"/api/admin/orders/{order_id}/documents/{doc_id}"
+        status, prepared = self.call("GET", admin_route + "/print", headers=self.admin_headers())
+        self.assertEqual(status, 200, prepared if status != 200 else "")
+        self.assertEqual(len(PdfReader(io.BytesIO(prepared)).pages), 4)
+        self.assertEqual(self.call("GET", admin_route + "/original", headers=self.admin_headers())[1], pdf)
+        self.assertEqual(self.call("GET", admin_route + "/print", headers={**self.admin_headers(), "X-Shop-Slug": "south-copy"})[0], 403)
+        with connect() as conn:
+            accesses = conn.execute("SELECT shop_id, actor_id, details_json FROM audit_log WHERE action='document.accessed' AND entity_id=?", (doc_id,)).fetchall()
+            self.assertEqual(len(accesses), 2)
+            self.assertTrue(all(r["shop_id"] == self.shop_id and r["actor_id"] == self.owner_id for r in accesses))
+            self.assertEqual({json.loads(r["details_json"])["representation"] for r in accesses}, {"original", "print"})
+
+    def test_optional_binding_is_per_copy_and_requires_finishing_confirmation(self):
+        import io
+        from pypdf import PdfWriter
+        admin = self.admin_headers()
+        base = "/api/public/shops/north-copy"
+        general = self.call("GET", "/api/admin/settings", headers=admin)[1]["settings"]["general"]
+        general["enabled_add_ons"] = ["binding"]
+        self.assertEqual(self.call("PUT", "/api/admin/settings", {"key": "general", "value": general}, admin)[0], 200)
+        prices = self.call("GET", "/api/admin/settings", headers=admin)[1]["settings"]["pricing"]
+        prices.update({"rates": {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125,
+                                         "color_simplex_per_side": 1000, "color_duplex_per_sheet": 750}},
+                       "binding_per_copy_paise": 1500})
+        self.assertEqual(self.call("PUT", "/api/admin/settings", {"key": "pricing", "value": prices}, admin)[0], 200)
+        shop = self.call("GET", base)[1]["shop"]
+        self.assertEqual(shop["add_on_prices_paise"], {"binding": 1500})
+        self.assertNotIn("binding", self.call("GET", "/api/public/shops/south-copy")[1]["shop"]["add_ons"])
+        _, draft = self.call("POST", base + "/drafts", headers={"Idempotency-Key": "binding-draft-001"})
+        headers = {"X-Order-Draft": draft["token"]}
+        writer = PdfWriter()
+        for _ in range(16): writer.add_blank_page(595, 842)
+        buff = io.BytesIO(); writer.write(buff)
+        boundary = "binding-test"
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"notes.pdf\"\r\nContent-Type: application/pdf\r\n\r\n").encode() + buff.getvalue() + f"\r\n--{boundary}--\r\n".encode()
+        status, uploaded = self.call("POST", base + "/documents", headers=headers, raw=body, content_type=f"multipart/form-data; boundary={boundary}")
+        self.assertEqual(status, 201, uploaded)
+        doc_id = uploaded["documents"][0]["id"]
+        route = base + "/documents/" + doc_id + "/settings"
+        status, updated = self.call("PATCH", route, {"settings": {"pages_per_sheet": 4, "sides": "double", "copies": 2}}, headers)
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["quote"]["total_paise"], 500)
+        status, updated = self.call("PATCH", route, {"settings": {"add_ons": ["binding"]}}, headers)
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["quote"]["total_paise"], 3500)
+        self.assertEqual(updated["quote"]["items"][0]["add_on_lines"], [{"service": "binding", "unit_rate_paise": 1500, "copies": 2, "total_paise": 3000}])
+        self.assertEqual(updated["quote"]["items"][0]["physical_sheets"], 4)
+        self.assertEqual(self.call("PATCH", route, {"settings": {"add_ons": []}}, headers)[1]["quote"]["total_paise"], 500)
+        self.assertEqual(self.call("PATCH", route, {"settings": {"add_ons": ["binding"]}}, headers)[0], 200)
+        status, placed = self.call("POST", base + "/orders", {"payment_method": "counter"}, {**headers, "Idempotency-Key": "binding-order-001"})
+        self.assertEqual(status, 201, placed)
+        order = placed["order"]
+        self.assertEqual(order["items"][0]["add_ons"], ["binding"])
+        track = base + "/orders/" + order["ticket"]
+        track_headers = {"X-Tracking-Token": placed["tracking_token"]}
+        self.assertEqual(self.call("GET", track, headers=track_headers)[1]["order"]["binding_copies"], 2)
+        self.assertEqual(self.call("POST", f"/api/admin/orders/{order['id']}/counter-payment", headers=admin)[0], 200)
+        status, jobs = self.call("POST", f"/api/admin/orders/{order['id']}/print-jobs", {"method": "manual"}, admin)
+        self.assertEqual(status, 201, jobs)
+        job = jobs["jobs"][0]
+        confirm = f"/api/admin/print-jobs/{job['id']}/confirm"
+        self.assertEqual(self.call("POST", confirm, {}, admin)[0], 422)
+        self.assertEqual(self.call("POST", confirm, {"binding_confirmed": "true"}, admin)[0], 422)
+        self.assertNotEqual(self.call("GET", track, headers=track_headers)[1]["order"]["status"], "completed")
+        self.assertEqual(self.call("POST", confirm, {"binding_confirmed": True}, admin)[0], 200)
+        self.assertEqual(self.call("GET", track, headers=track_headers)[1]["order"]["status"], "completed")
+
     def test_customer_order_counter_payment_and_manual_print_are_connected(self):
         prices = {
             "rates": {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125,
@@ -80,13 +192,7 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 201, result)
         draft_token = result["token"]
         boundary = "----codex-test-boundary"
-        from pypdf import PdfWriter
-        import io
-        writer = PdfWriter()
-        writer.add_blank_page(595, 842)
-        pdf_buffer = io.BytesIO()
-        writer.write(pdf_buffer)
-        pdf = pdf_buffer.getvalue()
+        pdf = b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n%%EOF"
         multipart = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"notes.pdf\"\r\n"
                      "Content-Type: application/pdf\r\n\r\n").encode() + pdf + f"\r\n--{boundary}--\r\n".encode()
         status, result = self.call("POST", "/api/public/shops/north-copy/documents", raw=multipart,
@@ -98,21 +204,6 @@ class HttpWorkflowTests(unittest.TestCase):
                                      headers={"X-Order-Draft": draft_token})
         self.assertEqual(status, 200, restored)
         self.assertEqual(restored["documents"][0]["original_name"], "notes.pdf")
-        preview_path = f"/api/public/shops/north-copy/documents/{restored['documents'][0]['id']}/preview"
-        status, image = self.call("GET", preview_path, headers={"X-Order-Draft": draft_token})
-        self.assertEqual(status, 200)
-        self.assertTrue(image.startswith(b"\x89PNG"))
-        status, _ = self.call("GET", preview_path, headers={"X-Order-Draft": "wrong"})
-        self.assertEqual(status, 401)
-        old_id = restored["documents"][0]["id"]
-        replace_path = f"/api/public/shops/north-copy/documents/{old_id}/replace"
-        status, _ = self.call("POST", replace_path, raw=b"invalid", content_type=f"multipart/form-data; boundary={boundary}", headers={"X-Order-Draft": draft_token})
-        self.assertEqual(status, 400)
-        status, intact = self.call("GET", "/api/public/shops/north-copy/documents", headers={"X-Order-Draft": draft_token})
-        self.assertEqual(intact["documents"][0]["id"], old_id)
-        status, replaced = self.call("POST", replace_path, raw=multipart, content_type=f"multipart/form-data; boundary={boundary}", headers={"X-Order-Draft": draft_token})
-        self.assertEqual(status, 200, replaced)
-        self.assertNotEqual(replaced["document"]["id"], old_id)
         status, denied_restore = self.call("GET", "/api/public/shops/north-copy/documents",
                                            headers={"X-Order-Draft": "invalid-draft-token"})
         self.assertEqual(status, 404, denied_restore)
@@ -220,6 +311,10 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertIn("₹20.00", track["order"]["customer_notice"])
 
     def test_super_admin_can_create_suspend_and_activate_shop(self):
+        for route in ("shops", "analytics", "activity"):
+            self.assertEqual(self.call("GET", "/api/super-admin/" + route)[0], 403)
+        self.assertEqual(self.call("POST", "/api/super-admin/shops", {}, self.admin_headers())[0], 403)
+        self.assertEqual(self.call("GET", "/platform")[0], 200)
         conn = connect()
         with conn:
             create_super_admin(conn, "platform@example.test", "Platform Admin", "platform admin passphrase 123")
@@ -241,15 +336,31 @@ class HttpWorkflowTests(unittest.TestCase):
         }, headers)
         self.assertEqual(status, 201, created)
         shop_id = created["shop"]["id"]
-        status, suspended = self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {}, headers)
+        self.assertEqual(self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {"reason":"test"})[0], 403)
+        self.assertEqual(self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {}, headers)[0], 422)
+        status, suspended = self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {"reason":"Test onboarding pause"}, headers)
         self.assertEqual(status, 200, suspended)
         self.assertEqual(suspended["shop"]["status"], "suspended")
-        status, active = self.call("POST", f"/api/super-admin/shops/{shop_id}/activate", {}, headers)
+        status, active = self.call("POST", f"/api/super-admin/shops/{shop_id}/activate", {"reason":"QA reopened shop"}, headers)
         self.assertEqual(status, 200, active)
         self.assertEqual(active["shop"]["status"], "active")
         status, analytics = self.call("GET", "/api/super-admin/analytics")
         self.assertEqual(status, 200, analytics)
         self.assertEqual(analytics["analytics"]["shops"], 3)
+        self.assertEqual(analytics["analytics"]["active_shops"], 3)
+        self.assertEqual(len(analytics["daily"]), 14)
+        self.assertEqual(analytics["subscription_billing"], "not_configured")
+        self.assertEqual(analytics["analytics"]["gross_paise"], 0)
+        self.assertEqual(analytics["analytics"]["agent_count"], 0)
+        self.assertEqual(self.call("POST", f"/api/super-admin/shops/{shop_id}/support-access", {}, headers)[0], 200)
+        status, audit = self.call("GET", "/api/super-admin/activity")
+        self.assertEqual(status, 200)
+        self.assertTrue({"platform.shop_created", "shop.suspended", "shop.active", "platform.support_access"} <= {row["action"] for row in audit["activity"]})
+        self.assertNotIn("west@example.test", json.dumps(analytics))
+        self.assertNotIn("passphrase", json.dumps(audit))
+        status, _ = self.call("POST", "/api/auth/logout", {}, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("GET", "/api/super-admin/analytics")[0], 401)
 
 
 if __name__ == "__main__":

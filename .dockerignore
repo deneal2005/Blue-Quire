@@ -1,11 +1,36 @@
-.env
-.git
-.gitignore
-__pycache__/
-*.py[cod]
-data/
-tests/
-tasks/
-SPEC.md
-CAPABILITIES.md
-README.md
+# Allow only reviewed source directories needed by the image. Do not send
+# unrelated local files (which may include secrets or private documents) to
+# the build daemon. Tests are included only to build the CI test target.
+**
+!Dockerfile
+!.dockerignore
+!app.py
+!manage.py
+!requirements.txt
+!smarth_xerox/
+!smarth_xerox/**
+!migrations/
+!migrations/**
+!static/
+!static/**
+!print_agent/
+!print_agent/**
+!tests/
+!tests/**
+
+# Defense in depth within otherwise allowed directories.
+**/.env
+**/.env.*
+**/data/
+**/backups/
+**/private-documents/
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-*
+**/*.sqlite3-*
+**/*.pem
+**/*.key
+**/__pycache__/
+**/*.py[cod]
+**/.coverage
+**/.pytest_cache/

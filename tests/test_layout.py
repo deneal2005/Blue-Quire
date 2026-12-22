@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, NameObject, DictionaryObject
-from smarth_xerox.layout import imposed_pdf, preview_png, validate_layout
+from smarth_xerox.layout import imposed_pdf, preview_png, validate_layout, render_document
 from smarth_xerox.pricing import quote_order
 
 class LayoutTests(unittest.TestCase):
@@ -42,6 +42,63 @@ class LayoutTests(unittest.TestCase):
             settings.update(color='bw', page_selection='1', pages_per_sheet=1)
             pdf, _ = imposed_pdf(source, settings)
             self.assertTrue(preview_png(pdf,1).startswith(b'\x89PNG'))
+
+    def test_bounded_worker_preview_matches_print_sides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "sixteen.pdf"
+            writer = PdfWriter()
+            for i in range(16):
+                writer.add_blank_page(595, 842)
+            writer.write(source)
+            settings = dict(pages_per_sheet=4, orientation="auto", color="bw", paper_size="A4",
+                            page_selection="all", copies=1, sides="double")
+            preview, count = render_document(source, settings, 16, 4)
+            self.assertTrue(preview.startswith(b"\x89PNG"))
+            self.assertEqual(count, 4)
+            pdf, sides = render_document(source, settings, 16)
+            self.assertEqual(len(PdfReader(io.BytesIO(pdf)).pages), 4)
+            self.assertEqual(sides, count)
+            with self.assertRaises(ValueError):
+                render_document(source, settings, 15)
+            with self.assertRaises(ValueError):
+                render_document(source, settings, 16, 5)
+
+    def test_duplex_copy_padding_and_transparency(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "study.pdf"
+            writer = PdfWriter()
+            for _ in range(5): writer.add_blank_page(595,842)
+            writer.write(path)
+            settings = dict(pages_per_sheet=2, orientation="auto", color="bw", paper_size="A4",
+                            page_selection="all", copies=3, sides="double")
+            output, sides = render_document(path, settings, 5)
+            self.assertEqual(sides, 3)
+            self.assertEqual(len(PdfReader(io.BytesIO(output)).pages), 4)  # final blank back
+            rates = {"A4": {"bw_duplex_per_sheet": 100}}
+            line = quote_order({"rates": rates}, [{"settings": settings, "page_count": 5}])["items"][0]
+            self.assertEqual(line["physical_sheets"], 6)
+            self.assertEqual(line["total_paise"], 600)
+            png = Path(directory) / "transparent.png"
+            img = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+            for y in range(75,125):
+                for x in range(75,125): img.putpixel((x,y),(255,0,0,255))
+            img.save(png)
+            settings.update(pages_per_sheet=1, copies=1, sides="single", color="color")
+            preview, _ = render_document(png, settings, 1, 1)
+            result = Image.open(io.BytesIO(preview)).convert("RGB")
+            center = result.getpixel((result.width//2, result.height//2))
+            self.assertGreater(center[0], 200)
+            self.assertLess(center[1], 40)
+            # Within the placed image but outside the colored center, alpha
+            # must be white rather than the previous black matte.
+            edge = result.getpixel((result.width//2, result.height//3))
+            self.assertTrue(all(channel > 240 for channel in edge), edge)
+            settings["color"] = "bw"
+            gray, _ = render_document(png, settings, 1, 1)
+            center = Image.open(io.BytesIO(gray)).convert("RGB").getpixel((result.width//2,result.height//2))
+            self.assertTrue(max(center) - min(center) <= 2, center)
+            self.assertTrue(0 < center[0] < 255, center)
 
     def test_invalid_settings(self):
         for settings in ({'pages_per_sheet': True}, {'pages_per_sheet': 3}, {'margin_mm': -1}, {'gap_mm': float('nan')}, {'orientation': 'sideways'}):

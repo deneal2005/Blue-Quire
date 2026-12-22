@@ -4,9 +4,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from . import config
-from .accounts import log_action, shop_settings
+from .accounts import log_action, notify, shop_settings
 from .db import atomic, connect, now_iso
-from .documents import document_path
+from .documents import document_path, _shop_directory
 
 LOGGER = logging.getLogger("smarth_xerox.retention")
 
@@ -24,6 +24,24 @@ def cleanup_expired(conn=None) -> dict[str, int]:
             retention_days = max(1, min(90, int(settings["general"].get("retention_days", 7))))
             cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat(timespec="seconds")
             with atomic(conn):
+                abandoned_cutoff = (datetime.now(timezone.utc) - timedelta(
+                    days=getattr(config, "ABANDONED_ORDER_DAYS", 30))).isoformat(timespec="seconds")
+                abandoned = conn.execute(
+                    "SELECT o.id, o.ticket FROM orders o WHERE o.shop_id = ? AND o.payment_status = 'pending' "
+                    "AND o.status IN ('awaiting_payment','payment_verification') AND o.updated_at < ? "
+                    "AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.shop_id = o.shop_id AND p.order_id = o.id "
+                    "AND (p.provider != 'counter' OR p.status != 'pending')) "
+                    "AND NOT EXISTS (SELECT 1 FROM print_jobs j WHERE j.shop_id = o.shop_id AND j.order_id = o.id)",
+                    (shop_id, abandoned_cutoff),
+                ).fetchall()
+                for order in abandoned:
+                    conn.execute("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE shop_id = ? AND id = ?",
+                                 (now_iso(), shop_id, order["id"]))
+                    log_action(conn, shop_id, None, "order.abandoned_expired", "order", order["id"],
+                               {"retention_days": getattr(config, "ABANDONED_ORDER_DAYS", 30)})
+                if abandoned:
+                    notify(conn, shop_id, "owner", "Abandoned orders expired",
+                           f"{len(abandoned)} stale unpaid ticket(s) were cancelled without changing financial records.")
                 drafts = conn.execute(
                     "SELECT id FROM drafts WHERE shop_id = ? AND expires_at <= ?", (shop_id, now_iso())
                 ).fetchall()
@@ -43,7 +61,9 @@ def cleanup_expired(conn=None) -> dict[str, int]:
                 expired = conn.execute(
                     "SELECT d.id, d.storage_name FROM documents d JOIN orders o ON o.id = d.order_id AND o.shop_id = d.shop_id "
                     "WHERE d.shop_id = ? AND d.created_at < ? AND o.status IN ('completed','cancelled','failed') "
-                    "AND d.storage_name NOT LIKE 'expired-%'",
+                    "AND d.storage_name NOT LIKE 'expired-%' "
+                    "AND NOT EXISTS (SELECT 1 FROM print_jobs j WHERE j.shop_id = d.shop_id AND j.order_id = d.order_id "
+                    "AND j.status IN ('queued','paused','claimed','downloading','submitting','submitted','spooler_reported','printing'))",
                     (shop_id, cutoff),
                 ).fetchall()
                 for document in expired:
@@ -54,10 +74,26 @@ def cleanup_expired(conn=None) -> dict[str, int]:
                     conn.execute("UPDATE documents SET storage_name = ? WHERE shop_id = ? AND id = ?",
                                  (f"expired-{document['id']}", shop_id, document["id"]))
                     removed_order_files += 1
-                if drafts or expired:
+                # Reclaim files left by a process crash between disk write and DB
+                # commit. Never follow symlinks or delete unknown file formats.
+                import re
+                orphan_cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).timestamp()
+                orphans = 0
+                directory = _shop_directory(shop_id)
+                if directory.is_dir():
+                    for candidate in directory.iterdir():
+                        if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_mtime >= orphan_cutoff:
+                            continue
+                        if not re.fullmatch(r"(?:[a-f0-9]{32}\.(?:pdf|jpg|jpeg|png)|\.[a-f0-9]{32}\.(?:pdf|jpg|jpeg|png)\.tmp)", candidate.name):
+                            continue
+                        if not conn.execute("SELECT 1 FROM documents WHERE shop_id = ? AND storage_name = ?",
+                                            (shop_id, candidate.name)).fetchone():
+                            candidate.unlink(missing_ok=True)
+                            orphans += 1
+                if drafts or expired or orphans:
                     log_action(conn, shop_id, None, "documents.retention_cleanup", "documents", None,
                                {"expired_drafts": len(drafts), "expired_order_files": len(expired),
-                                "retention_days": retention_days})
+                                "retention_days": retention_days, "orphan_files": orphans})
         return {"expired_drafts": removed_drafts, "expired_order_files": removed_order_files}
     finally:
         if own_connection:

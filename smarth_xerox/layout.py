@@ -3,10 +3,13 @@ import io
 import math
 import subprocess
 import tempfile
+import os
+import sys
+import json
+import signal
+import threading
 from pathlib import Path
 
-from PIL import Image, ImageOps
-from pypdf import PdfReader, PdfWriter, Transformation
 
 PAPERS = {'A4': (595.276, 841.89), 'A3': (841.89, 1190.551), 'A5': (419.528, 595.276), 'LETTER': (612, 792), 'LEGAL': (612, 1008)}
 
@@ -21,7 +24,7 @@ def validate_layout(settings):
             raise ValueError('Margins and spacing must be between 0 and 20 mm.')
     if settings.get('orientation', 'auto') not in ('auto', 'portrait', 'landscape'):
         raise ValueError('Choose auto, portrait or landscape orientation.')
-    if settings.get('paper_size', 'A4').upper() not in PAPERS:
+    if not isinstance(settings.get('paper_size', 'A4'), str) or settings.get('paper_size', 'A4').upper() not in PAPERS:
         raise ValueError('This paper size is not supported for print layout.')
 
 
@@ -41,7 +44,22 @@ def landscape(settings):
     return settings.get('orientation') == 'landscape' or (settings.get('orientation', 'auto') == 'auto' and settings.get('pages_per_sheet', 1) > 1)
 
 
-def imposed_pdf(path, settings):
+def side_count(pages, settings):
+    n = settings.get("pages_per_sheet", 1)
+    if type(n) is not int or n not in (1, 2, 4):
+        raise ValueError("Choose 1, 2 or 4 pages per side.")
+    return (pages + n - 1) // n
+
+
+def artifact_page_count(sides, settings):
+    # Add an intentionally blank back to each odd duplex copy so a driver
+    # cannot put the start of copy 2 on the back of copy 1's last sheet.
+    return sides + int(settings.get("sides") == "double" and settings.get("copies", 1) > 1 and sides % 2 == 1)
+
+
+def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
+    from PIL import Image, ImageOps
+    from pypdf import PdfReader, PdfWriter, Transformation
     validate_layout(settings)
     try:
         if path.suffix.lower() == '.pdf':
@@ -50,17 +68,34 @@ def imposed_pdf(path, settings):
                 raise ValueError('Upload a PDF without password protection.')
         else:
             with Image.open(path) as image:
-                image = ImageOps.exif_transpose(image).convert('RGB')
+                if (not 0 < image.width <= 16384 or not 0 < image.height <= 16384
+                        or image.width * image.height > 64_000_000):
+                    raise ValueError("Image dimensions exceed the supported print limit.")
+                image = ImageOps.exif_transpose(image).convert('RGBA')
+                # Transparent logos and study diagrams should print on white,
+                # not turn transparent regions into solid black ink.
+                background = Image.new('RGBA', image.size, (255, 255, 255, 255))
+                background.alpha_composite(image)
+                image = background.convert('RGB')
                 data = io.BytesIO()
                 image.save(data, format='PDF')
                 reader = PdfReader(data)
+        if not 1 <= len(reader.pages) <= 5000:
+            raise ValueError('Choose a document with 1 to 5000 pages.')
+        if expected_pages is not None and len(reader.pages) != expected_pages:
+            raise ValueError('The verified page count differs from the PDF. Contact the shop before printing.')
         indices = page_numbers(settings.get('page_selection', 'all'), len(reader.pages))
-        if not indices or len(reader.pages) > 1000:
-            raise ValueError('Choose between 1 and 1000 pages.')
+        if not indices:
+            raise ValueError('Select at least one page.')
         w, h = PAPERS[settings.get('paper_size', 'A4').upper()]
         if landscape(settings):
             w, h = h, w
         n = settings.get('pages_per_sheet', 1)
+        total = side_count(len(indices), settings)
+        if preview_side is not None:
+            if not 1 <= preview_side <= total:
+                raise ValueError('Preview side is outside this document.')
+            indices = indices[(preview_side - 1) * n:preview_side * n]
         cols, rows = (1, 1) if n == 1 else (2, n // 2)
         margin, gap = settings.get('margin_mm', 6) * 72 / 25.4, settings.get('gap_mm', 4) * 72 / 25.4
         cw, ch = (w - 2 * margin - (cols - 1) * gap) / cols, (h - 2 * margin - (rows - 1) * gap) / rows
@@ -70,12 +105,20 @@ def imposed_pdf(path, settings):
             for slot, index in enumerate(indices[offset:offset + n]):
                 page = reader.pages[index]
                 page.transfer_rotation_to_content()
+                # The print artifact must not carry document-level actions or
+                # interactive annotations (links, forms, launches, embedded files).
+                page.pop('/Annots', None)
+                page.pop('/AA', None)
                 box = page.cropbox
+                if not all(math.isfinite(float(v)) and 0 < float(v) <= 200000 for v in (box.width, box.height)):
+                    raise ValueError('Invalid PDF page dimensions.')
                 scale = min(cw / float(box.width), ch / float(box.height))
                 x = margin + (slot % cols) * (cw + gap) + (cw - float(box.width) * scale) / 2
                 y = h - margin - (slot // cols + 1) * ch - (slot // cols) * gap + (ch - float(box.height) * scale) / 2
                 transform = Transformation().translate(-float(box.left), -float(box.bottom)).scale(scale).translate(x, y)
                 sheet.merge_transformed_page(page, transform)
+        if preview_side is None and artifact_page_count(total, settings) > total:
+            writer.add_blank_page(w, h)
         output = io.BytesIO()
         writer.write(output)
         pdf = output.getvalue()
@@ -85,7 +128,7 @@ def imposed_pdf(path, settings):
                 source.write_bytes(pdf)
                 subprocess.run(['gs', '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=pdfwrite', '-sColorConversionStrategy=Gray', '-dProcessColorModel=/DeviceGray', '-sOutputFile=' + str(target), str(source)], check=True, capture_output=True, timeout=90)
                 pdf = target.read_bytes()
-        return pdf, len(writer.pages)
+        return pdf, total
     except (ValueError,):
         raise
     except Exception as error:
@@ -102,3 +145,58 @@ def preview_png(pdf, page):
             return target.with_suffix('.png').read_bytes()
         except Exception as error:
             raise ValueError('Preview could not be rendered. Please retry.') from error
+
+# Each request runs in a fresh bounded process, sharing no application secrets
+# in its environment. This is resource isolation, not a complete malware sandbox.
+_SLOTS = threading.BoundedSemaphore(1)
+_MAX_OUTPUT = 50 * 1024 * 1024
+
+
+def render_document(path, settings, expected_pages, preview_side=None):
+    validate_layout(settings)
+    if not isinstance(expected_pages, int) or expected_pages < 1:
+        raise ValueError('The shop must verify the page count before preparing a print layout.')
+    if preview_side is not None:
+        selected = len(page_numbers(settings.get("page_selection", "all"), expected_pages))
+        if not isinstance(preview_side, int) or not 1 <= preview_side <= side_count(selected, settings):
+            raise ValueError("Preview side is outside this document.")
+    if not _SLOTS.acquire(blocking=False):
+        raise ValueError('Print layout preparation is busy. Try again shortly.')
+    try:
+        with tempfile.TemporaryDirectory(prefix='copera-layout-') as tmp:
+            root = Path(tmp)
+            payload = json.dumps({'settings': settings, 'expected_pages': expected_pages, 'preview_side': preview_side})
+            env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'LANG', 'LC_ALL') if k in os.environ}
+            env.update({'HOME': tmp, 'TMPDIR': tmp, 'PYTHONDONTWRITEBYTECODE': '1'})
+            proc = subprocess.Popen([sys.executable, '-m', 'smarth_xerox.layout', str(path), tmp],
+                cwd=Path(__file__).resolve().parents[1], env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                proc.communicate(payload.encode(), timeout=15 if preview_side is not None else 90)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise ValueError('Print layout preparation timed out. Try a smaller PDF.')
+            output = root / 'result'
+            count = root / 'count'
+            if proc.returncode or not output.is_file() or not count.is_file():
+                raise ValueError('Unable to prepare this print layout. Export a new PDF or contact the shop.')
+            if output.stat().st_size > _MAX_OUTPUT:
+                raise ValueError('The prepared document exceeds the print layout limit.')
+            return output.read_bytes(), int(count.read_text())
+    finally:
+        _SLOTS.release()
+
+
+if __name__ == '__main__':
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 ** 2, 512 * 1024 ** 2))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (_MAX_OUTPUT, _MAX_OUTPUT))
+    resource.setrlimit(resource.RLIMIT_CPU, (60, 65))
+    payload = json.load(sys.stdin)
+    path, root = Path(sys.argv[1]), Path(sys.argv[2])
+    pdf, count = imposed_pdf(path, payload['settings'], payload['preview_side'], payload['expected_pages'])
+    if payload['preview_side'] is not None:
+        pdf = preview_png(pdf, 1)
+    (root / 'result').write_bytes(pdf)
+    (root / 'count').write_text(str(count))

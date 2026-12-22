@@ -60,6 +60,8 @@ class RetentionTests(unittest.TestCase):
 
         draft_path = document_path(self.shop_id, draft_doc["_storage_name"])
         order_path = document_path(self.shop_id, order_doc["_storage_name"])
+        from smarth_xerox.http_app import Application
+        self.assertTrue(Application._order_details(self.conn, self.shop_id, order["id"])["documents"][0]["file_available"])
         result = cleanup_expired(self.conn)
         self.assertEqual(result, {"expired_drafts": 1, "expired_order_files": 1})
         self.assertFalse(draft_path.exists())
@@ -70,6 +72,10 @@ class RetentionTests(unittest.TestCase):
                                       (order_doc["id"],)).fetchone()
         self.assertTrue(saved_doc["storage_name"].startswith("expired-"))
         self.assertEqual(saved_doc["original_name"], "finished-order.pdf")
+        detail = Application._order_details(self.conn, self.shop_id, order["id"])
+        self.assertFalse(detail["documents"][0]["file_available"])
+        self.assertFalse(detail["automatic_printing_enabled"])
+        self.assertNotIn("storage_name", detail["documents"][0])
         entry = self.conn.execute("SELECT action FROM audit_log WHERE action = 'documents.retention_cleanup'").fetchone()
         self.assertIsNotNone(entry)
 

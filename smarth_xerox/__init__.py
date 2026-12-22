@@ -1,1 +1,1 @@
-"""Smart Xerox Management System application services."""
+"""Blue Quire application services."""
