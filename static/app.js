@@ -204,7 +204,7 @@ function renderCustomerShell(content, stage = state.customerStage) {
   const title = titles[stage];
   const instructions = {
     upload: "Choose your documents and print options, then collect your order from the shop. No customer account required.",
-    configure: "Choose paper, pages per side, color and copies. Preview the exact layout before checkout.",
+    configure: "Choose paper, pages per sheet, color and copies. Preview the exact layout before checkout.",
     checkout: "Check your files and total before placing your order.",
   };
   document.title = `${title || "Print ticket"} · ${state.shop.name} | Blue Quire`;
@@ -566,7 +566,7 @@ function renderDocumentCard(doc) {
       <div class="field"><label for="color-${esc(doc.id)}">Color</label><select id="color-${esc(doc.id)}" data-doc-setting="color" data-doc-id="${esc(doc.id)}"><option value="bw" ${settings.color === "bw" ? "selected" : ""}>Black & white</option><option value="color" ${settings.color === "color" ? "selected" : ""}>Color</option></select></div>
       <div class="field"><label for="sides-${esc(doc.id)}">Sides</label><select id="sides-${esc(doc.id)}" data-doc-setting="sides" data-doc-id="${esc(doc.id)}"><option value="single" ${settings.sides === "single" ? "selected" : ""}>Single side</option><option value="double" ${settings.sides === "double" ? "selected" : ""}>Double side</option></select></div>
       <div class="field"><label for="paper-${esc(doc.id)}">Paper</label><select id="paper-${esc(doc.id)}" data-doc-setting="paper_size" data-doc-id="${esc(doc.id)}">${paperOptions}</select></div>
-      <div class="field"><label for="nup-${esc(doc.id)}">Pages per side</label><select id="nup-${esc(doc.id)}" data-doc-setting="pages_per_sheet" data-doc-id="${esc(doc.id)}">${[1, 2, 4].map(n => `<option value="${n}" ${(settings.pages_per_sheet || 1) === n ? "selected" : ""}>${n} page${n === 1 ? "" : "s"} per side</option>`).join("")}</select></div>
+      <div class="field"><label for="nup-${esc(doc.id)}">Pages per sheet</label><select id="nup-${esc(doc.id)}" data-doc-setting="pages_per_sheet" data-doc-id="${esc(doc.id)}">${[1, 2, 4].map(n => `<option value="${n}" ${(settings.pages_per_sheet || 1) === n ? "selected" : ""}>${n} page${n === 1 ? "" : "s"} per sheet</option>`).join("")}</select></div>
       <div class="field"><label for="copies-${esc(doc.id)}">Copies</label><input id="copies-${esc(doc.id)}" data-doc-setting="copies" data-doc-id="${esc(doc.id)}" type="number" min="1" max="20" value="${esc(settings.copies || 1)}"></div>
       <div class="field"><label for="pages-${esc(doc.id)}">Pages</label><input id="pages-${esc(doc.id)}" data-doc-setting="page_selection" data-doc-id="${esc(doc.id)}" value="${esc(settings.page_selection || "all")}" placeholder="all or 1-5, 8" ${doc.page_count ? `maxlength="${doc.page_count * 8}"` : ""}></div>
       <div class="field"><label for="orientation-${esc(doc.id)}">Orientation</label><select id="orientation-${esc(doc.id)}" data-doc-setting="orientation" data-doc-id="${esc(doc.id)}"><option value="auto" ${settings.orientation === "auto" ? "selected" : ""}>Auto</option><option value="portrait" ${settings.orientation === "portrait" ? "selected" : ""}>Portrait</option><option value="landscape" ${settings.orientation === "landscape" ? "selected" : ""}>Landscape</option></select></div>
@@ -727,12 +727,23 @@ function chooseReplacement(id) {
   input.click();
 }
 
+function perSheetLabel(settings) {
+  const n = Number(settings.pages_per_sheet) || 1;
+  return `${n} page${n === 1 ? "" : "s"} per sheet${n > 1 && settings.sides === "double" ? ", on each side" : ""}`;
+}
+// Explains the blank part of a sheet when a file is too short to fill it.
+function emptyPlacesHint(doc) {
+  const settings = doc?.settings || {}, n = Number(settings.pages_per_sheet) || 1, pages = doc?.page_count;
+  if (!pages || pages >= n || !["", "all"].includes(String(settings.page_selection || "all").trim().toLowerCase())) return "";
+  return `This file has only ${pages} page${pages === 1 ? "" : "s"}, so ${n - pages} place${n - pages === 1 ? "" : "s"} on the sheet will stay empty. `;
+}
+
 async function openUploadedPreview(id) {
   const getDoc = () => state.documents.find(item => item.id === id);
   const doc = getDoc();
   if (!doc || doc.needs_review || state.customerBusy || state.uploadXhr || state.restoreError || state.redirectingToTicket || !state.draftToken) return;
   const controls = [
-    ["pages_per_sheet", "Pages per side", [[1,"1"],[2,"2"],[4,"4"]]],
+    ["pages_per_sheet", "Pages per sheet", [[1,"1"],[2,"2"],[4,"4"]]],
     ["color", "Color", [["bw","Black & white"],["color","Color"]]],
     ["orientation", "Orientation", [["auto","Auto"],["portrait","Portrait"],["landscape","Landscape"]]],
   ];
@@ -750,8 +761,8 @@ async function openUploadedPreview(id) {
   function syncSummary() {
     const settings = getDoc()?.settings || {}, line = state.quote?.items.find(item => item.document_id === id);
     total = line?.printed_sides || 1;
-    modal.querySelector('[data-preview-summary]').textContent = `${settings.color === "bw" ? "Black & white" : "Color"} · ${settings.paper_size || "A4"} · ${settings.pages_per_sheet || 1} page(s) per side · ${settings.copies || 1} ${settings.copies === 1 ? "copy" : "copies"} · ${settings.sides === "double" ? "Double-sided" : "Single-sided"} · ${bindingRequired(settings) ? "Binding requested" : "No binding"}`;
-    modal.querySelector('[data-preview-count]').textContent = `${line?.physical_sheets ?? "—"} physical sheets including copies${settings.sides === "double" && total % 2 === 1 ? "; the last sheet has a blank back" : ""}. The preview uses the same layout as the prepared print PDF. Actual printer margins and color may vary.`;
+    modal.querySelector('[data-preview-summary]').textContent = `${settings.color === "bw" ? "Black & white" : "Color"} · ${settings.paper_size || "A4"} · ${perSheetLabel(settings)} · ${settings.copies || 1} ${settings.copies === 1 ? "copy" : "copies"} · ${settings.sides === "double" ? "Double-sided" : "Single-sided"} · ${bindingRequired(settings) ? "Binding requested" : "No binding"}`;
+    modal.querySelector('[data-preview-count]').textContent = `${emptyPlacesHint(getDoc())}${line?.physical_sheets ?? "—"} ${line?.physical_sheets === 1 ? "sheet" : "sheets"} of paper including copies${settings.sides === "double" && total % 2 === 1 ? "; the last sheet has a blank back" : ""}. The preview uses the same layout as the prepared print PDF. Actual printer margins and color may vary.`;
     selects.forEach(select => { select.value = String(currentValue(select.dataset.previewSetting)); });
   }
   function setBusy(busy, message = "Preparing your print layout…") {
@@ -846,7 +857,7 @@ async function renderCheckout(reviewNotice = "") {
   ].filter(Boolean).join("");
   const placeButton = `<button class="btn accent full desktop-order-action" type="button" data-place-order ${customerActionDisabled("checkout") ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
   const content = `<div class="customer-main"><div class="customer-content">${renderNotice(reviewNotice)}<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Order details</h2><p>Double-check each file before submitting.</p></div></div>
-      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side · ${item.pages_per_sheet || 1} per side · ${item.physical_sheets ?? "—"} sheets</div><div class="file-size finishing-summary">${esc(finishingLabel(item))}${item.add_ons_paise ? ` · Finishing ${money(item.add_ons_paise)}` : ""}</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
+      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side · ${perSheetLabel(item)} · ${item.physical_sheets ?? "—"} sheets</div><div class="file-size finishing-summary">${esc(finishingLabel(item))}${item.add_ons_paise ? ` · Finishing ${money(item.add_ons_paise)}` : ""}</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
     </section><section class="surface panel"><div class="panel-head"><div><h2>Contact for collection</h2><p>Optional details that can help the shop identify your order.</p></div></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket" value="${esc(state.checkout.name)}"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="Contact number" value="${esc(state.checkout.phone)}"></div></div></section>
       <section class="surface panel"><div class="panel-head"><div><h2>${icon("payments")}${quote.needs_review ? "Before payment" : "Payment method"}</h2><p>${quote.needs_review ? "Your price must be confirmed first." : "Select the method offered by your shop."}</p></div></div><fieldset class="payment-methods"><legend class="sr-only">Payment method</legend>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</fieldset>
       <p class="checkout-legal micro">Review the <a href="/legal#terms">terms of service</a> and <a href="/legal#refunds">cancellation and refund policy</a> before placing your order.</p><div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div></section></div>${customerAside(placeButton)}</div>`;
@@ -1654,7 +1665,7 @@ async function loadOrderDetail(orderId) {
   const order = result.order;
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
-    const opts = `${esc(pretty(settings.color))}, ${esc(pretty(settings.sides))}, ${esc(settings.paper_size)}, ${esc(settings.copies)} ${settings.copies === 1 ? "copy" : "copies"}, ${esc(settings.page_selection || "all pages")}, ${esc(settings.pages_per_sheet || 1)} per side`;
+    const opts = `${esc(pretty(settings.color))}, ${esc(pretty(settings.sides))}, ${esc(settings.paper_size)}, ${esc(settings.copies)} ${settings.copies === 1 ? "copy" : "copies"}, ${esc(settings.page_selection || "all pages")}, ${perSheetLabel(settings)}`;
     return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small></div>
       ${doc.file_available === false ? '<small class="micro">File expired under shop retention.</small>' : `<button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">${settings.pages_per_sheet ? "Print PDF" : "Download"}</button><button class="btn subtle small" data-doc-original="${esc(doc.id)}">Original</button>`}</div>`;
   }).join("");
@@ -1791,7 +1802,7 @@ async function openAdminDocument(orderId, documentId, preview, original = false)
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       return;
     }
-    showModal("Document preview", `<p class="micro">For a prepared print PDF, set one PDF page per side in your print dialog. Match the order’s copies, paper and single/double-sided options; for landscape duplex use short-edge binding.</p><iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`, () => URL.revokeObjectURL(url));
+    showModal("Document preview", `<p class="micro">For a prepared print PDF, set Pages per sheet to 1 in your print dialog. Match the order’s copies, paper and single/double-sided options; for landscape duplex use short-edge binding.</p><iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`, () => URL.revokeObjectURL(url));
     document.querySelector("[data-modal-print]")?.addEventListener("click", () => {
       const frame = document.querySelector(".document-preview");
       try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch { toast("Use the browser preview's print command.", "error"); }
@@ -2069,7 +2080,7 @@ function renderPricingSettings() {
       <div class="field-row"><label class="field"><span>Binding (₹ per copy)</span><input name="binding" type="number" min="0" step="0.01" required value="${(pricing.binding_per_copy_paise / 100).toFixed(2)}"></label>
       <label class="field"><span>Stapling (₹ per copy)</span><input name="stapling" type="number" min="0" step="0.01" required value="${(pricing.stapling_per_copy_paise / 100).toFixed(2)}"></label></div>
       ${state.settings.general.enabled_add_ons.length ? `<p class="micro">Enabled add-ons: ${state.settings.general.enabled_add_ons.map(esc).join(", ")}. Their configured per-copy prices apply to orders.</p>` : `<p class="micro">Enable binding or stapling in Customer orders to offer those services.</p>`}
-      <div class="surface panel"><div class="admin-panel-head"><div><h2>Pricing preview</h2><p>Try an example using the values in this form before saving.</p></div></div><div class="toolbar"><label class="field"><span>Paper size</span><select data-preview-paper>${sizes.map((size) => `<option>${esc(size)}</option>`).join("")}</select></label><label class="field"><span>Pages</span><input type="number" min="1" value="10" data-preview-pages></label><label class="field"><span>Copies</span><input type="number" min="1" value="1" data-preview-copies></label><label class="field"><span>Pages per side</span><select data-admin-preview-layout><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label><label class="field"><span>Mode</span><select data-preview-kind><option value="bw_simplex_per_side">B&W single side</option><option value="bw_duplex_per_sheet">B&W double side</option><option value="color_simplex_per_side">Color single side</option><option value="color_duplex_per_sheet">Color double side</option></select></label></div><label class="checkbox-line"><input type="checkbox" data-admin-preview-binding ${state.settings.general.enabled_add_ons.includes("binding") ? "" : "disabled"}> Include binding for each copy</label><p data-pricing-preview class="rate-caption">Enter the rate values to calculate an example.</p></div>
+      <div class="surface panel"><div class="admin-panel-head"><div><h2>Pricing preview</h2><p>Try an example using the values in this form before saving.</p></div></div><div class="toolbar"><label class="field"><span>Paper size</span><select data-preview-paper>${sizes.map((size) => `<option>${esc(size)}</option>`).join("")}</select></label><label class="field"><span>Pages</span><input type="number" min="1" value="10" data-preview-pages></label><label class="field"><span>Copies</span><input type="number" min="1" value="1" data-preview-copies></label><label class="field"><span>Pages per sheet</span><select data-admin-preview-layout><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label><label class="field"><span>Mode</span><select data-preview-kind><option value="bw_simplex_per_side">B&W single side</option><option value="bw_duplex_per_sheet">B&W double side</option><option value="color_simplex_per_side">Color single side</option><option value="color_duplex_per_sheet">Color double side</option></select></label></div><label class="checkbox-line"><input type="checkbox" data-admin-preview-binding ${state.settings.general.enabled_add_ons.includes("binding") ? "" : "disabled"}> Include binding for each copy</label><p data-pricing-preview class="rate-caption">Enter the rate values to calculate an example.</p></div>
       <div class="action-row"><span class="micro">New rates apply to new orders. Existing order prices are preserved.</span><button class="btn" type="submit">Save prices</button></div></form>`;
 }
 
@@ -2205,7 +2216,7 @@ function renderPricingPreview() {
   const discount = beforeDiscount * discountRate / 100;
   const taxable = beforeDiscount - discount + fee;
   const tax = taxable * Number(form.querySelector('[name="tax_rate"]').value || 0) / 100;
-  output.textContent = `${pages} pages · ${n} per side × ${copies} copies, ${units} billable ${duplex ? "sheets" : "sides"} per copy${form.querySelector("[data-admin-preview-binding]")?.checked ? `, binding ${money(Math.round(binding * 100))}` : ""}, ${money(Math.round(beforeDiscount * 100))} before discount, ${money(Math.round(discount * 100))} discount, ${money(Math.round((taxable + tax) * 100))} total (sample)`;
+  output.textContent = `${pages} pages · ${n} per sheet${duplex ? " on each side" : ""} × ${copies} copies, ${units} billable ${duplex ? "sheets" : "sides"} per copy${form.querySelector("[data-admin-preview-binding]")?.checked ? `, binding ${money(Math.round(binding * 100))}` : ""}, ${money(Math.round(beforeDiscount * 100))} before discount, ${money(Math.round(discount * 100))} discount, ${money(Math.round((taxable + tax) * 100))} total (sample)`;
 }
 
 async function loadShopQr() {
