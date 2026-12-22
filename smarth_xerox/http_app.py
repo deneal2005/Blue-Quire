@@ -1,4 +1,5 @@
 from __future__ import annotations
+from pathlib import Path
 
 import csv
 import hashlib
@@ -220,6 +221,47 @@ class Application:
         if len(segments) == 6 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents":
             if segments[5] and method == "DELETE":
                 return self._delete_document(conn, segments[3], segments[5], headers)
+        if len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents" and segments[6] == "replace" and method == "POST":
+            created = None
+            try:
+                with atomic(conn):
+                    shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (segments[3],)).fetchone()
+                    draft = find_draft(conn, shop["id"], headers.get("X-Order-Draft", "")) if shop else None
+                    if not draft:
+                        raise HttpError(401, "draft_expired", "This upload session expired.")
+                    old = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND draft_id = ? AND id = ? AND order_id IS NULL", (shop["id"], draft["id"], segments[5])).fetchone()
+                    if not old:
+                        raise HttpError(404, "document_not_found", "Document not found.")
+                    files = multipart_files(headers.get("Content-Type", ""), body)
+                    if len(files) != 1:
+                        raise ValueError("Choose one replacement file.")
+                    name, data = files[0]
+                    created = add_document(conn, shop["id"], draft["id"], name, data, shop_settings(conn, shop["id"]))
+                    conn.execute("DELETE FROM documents WHERE shop_id = ? AND id = ?", (shop["id"], old["id"]))
+            except Exception:
+                if created:
+                    document_path(shop["id"], created["_storage_name"]).unlink(missing_ok=True)
+                raise
+            try:
+                document_path(shop["id"], old["storage_name"]).unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            created.pop("_storage_name", None)
+            return json_response(200, {"document": created})
+        if len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents" and segments[6] == "preview" and method == "GET":
+            from .layout import imposed_pdf, preview_png
+            shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (segments[3],)).fetchone()
+            draft = find_draft(conn, shop["id"], headers.get("X-Order-Draft", "")) if shop else None
+            if not draft:
+                raise HttpError(401, "draft_expired", "This upload session expired. Upload your document again.")
+            doc = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND draft_id = ? AND id = ? AND order_id IS NULL", (shop["id"], draft["id"], segments[5])).fetchone()
+            if not doc:
+                raise HttpError(404, "document_not_found", "Document not found.")
+            pdf, count = imposed_pdf(document_path(shop["id"], doc["storage_name"]), json.loads(doc["settings_json"]))
+            page = int(query.get("page", ["1"])[0])
+            if not 1 <= page <= count:
+                raise ValueError("Preview page is outside this document.")
+            return Response(200, preview_png(pdf, page), "image/png", {"Cache-Control": "private, no-store", "X-Preview-Pages": str(count)})
         if len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents" and segments[6] == "settings" and method == "PATCH":
             return self._set_document_settings(conn, segments[3], segments[5], headers, body)
         if len(segments) == 6 and segments[:3] == ["api", "public", "shops"] and segments[4] == "orders":
@@ -270,7 +312,7 @@ class Application:
         )
         return json_response(200, {"shop": {
             "slug": shop["slug"], "name": shop["name"], "profile": profile,
-            "formats": formats, "max_file_bytes": general.get("max_file_bytes"),
+            "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 * 1024), 30 * 1024 * 1024),
             "max_files": general.get("max_files"), "paper_sizes": enabled_sizes,
             "add_ons": general.get("enabled_add_ons", []), "available": profile.get("service_available", True),
             "pricing_ready": ready, "cash_allowed": general.get("cash_allowed", False),
@@ -537,8 +579,10 @@ class Application:
                 path = document_path(document["shop_id"], document["storage_name"])
             except (FileNotFoundError, ValueError) as error:
                 raise HttpError(410, "document_unavailable", "This private document is no longer available.") from error
-            return Response(200, path.read_bytes(), document["mime_type"], {
-                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(document['original_name'])}", "Cache-Control": "no-store",
+            from .layout import imposed_pdf
+            output, _ = imposed_pdf(path, json.loads(document["settings_json"]))
+            return Response(200, output, "application/pdf", {
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(Path(document['original_name']).stem + '-print.pdf')}", "Cache-Control": "no-store",
             })
         if len(segments) == 3 and segments[0] == "jobs" and segments[2] == "report" and method == "POST":
             payload = self._json(body)
@@ -707,7 +751,7 @@ class Application:
             _, shop, _ = self._admin_context(conn, headers, "orders.view")
             return json_response(200, {"order": self._order_details(conn, shop["id"], segments[1])})
         if (len(segments) == 5 and segments[0] == "orders" and segments[2] == "documents"
-                and segments[4] == "download" and method == "GET"):
+                and segments[4] in ("download", "original") and method == "GET"):
             _, shop, _ = self._admin_context(conn, headers, "orders.download")
             doc = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND order_id = ? AND id = ?",
                                (shop["id"], segments[1], segments[3])).fetchone()
@@ -719,10 +763,14 @@ class Application:
                 path = document_path(shop["id"], doc["storage_name"])
             except (FileNotFoundError, ValueError) as error:
                 raise HttpError(410, "document_unavailable", "This private document is no longer available.") from error
+            if segments[4] == "original":
+                return Response(200, path.read_bytes(), doc["mime_type"], {"Cache-Control": "private, no-store", "Content-Disposition": "attachment"})
             safe_name = doc["original_name"].replace('"', "")
             disposition = "inline" if doc["mime_type"] == "application/pdf" else "attachment"
-            return Response(200, path.read_bytes(), doc["mime_type"], {
-                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(safe_name)}",
+            from .layout import imposed_pdf
+            output, _ = imposed_pdf(path, json.loads(doc["settings_json"]))
+            return Response(200, output, "application/pdf", {
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(Path(safe_name).stem + "-print.pdf")}",
                 "Cache-Control": "private, no-store",
             })
         if len(segments) == 2 and segments[0] == "orders" and method == "PATCH":
@@ -972,7 +1020,7 @@ class Application:
             allowed = set(DEFAULT_SETTINGS["general"])
             if set(incoming) - allowed:
                 raise HttpError(400, "invalid_general", "General settings contain unsupported fields.")
-            for setting, low, high in (("max_file_bytes", 1024, 100 * 1024 * 1024), ("max_files", 1, 30),
+            for setting, low, high in (("max_file_bytes", 1024, 30 * 1024 * 1024), ("max_files", 1, 30),
                                        ("max_pages", 1, 5000), ("retention_days", 1, 90)):
                 item = value.get(setting)
                 if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:

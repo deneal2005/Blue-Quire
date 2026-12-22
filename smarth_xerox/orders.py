@@ -48,13 +48,15 @@ def draft_documents(conn, shop_id: str, draft_id: str) -> list[dict]:
 
 def update_document_settings(conn, shop_id: str, draft_id: str, document_id: str, settings: dict,
                               shop_config: dict) -> dict:
-    allowed = {"color", "sides", "paper_size", "copies", "page_selection", "add_ons", "orientation", "instructions"}
+    allowed = {"color", "sides", "paper_size", "copies", "page_selection", "add_ons", "orientation", "instructions", "pages_per_sheet", "margin_mm", "gap_mm"}
     if set(settings) - allowed:
         raise ValueError("The document settings contain unsupported fields.")
     if settings.get("color", "bw") not in ("bw", "color") or settings.get("sides", "single") not in ("single", "double"):
         raise ValueError("Choose supported print settings.")
     if settings.get("paper_size", "A4") not in shop_config["general"].get("enabled_paper_sizes", ["A4"]):
         raise ValueError("This paper size is not enabled by the shop.")
+    from .layout import validate_layout
+    validate_layout(settings)
     copies = settings.get("copies", 1)
     maximum = shop_config["printing"].get("max_copies", 20)
     if isinstance(copies, bool) or not isinstance(copies, int) or not 1 <= copies <= maximum:

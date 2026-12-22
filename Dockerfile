@@ -7,7 +7,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SMX_DATABASE=/data/xerox.sqlite3 \
     SMX_STORAGE=/data/private-documents
 
+RUN apt-get update && apt-get install -y --no-install-recommends ghostscript poppler-utils && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=10001:10001 . /app
 RUN mkdir -p /data/private-documents \
     && chown -R 10001:10001 /app /data \

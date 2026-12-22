@@ -62,6 +62,16 @@ class AgentWorkflowTests(unittest.TestCase):
         config.STORAGE = self.old_storage
         self.temp.cleanup()
 
+    def test_prepared_job_does_not_reapply_layout(self):
+        with self.conn:
+            row = self.conn.execute("SELECT document_id FROM print_jobs WHERE id = ?", (self.job["id"],)).fetchone()
+            self.conn.execute("UPDATE documents SET settings_json = ? WHERE id = ?", (json.dumps({"copies": 2, "color": "bw", "sides": "single", "paper_size": "A4", "orientation": "auto", "pages_per_sheet": 4, "page_selection": "1"}), row[0]))
+            claimed = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
+        self.assertEqual(claimed["settings"]["page_selection"], "all")
+        self.assertEqual(claimed["settings"]["pages_per_sheet"], 1)
+        self.assertEqual(claimed["settings"]["copies"], 2)
+        self.assertEqual(claimed["settings"]["orientation"], "landscape")
+
     def test_agent_claim_download_and_physical_confirmation_are_separate(self):
         self.assertIsNotNone(self.agent["last_heartbeat_at"])
         job = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
