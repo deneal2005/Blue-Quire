@@ -151,12 +151,18 @@ jobs:
           done
           curl --fail --silent http://127.0.0.1:18080/api/health >/dev/null
           docker exec -i copera-ci-browser python - <<'PY'
-          from smarth_xerox.accounts import setup_shop, save_setting, DEFAULT_SETTINGS
+          from smarth_xerox.accounts import setup_shop, save_setting, DEFAULT_SETTINGS, create_super_admin, create_shop
           from smarth_xerox.db import connect
           with connect() as conn:
               shop, owner = setup_shop(conn, "Browser CI Print Studio", "browser-ci", "browser-owner@example.test", "browser-ci-synthetic-passphrase-123")
+              create_super_admin(conn, "browser-admin@example.test", "Browser Platform Admin", "browser-platform-synthetic-123")
+              create_shop(conn, "Second CI Shop", "second-ci", "second@example.test", "second-synthetic-password-123", "Second Owner")
               pricing = dict(DEFAULT_SETTINGS["pricing"])
               pricing["rates"] = {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125, "color_simplex_per_side": 800, "color_duplex_per_sheet": 500}}
+              pricing["binding_per_copy_paise"] = 1500
               save_setting(conn, shop, "pricing", pricing, owner, tuple(DEFAULT_SETTINGS))
+              general = dict(DEFAULT_SETTINGS["general"])
+              general["enabled_add_ons"] = ["binding"]
+              save_setting(conn, shop, "general", general, owner, tuple(DEFAULT_SETTINGS))
           PY
           COPERA_CHROME="$chrome" COPERA_SMOKE_URL=http://127.0.0.1:18080 node tests/browser-smoke.cjs

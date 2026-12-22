@@ -303,4 +303,12 @@ def tracking_order(conn, shop_id: str, ticket: str, tracking_token: str) -> dict
     ).fetchone()
     if not row:
         return None
-    return dict(row)
+    order = dict(row)
+    # Return only the finishing quantity, not document names or file metadata.
+    settings_rows = conn.execute("SELECT settings_json FROM documents WHERE shop_id = ? AND order_id = ?",
+                                 (shop_id, order["id"])).fetchall()
+    order["binding_copies"] = sum(
+        settings.get("copies", 1) for settings in (json.loads(doc["settings_json"]) for doc in settings_rows)
+        if "binding" in settings.get("add_ons", [])
+    )
+    return order

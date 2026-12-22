@@ -15,6 +15,9 @@ const state = {
   owner: null,
   csrf: "",
   ownerView: "overview",
+  platformView: "overview",
+  platformQuery: "",
+  platformFilter: "all",
   ownerOrders: [],
   ownerFilters: { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 },
   orderFiltersExpanded: false,
@@ -491,10 +494,40 @@ async function refreshQuote() {
 
 function formatRateDisplay(paise) { return (Number(paise || 0) / 100).toFixed(2); }
 
+function bindingRequired(settings) {
+  return Array.isArray(settings?.add_ons) && settings.add_ons.includes("binding");
+}
+function finishingLabel(settings) {
+  const copies = Number(settings?.copies || 1);
+  const selected = Array.isArray(settings?.add_ons) ? settings.add_ons : [];
+  return [bindingRequired(settings) ? `Binding × ${copies}` : "No binding", selected.includes("stapling") ? "Stapling" : ""].filter(Boolean).join(" · ");
+}
+function withBinding(addOns, selected) {
+  const next = new Set(Array.isArray(addOns) ? addOns : []);
+  if (selected) next.add("binding"); else next.delete("binding");
+  return [...next].sort();
+}
+function renderBindingChoice(doc, line, shop = state.shop) {
+  const selected = bindingRequired(doc.settings), enabled = (shop?.add_ons || []).includes("binding");
+  if (!enabled && !selected) return "";
+  const amount = line?.add_on_lines?.find(item => item.service === "binding");
+  const rate = shop?.add_on_prices_paise?.binding;
+  const label = Number.isSafeInteger(rate) ? `${money(rate)} per copy` : "Price included in quote after selection";
+  const id = esc(doc.id);
+  return `<fieldset class="binding-choice" aria-describedby="binding-help-${id}"><legend>Binding</legend>
+    <div class="binding-choices">
+      <label class="binding-option"><input id="binding-no-${id}" type="radio" name="binding-${id}" value="no" data-binding-choice data-doc-id="${id}" ${!selected ? "checked" : ""}><span><strong>No binding</strong><small>Loose printed sheets</small></span></label>
+      <label class="binding-option"><input id="binding-yes-${id}" type="radio" name="binding-${id}" value="yes" data-binding-choice data-doc-id="${id}" ${selected ? "checked" : ""} ${!enabled ? "disabled" : ""}><span><strong>Binding</strong><small>${enabled ? esc(label) : "Not currently offered"}</small></span></label>
+    </div><p class="micro" id="binding-help-${id}">${!enabled ? "Binding is no longer available. Select no binding to continue." : amount ? `Binding: ${money(amount.total_paise)} for ${amount.copies} cop${amount.copies === 1 ? "y" : "ies"} (before order discounts or tax).` : "Binding is completed by the shop after printing, separately for each copy."}</p>
+  </fieldset>`;
+}
+function bindingConfirmation(required) {
+  return required ? "Confirm that every copy has physically printed and all requested binding is complete?" : "Confirm that this document has physically printed?";
+}
 function renderDocumentCard(doc) {
   const settings = doc.settings || {};
   const paperOptions = (state.shop.paper_sizes || []).map((size) => `<option value="${esc(size)}" ${settings.paper_size === size ? "selected" : ""}>${esc(size)}</option>`).join("");
-  const addOns = (state.shop.add_ons || []).map((service) => `<label class="checkbox-line"><input type="checkbox" data-doc-addon="${esc(service)}" data-doc-id="${esc(doc.id)}" ${settings.add_ons?.includes(service) ? "checked" : ""}> ${esc(pretty(service))}</label>`).join("");
+  const addOns = (state.shop.add_ons || []).filter(service => service !== "binding").map((service) => `<label class="checkbox-line"><input type="checkbox" data-doc-addon="${esc(service)}" data-doc-id="${esc(doc.id)}" ${settings.add_ons?.includes(service) ? "checked" : ""}> ${esc(pretty(service))}</label>`).join("");
   const pages = doc.page_count ? `${doc.page_count} page${doc.page_count === 1 ? "" : "s"}` : "Page count needs shop review";
   const line = state.quote?.items.find((item) => item.document_id === doc.id);
   return `<article class="file-card" data-document="${esc(doc.id)}"><div class="file-head"><span class="file-type">${esc(doc.mime_type?.split("/").pop()?.toUpperCase() || "FILE")}</span><div class="file-head-main"><div class="file-name" title="${esc(doc.original_name)}">${esc(doc.original_name)}</div><div class="file-size">${sizeLabel(doc.size_bytes)}, ${esc(pages)}</div></div><button class="icon-btn" type="button" data-remove-doc="${esc(doc.id)}" aria-label="Remove ${esc(doc.original_name)}">×</button></div>
@@ -508,6 +541,7 @@ function renderDocumentCard(doc) {
       <div class="field"><label for="pages-${esc(doc.id)}">Pages</label><input id="pages-${esc(doc.id)}" data-doc-setting="page_selection" data-doc-id="${esc(doc.id)}" value="${esc(settings.page_selection || "all")}" placeholder="all or 1-5, 8" ${doc.page_count ? `maxlength="${doc.page_count * 8}"` : ""}></div>
       <div class="field"><label for="orientation-${esc(doc.id)}">Orientation</label><select id="orientation-${esc(doc.id)}" data-doc-setting="orientation" data-doc-id="${esc(doc.id)}"><option value="auto" ${settings.orientation === "auto" ? "selected" : ""}>Auto</option><option value="portrait" ${settings.orientation === "portrait" ? "selected" : ""}>Portrait</option><option value="landscape" ${settings.orientation === "landscape" ? "selected" : ""}>Landscape</option></select></div>
     </div>
+    ${renderBindingChoice(doc, line)}
     ${addOns ? `<div class="file-extras">${addOns}</div>` : ""}
     <div class="file-footer"><span class="micro">${line?.needs_review ? "Price after shop review" : line ? `${line.physical_sheets ?? line.print_units} sheet${(line.physical_sheets ?? line.print_units) === 1 ? "" : "s"} · ${settings.copies || 1} cop${(settings.copies || 1) === 1 ? "y" : "ies"}` : "Set options for this file"}</span><div class="detail-actions"><button class="btn subtle small" type="button" data-replace-doc="${esc(doc.id)}">Replace</button><button class="btn secondary small" type="button" data-preview-upload="${esc(doc.id)}" ${doc.needs_review ? "disabled" : ""}>Print preview</button><span class="file-line-price">${line?.needs_review ? "To confirm" : line ? money(line.total_paise) : "—"}</span></div></div></article>`;
 }
@@ -554,6 +588,11 @@ function bindCustomerUpload() {
   document.querySelectorAll("[data-doc-setting]").forEach((input) => {
     input.addEventListener("change", () => saveDocumentSetting(input.dataset.docId, input.dataset.docSetting, ["copies", "pages_per_sheet"].includes(input.dataset.docSetting) ? Number(input.value) : input.value));
   });
+  document.querySelectorAll("[data-binding-choice]").forEach(input => input.addEventListener("change", () => {
+    if (!input.checked || state.customerBusy) return;
+    const doc = state.documents.find(entry => entry.id === input.dataset.docId);
+    if (doc) void saveDocumentSetting(doc.id, "add_ons", withBinding(doc.settings?.add_ons, input.value === "yes"));
+  }));
   document.querySelectorAll("[data-doc-addon]").forEach((input) => input.addEventListener("change", () => {
     const doc = state.documents.find((entry) => entry.id === input.dataset.docId);
     const addOns = new Set(doc.settings.add_ons || []);
@@ -686,7 +725,7 @@ async function openUploadedPreview(id) {
   function syncSummary() {
     const settings = getDoc()?.settings || {}, line = state.quote?.items.find(item => item.document_id === id);
     total = line?.printed_sides || 1;
-    modal.querySelector('[data-preview-summary]').textContent = `${settings.color === "bw" ? "Black & white" : "Color"} · ${settings.paper_size || "A4"} · ${settings.pages_per_sheet || 1} page(s) per side · ${settings.copies || 1} ${settings.copies === 1 ? "copy" : "copies"} · ${settings.sides === "double" ? "Double-sided" : "Single-sided"}`;
+    modal.querySelector('[data-preview-summary]').textContent = `${settings.color === "bw" ? "Black & white" : "Color"} · ${settings.paper_size || "A4"} · ${settings.pages_per_sheet || 1} page(s) per side · ${settings.copies || 1} ${settings.copies === 1 ? "copy" : "copies"} · ${settings.sides === "double" ? "Double-sided" : "Single-sided"} · ${bindingRequired(settings) ? "Binding requested" : "No binding"}`;
     modal.querySelector('[data-preview-count]').textContent = `${line?.physical_sheets ?? "—"} physical sheets including copies${settings.sides === "double" && total % 2 === 1 ? "; the last sheet has a blank back" : ""}. The preview uses the same layout as the prepared print PDF. Actual printer margins and color may vary.`;
     selects.forEach(select => { select.value = String(currentValue(select.dataset.previewSetting)); });
   }
@@ -782,7 +821,7 @@ async function renderCheckout(reviewNotice = "") {
   ].filter(Boolean).join("");
   const placeButton = `<button class="btn accent full desktop-order-action" type="button" data-place-order ${customerActionDisabled("checkout") ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
   const content = `<div class="customer-main"><div class="customer-content">${renderNotice(reviewNotice)}<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Order details</h2><p>Double-check each file before submitting.</p></div></div>
-      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side · ${item.pages_per_sheet || 1} per side · ${item.physical_sheets ?? "—"} sheets</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
+      <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side · ${item.pages_per_sheet || 1} per side · ${item.physical_sheets ?? "—"} sheets</div><div class="file-size finishing-summary">${esc(finishingLabel(item))}${item.add_ons_paise ? ` · Finishing ${money(item.add_ons_paise)}` : ""}</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
     </section><section class="surface panel"><div class="panel-head"><div><h2>Contact for collection</h2><p>Optional details that can help the shop identify your order.</p></div></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket" value="${esc(state.checkout.name)}"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="Contact number" value="${esc(state.checkout.phone)}"></div></div></section>
       <section class="surface panel"><div class="panel-head"><div><h2>${icon("payments")}${quote.needs_review ? "Before payment" : "Payment method"}</h2><p>${quote.needs_review ? "Your price must be confirmed first." : "Select the method offered by your shop."}</p></div></div><fieldset class="payment-methods"><legend class="sr-only">Payment method</legend>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</fieldset>
       <p class="checkout-legal micro">Review the <a href="/legal#terms">terms of service</a> and <a href="/legal#refunds">cancellation and refund policy</a> before placing your order.</p><div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div></section></div>${customerAside(placeButton)}</div>`;
@@ -941,7 +980,7 @@ function renderCustomerTicket(note = "") {
   if (!order) return;
   const trackingUrl = `${location.origin}${trackingHref(state.shopSlug, order.ticket, state.trackingToken)}`;
   const message = STATUS_COPY[order.status] || "The shop is updating your order.";
-  const summaryItems = (order.items || []).map((item) => `<div class="summary-line"><span>${esc(item.name)}, ${item.pages ?? "Pages to confirm"}${item.pages == null ? "" : ` pages × ${item.copies}`}</span><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div>`).join("");
+  const summaryItems = (order.items || []).map((item) => `<div class="summary-line"><span>${esc(item.name)}, ${item.pages ?? "Pages to confirm"}${item.pages == null ? "" : ` pages × ${item.copies}`}<small class="finishing-summary">${esc(finishingLabel(item))}</small></span><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div>`).join("");
   const canPay = !state.paymentUnknown && !state.payPending && order.payment_method === "razorpay" && order.status === "awaiting_payment" && order.payment_status !== "paid";
   const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("receipt")}</span><div><span class="eyebrow">ORDER TICKET</span><h1 class="ticket-heading">Your print ticket</h1></div></div><div class="ticket-code"><span class="micro">Show this ticket at the shop</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p>${esc(message)}</p>${renderNotice(note)}
     <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>
@@ -994,7 +1033,7 @@ async function renderTrackingPage(note = "") {
     const price = order.status === "payment_verification" ? `<div class="notice">The shop has not collected payment. The final total will appear here after page-count review.</div>`
       : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`;
     const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("track")}</span><div><span class="eyebrow">ORDER TRACKING</span><h1 class="ticket-heading">Track your prints</h1></div></div><div class="ticket-code"><span class="micro">Your ticket number</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p role="status">${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${renderNotice(note)}${order.customer_notice ? renderNotice(order.customer_notice) : ""}${!shop ? renderNotice("The shop ordering page is currently unavailable. Your tracking ticket remains accessible.") : ""}
-      ${trackingTimeline(order.status)}<div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>${price}<div class="ticket-actions">${payButton}<button type="button" class="btn secondary" data-refresh-ticket>${icon("refresh")} Refresh status</button><a class="btn secondary" href="/?shop=${encodeURIComponent(slug)}">New order</a></div><p class="micro">Last shop update ${esc(dateTime(order.updated_at))} (IST). This page refreshes automatically.</p></section>`;
+      ${order.binding_copies ? `<div class="notice finishing-notice">Binding requested for ${esc(order.binding_copies)} cop${order.binding_copies === 1 ? "y" : "ies"}. The shop confirms finishing before marking the order complete.</div>` : ""}${trackingTimeline(order.status)}<div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>${price}<div class="ticket-actions">${payButton}<button type="button" class="btn secondary" data-refresh-ticket>${icon("refresh")} Refresh status</button><a class="btn secondary" href="/?shop=${encodeURIComponent(slug)}">New order</a></div><p class="micro">Last shop update ${esc(dateTime(order.updated_at))} (IST). This page refreshes automatically.</p></section>`;
     renderCustomerShell(content, "ticket");
     document.querySelector("[data-track-pay]")?.addEventListener("click", async () => {
       state.placedOrder = { ...order, items: [] };
@@ -1079,13 +1118,14 @@ function ownerNotice(text, kind = "") {
 }
 
 function renderOwnerLogin(message = "", success = false, email = "") {
-  document.title = "Shop sign in | Blue Quire";
+  const platformLogin = location.pathname === "/platform";
+  document.title = (platformLogin ? "Platform sign in" : "Shop sign in") + " | Blue Quire";
   state.owner = null;
   state.csrf = "";
   state.notifications = [];
-  root.innerHTML = `<main class="customer-page login-page"><div class="login-layout"><div class="login-intro"><div class="login-brand">${wordmark("Shop workspace")}</div><span class="hero-label">THE PRINT WORKSPACE</span><h1>Keep every print order in focus.</h1><p>Manage customer requests, payments and your print queue from one organised workspace.</p>
-    <ul class="login-benefits"><li>${icon("queue")} See and manage print orders</li><li>${icon("payments")} Review payment records</li><li>${icon("agent")} Coordinate printer jobs</li></ul>${printerArt()}</div><section class="surface admin-login"><div class="login-mobile-brand">${wordmark("Shop workspace")}</div><span class="eyebrow">WELCOME</span>
-    <h1>Sign in to your shop</h1><p>Use the account provided by your shop administrator.</p>${ownerNotice(message, success ? "success" : "error")}
+  root.innerHTML = `<main class="customer-page login-page"><div class="login-layout"><div class="login-intro"><div class="login-brand">${wordmark(platformLogin ? "Platform console" : "Shop workspace")}</div><span class="hero-label">${platformLogin ? "PLATFORM OPERATIONS" : "THE PRINT WORKSPACE"}</span><h1>${platformLogin ? "Your entire print network, in focus." : "Keep every print order in focus."}</h1><p>${platformLogin ? "Secure access to your network, shop operations and financial reporting." : "Manage customer requests, payments and your print queue from one organised workspace."}</p>
+    <ul class="login-benefits"><li>${icon("queue")} See and manage print orders</li><li>${icon("payments")} Review payment records</li><li>${icon("agent")} Coordinate printer jobs</li></ul>${printerArt()}</div><section class="surface admin-login"><div class="login-mobile-brand">${wordmark(platformLogin ? "Platform console" : "Shop workspace")}</div><span class="eyebrow">WELCOME</span>
+    <h1>${platformLogin ? "Sign in to the platform" : "Sign in to your shop"}</h1><p>${platformLogin ? "Platform administrator accounts only." : "Use the account provided by your shop administrator."}</p>${ownerNotice(message, success ? "success" : "error")}
     <form data-owner-login><div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" value="${esc(email)}" placeholder="you@example.com" required></div>
     <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
     <button class="btn full accent" type="submit">Sign in ${icon("arrow")}</button></form>
@@ -1113,8 +1153,22 @@ async function startOwner() {
     const result = await api("/api/auth/me");
     state.csrf = result.csrf_token;
     const user = result.user;
+    if (location.pathname === "/platform") {
+      if (user.global_role !== "super_admin") {
+        state.owner = {user, shop:null, shops:[]};
+        root.innerHTML = `<main class="customer-page"><section class="surface empty-state"><h1>Platform access restricted</h1><p>Your account is assigned to a shop, not the platform console.</p><a class="btn" href="/admin">Return to shop workspace</a><button class="btn secondary" data-platform-logout>Sign out</button></section></main>`;
+        document.querySelector("[data-platform-logout]").onclick = async () => {try {await api("/api/auth/logout",{method:"POST",body:{}});renderOwnerLogin();} catch(error){toast(error.message,"error");}};
+        return;
+      }
+      state.owner = {user, shop:null, shops:[]};
+      state.ownerView = "platform";
+      renderPlatformShell();
+      await loadPlatformView();
+      return;
+    }
     let shops = result.shops || [];
     if (user.global_role === "super_admin") {
+      if (!new URLSearchParams(location.search).get("shop")) { location.replace("/platform"); return; }
       const platform = await api("/api/super-admin/shops");
       shops = platform.shops || [];
     }
@@ -1193,6 +1247,7 @@ function renderOwnerShell() {
     clearTimeout(state.orderSearchTimer);
     state.owner.shop = state.owner.shops.find((shop) => shop.slug === event.target.value) || null;
     state.notifications = [];
+    if (!state.owner.shop && isPlatformAdmin) { location.assign("/platform"); return; }
     state.ownerView = state.owner.shop ? "overview" : "platform";
     if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
     state.selectedOrder = null;
@@ -1224,7 +1279,7 @@ function ownerContent(html) {
   const content = document.getElementById("owner-content");
   if (!content) return;
   if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
-  const motionKey = `${state.ownerView}:${state.selectedOrder || ""}:${state.ownerView === "settings" ? state.settingsTab : ""}`;
+  const motionKey = `${state.ownerView}:${state.ownerView === "platform" ? state.platformView : ""}:${state.selectedOrder || ""}:${state.ownerView === "settings" ? state.settingsTab : ""}`;
   const changed = content.dataset.motionKey !== motionKey;
   content.dataset.motionKey = motionKey;
   content.removeAttribute("aria-busy");
@@ -1413,6 +1468,7 @@ function updateOwnerViewChrome() {
 }
 function setOwnerView(view) {
   if (!availableOwnerNav().some(([key]) => key === view)) { toast("Your account does not have access to this tool.", "error"); return; }
+  if (view === "platform") { location.assign("/platform"); return; }
   clearTimeout(state.orderSearchTimer);
   state.ownerView = view;
   state.selectedOrder = null;
@@ -1484,7 +1540,8 @@ function openOrder(orderId) {
 function priceReceipt(snapshot) {
   if (!snapshot || !Array.isArray(snapshot.items)) return '<p class="micro">No itemised price record is available for this ticket.</p>';
   const line = (label, value) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
-  const lines = snapshot.items.map(item => line(item.name || "Document", item.needs_review ? "Price in review" : periodMoney(item.total_paise))).join("");
+  const lines = snapshot.items.map(item => line(item.name || "Document", item.needs_review ? "Price in review" : periodMoney(item.total_paise)) +
+    (item.add_on_lines || []).map(extra => line(`Included: ${pretty(extra.service)} · ${extra.copies} cop${extra.copies === 1 ? "y" : "ies"}`, periodMoney(extra.total_paise))).join("")).join("");
   return `<dl class="price-receipt">${lines}${snapshot.minimum_adjustment_paise ? line("Minimum charge adjustment",periodMoney(snapshot.minimum_adjustment_paise)) : ""}${snapshot.discount_paise ? line("Discount","−"+periodMoney(snapshot.discount_paise)) : ""}${snapshot.service_fee_paise ? line("Service fee",periodMoney(snapshot.service_fee_paise)) : ""}${snapshot.tax_paise ? line("Tax",periodMoney(snapshot.tax_paise)) : ""}${snapshot.needs_review ? line("Final total","Awaiting review") : line("Ticket total",periodMoney(snapshot.total_paise))}</dl>
     <details class="price-details"><summary>Technical price record</summary><pre class="code-box">${esc(JSON.stringify(snapshot, null, 2))}</pre></details>`;
 }
@@ -1507,7 +1564,7 @@ async function loadOrderDetail(orderId) {
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
     const opts = `${esc(pretty(settings.color))}, ${esc(pretty(settings.sides))}, ${esc(settings.paper_size)}, ${esc(settings.copies)} ${settings.copies === 1 ? "copy" : "copies"}, ${esc(settings.page_selection || "all pages")}, ${esc(settings.pages_per_sheet || 1)} per side`;
-    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small></div>
+    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small></div>
       ${doc.file_available === false ? '<small class="micro">File expired under shop retention.</small>' : `<button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">${settings.pages_per_sheet ? "Print PDF" : "Download"}</button><button class="btn subtle small" data-doc-original="${esc(doc.id)}">Original</button>`}</div>`;
   }).join("");
   const pageReview = order.status === "payment_verification" ? `<section class="surface detail-section"><h2>Verify pages and confirm the price</h2><p class="micro">Enter the page count you checked. The server will recalculate the order total and notify the customer before payment.</p>
@@ -1515,12 +1572,13 @@ async function loadOrderDetail(orderId) {
     <label class="field"><span>Customer payment method</span><select name="payment_method" required>${order.available_payment_methods?.counter ? `<option value="counter">Pay at the counter</option>` : ""}${order.available_payment_methods?.razorpay ? `<option value="razorpay">Pay online using Razorpay</option>` : ""}</select></label>
     <button class="btn" type="submit" ${!order.available_payment_methods?.counter && !order.available_payment_methods?.razorpay ? "disabled" : ""}>Confirm count and final price</button></form>
     ${!order.available_payment_methods?.counter && !order.available_payment_methods?.razorpay ? ownerNotice("Enable counter payments or configure Razorpay before confirming a price.", "error") : ""}</section>` : "";
-  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small></div>${statusBadge(job.status)}
+  const needsBinding = job => bindingRequired(order.documents.find(doc => doc.id === job.document_id)?.settings);
+  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small>${needsBinding(job) ? '<small class="binding-required">Binding required before completion</small>' : ""}</div>${statusBadge(job.status)}
     ${job.status === "queued" && job.method === "manual" ? `<button class="btn secondary small" data-manual-start="${job.id}">Mark printing</button>` : ""}
-    ${["printing", "queued"].includes(job.status) && job.method === "manual" ? `<button class="btn secondary small" data-manual-done="${job.id}">Mark printed</button>` : ""}
+    ${["printing", "queued"].includes(job.status) && job.method === "manual" ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Mark printed"}</button>` : ""}
     ${job.status === "failed" ? `<button class="btn secondary small" data-retry-method="${job.method}" data-retry-job="${job.id}">Retry ${job.method}</button>` : ""}
-    ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="printed">Confirm printed</button><button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="not_printed">Confirm not printed</button>` : ""}
-    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}">Confirm physical print</button>` : ""}</div>`).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
+    ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="printed" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm printed"}</button><button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="not_printed">Confirm not printed</button>` : ""}
+    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm physical print"}</button>` : ""}</div>`).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
   const statuses = permittedTicketStages(order).map(status => `<option value="${status}">${esc(orderStateLabel(status))}</option>`).join("");
   const printable = order.payment_status === "paid" && order.status !== "cancelled" && order.documents.length > 0 && !order.documents.some(d => d.file_available === false) && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
   const jobsStarted = order.print_jobs.some((job) => ["claimed", "downloading", "submitting", "submitted", "spooler_reported", "printing", "completed"].includes(job.status));
@@ -1547,12 +1605,14 @@ async function loadOrderDetail(orderId) {
   document.querySelectorAll("[data-create-print]").forEach((button) => button.addEventListener("click", () => void createPrintJobs(orderId, button.dataset.createPrint, button.dataset.confirmReprint === "true", button.dataset.confirmRetry === "true")));
   document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualStart}/state`, "POST", { status: "printing" }, "Print marked as started.")));
   document.querySelectorAll("[data-manual-done]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm("Confirm that this document physically came out of the printer?")) void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, "POST", {}, "Physical print confirmed.");
+    const required = button.dataset.bindingRequired === "true";
+    if (confirm(bindingConfirmation(required))) void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, "POST", {binding_confirmed: required}, required ? "Print and binding confirmed." : "Physical print confirmed.");
   }));
   document.querySelectorAll("[data-confirm-job]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm("Confirm that you have checked the printer and this document physically printed?")) void mutateOrder(`/api/admin/print-jobs/${button.dataset.confirmJob}/confirm`, "POST", {}, "Physical print confirmed.");
+    const required = button.dataset.bindingRequired === "true";
+    if (confirm(bindingConfirmation(required))) void mutateOrder(`/api/admin/print-jobs/${button.dataset.confirmJob}/confirm`, "POST", {binding_confirmed: required}, required ? "Print and binding confirmed." : "Physical print confirmed.");
   }));
-  document.querySelectorAll("[data-resolve-job]").forEach((button) => button.addEventListener("click", () => void resolvePrintJob(button.dataset.resolveJob, button.dataset.resolveResult)));
+  document.querySelectorAll("[data-resolve-job]").forEach((button) => button.addEventListener("click", () => void resolvePrintJob(button.dataset.resolveJob, button.dataset.resolveResult, button.dataset.bindingRequired === "true")));
   document.querySelectorAll("[data-retry-method]").forEach((button) => button.addEventListener("click", () => {
     if (confirm(`Create a new ${button.dataset.retryMethod} attempt? Check first that the earlier attempt did not print.`)) {
       void createPrintJobs(orderId, button.dataset.retryMethod, false, true);
@@ -1610,12 +1670,12 @@ async function createPrintJobs(orderId, method, reprintConfirmed = false, retryC
   finally { state.adminMutation = false; }
 }
 
-async function resolvePrintJob(jobId, result) {
+async function resolvePrintJob(jobId, result, required = false) {
   const message = result === "printed"
-    ? "Confirm the printer status and tray; this will mark the job physically printed."
+    ? bindingConfirmation(required)
     : "Confirm that the spooler has no matching job. This will allow a safe retry.";
   if (!confirm(message)) return;
-  try { await api(`/api/admin/print-jobs/${jobId}/resolve`, { method: "POST", body: { result } }); await loadOrderDetail(state.selectedOrder); }
+  try { await api(`/api/admin/print-jobs/${jobId}/resolve`, { method: "POST", body: { result, binding_confirmed: result === "printed" && required } }); await loadOrderDetail(state.selectedOrder); }
   catch (error) { toast(error.message, "error"); }
 }
 
@@ -1661,14 +1721,14 @@ function renderJobWorklist(inventory) {
   const selected = state.queueFilter;
   const jobs = inventory.filter(job => jobInGroup(job, selected));
   const body = jobs.length ? jobs.map(job => `<tr><td data-cell="Ticket"><button class="table-link" data-open-order="${esc(job.order_id)}">${esc(job.ticket)}</button><div class="table-secondary">${esc(dateTime(job.created_at))} IST</div></td>
-    <td data-cell="Document"><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${esc(job.page_count ?? "?")} source pages · ${esc(pretty(job.settings.color))} · ${esc(pretty(job.settings.sides))} · ${esc(job.settings.paper_size)} · ${esc(job.settings.copies)} copies</div></td>
+    <td data-cell="Document"><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${esc(job.page_count ?? "?")} source pages · ${esc(pretty(job.settings.color))} · ${esc(pretty(job.settings.sides))} · ${esc(job.settings.paper_size)} · ${esc(job.settings.copies)} copies</div><div class="${bindingRequired(job.settings) ? "binding-required" : "table-secondary"}">${esc(finishingLabel(job.settings))}</div></td>
     <td data-cell="Payment">${statusBadge(job.payment_status)}</td><td data-cell="Job state">${statusBadge(job.status)}<div class="table-secondary">${esc(job.method)}${job.status === "queued" ? ` · Priority ${esc(job.priority ?? 0)}` : ""}</div></td>
     <td data-cell="Actions"><div class="detail-actions">${job.status === "queued" ? `<button class="btn secondary small" data-queue-action="pause" data-job="${job.id}">Pause</button>` : ""}${job.status === "paused" ? `<button class="btn secondary small" data-queue-action="resume" data-job="${job.id}">Resume</button>` : ""}
       ${["queued", "paused"].includes(job.status) ? `<button class="btn subtle small" data-priority="-1" data-job="${job.id}" aria-label="Lower priority">↓</button><button class="btn subtle small" data-priority="1" data-job="${job.id}" aria-label="Raise priority">↑</button><button class="btn danger small" data-queue-action="cancel" data-job="${job.id}">Cancel job</button>` : ""}
       ${job.method === "automatic" && job.status === "failed" ? `<button class="btn secondary small" data-fallback="${job.order_id}">Move to manual</button>` : ""}
       ${job.method === "manual" && job.status === "queued" ? `<button class="btn secondary small" data-manual-start="${job.id}">Start manual</button>` : ""}
-      ${job.method === "manual" && ["queued", "printing"].includes(job.status) ? `<button class="btn secondary small" data-manual-done="${job.id}">Confirm printed</button>` : ""}
-      ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-queue="${job.id}" data-result="printed">Printed</button><button class="btn secondary small" data-resolve-queue="${job.id}" data-result="not_printed">Not printed</button>` : ""}
+      ${job.method === "manual" && ["queued", "printing"].includes(job.status) ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${bindingRequired(job.settings)}">${bindingRequired(job.settings) ? "Confirm printed &amp; bound" : "Confirm printed"}</button>` : ""}
+      ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-queue="${job.id}" data-result="printed" data-binding-required="${bindingRequired(job.settings)}">${bindingRequired(job.settings) ? "Printed &amp; bound" : "Printed"}</button><button class="btn secondary small" data-resolve-queue="${job.id}" data-result="not_printed">Not printed</button>` : ""}
     </div></td></tr>`).join("") : "";
   const tabs = queueGroups.map(([id, label]) => `<button type="button" data-job-group="${id}" aria-pressed="${selected === id}">${esc(label)} <span>${periodCount(inventory.filter(j => jobInGroup(j, id)).length)}</span></button>`).join("");
   ownerContent(`<section class="surface counter-panel job-worklist"><div class="counter-panel-head"><div><span class="counter-kicker">Print floor</span><h2>Job worklist</h2><p>Separate work in progress from finished jobs.</p></div><button class="counter-link" type="button" data-refresh-queue>${icon("refresh")} Refresh</button></div>
@@ -1690,11 +1750,13 @@ function renderJobWorklist(inventory) {
   }));
   document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void queueState(button.dataset.manualStart, { status: "printing" })));
   document.querySelectorAll("[data-manual-done]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm("Confirm that the document physically printed?")) void api(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, { method: "POST", body: {} }).then(() => loadQueue()).catch((error) => toast(error.message, "error"));
+    const required = button.dataset.bindingRequired === "true";
+    if (confirm(bindingConfirmation(required))) void api(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, { method: "POST", body: {binding_confirmed: required} }).then(() => loadQueue()).catch((error) => toast(error.message, "error"));
   }));
   document.querySelectorAll("[data-resolve-queue]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm(button.dataset.result === "printed" ? "Confirm the document physically printed?" : "Confirm the spooler has no matching job?")) {
-      void api(`/api/admin/print-jobs/${button.dataset.resolveQueue}/resolve`, { method: "POST", body: { result: button.dataset.result } }).then(() => loadQueue()).catch((error) => toast(error.message, "error"));
+    const required = button.dataset.bindingRequired === "true";
+    if (confirm(button.dataset.result === "printed" ? bindingConfirmation(required) : "Confirm the spooler has no matching job?")) {
+      void api(`/api/admin/print-jobs/${button.dataset.resolveQueue}/resolve`, { method: "POST", body: { result: button.dataset.result, binding_confirmed: button.dataset.result === "printed" && required } }).then(() => loadQueue()).catch((error) => toast(error.message, "error"));
     }
   }));
 }
@@ -1866,7 +1928,7 @@ function renderPricingSettings() {
       <div class="field-row"><label class="field"><span>Binding (₹ per copy)</span><input name="binding" type="number" min="0" step="0.01" required value="${(pricing.binding_per_copy_paise / 100).toFixed(2)}"></label>
       <label class="field"><span>Stapling (₹ per copy)</span><input name="stapling" type="number" min="0" step="0.01" required value="${(pricing.stapling_per_copy_paise / 100).toFixed(2)}"></label></div>
       ${state.settings.general.enabled_add_ons.length ? `<p class="micro">Enabled add-ons: ${state.settings.general.enabled_add_ons.map(esc).join(", ")}. Their configured per-copy prices apply to orders.</p>` : `<p class="micro">Enable binding or stapling in Customer orders to offer those services.</p>`}
-      <div class="surface panel"><div class="admin-panel-head"><div><h2>Pricing preview</h2><p>Try an example using the values in this form before saving.</p></div></div><div class="toolbar"><label class="field"><span>Paper size</span><select data-preview-paper>${sizes.map((size) => `<option>${esc(size)}</option>`).join("")}</select></label><label class="field"><span>Pages</span><input type="number" min="1" value="10" data-preview-pages></label><label class="field"><span>Copies</span><input type="number" min="1" value="1" data-preview-copies></label><label class="field"><span>Pages per side</span><select data-admin-preview-layout><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label><label class="field"><span>Mode</span><select data-preview-kind><option value="bw_simplex_per_side">B&W single side</option><option value="bw_duplex_per_sheet">B&W double side</option><option value="color_simplex_per_side">Color single side</option><option value="color_duplex_per_sheet">Color double side</option></select></label></div><p data-pricing-preview class="rate-caption">Enter the rate values to calculate an example.</p></div>
+      <div class="surface panel"><div class="admin-panel-head"><div><h2>Pricing preview</h2><p>Try an example using the values in this form before saving.</p></div></div><div class="toolbar"><label class="field"><span>Paper size</span><select data-preview-paper>${sizes.map((size) => `<option>${esc(size)}</option>`).join("")}</select></label><label class="field"><span>Pages</span><input type="number" min="1" value="10" data-preview-pages></label><label class="field"><span>Copies</span><input type="number" min="1" value="1" data-preview-copies></label><label class="field"><span>Pages per side</span><select data-admin-preview-layout><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label><label class="field"><span>Mode</span><select data-preview-kind><option value="bw_simplex_per_side">B&W single side</option><option value="bw_duplex_per_sheet">B&W double side</option><option value="color_simplex_per_side">Color single side</option><option value="color_duplex_per_sheet">Color double side</option></select></label></div><label class="checkbox-line"><input type="checkbox" data-admin-preview-binding ${state.settings.general.enabled_add_ons.includes("binding") ? "" : "disabled"}> Include binding for each copy</label><p data-pricing-preview class="rate-caption">Enter the rate values to calculate an example.</p></div>
       <div class="action-row"><span class="micro">New rates apply to new orders. Existing order prices are preserved.</span><button class="btn" type="submit">Save prices</button></div></form>`;
 }
 
@@ -1880,7 +1942,7 @@ function renderGeneralSettings() {
     <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
     <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Word uploads are disabled unless explicitly enabled in a non-production environment\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", development only" : ""}</label>`).join("")}</div><p class="micro">Word uploads are disabled in production until an isolated document converter is available. Export Word files to PDF before submitting.</p></fieldset>
     <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
-    <fieldset class="option-box"><legend>Extra services</legend><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
+    <fieldset class="option-box"><legend>Finishing services</legend><p class="micro">Enable binding if your shop can bind each printed copy. Set its per-copy charge under Print prices. Staff must confirm binding is complete before closing those jobs.</p><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
     <div class="action-row"><span class="micro">Currency is INR, time zone is Asia/Kolkata</span><button class="btn" type="submit">Save order settings</button></div></form>`;
 }
 
@@ -1954,8 +2016,8 @@ function bindSettingsForm() {
     try { await saveSetting("pricing", value); }
     catch (error) { toast(error.message, "error"); }
   });
-  document.querySelectorAll("[data-preview-pages], [data-preview-copies], [data-preview-paper], [data-preview-kind], [data-admin-preview-layout], [data-rate-size]").forEach((input) => input.addEventListener("input", renderPricingPreview));
-  document.querySelectorAll("[data-preview-paper], [data-preview-kind], [data-admin-preview-layout]").forEach((input) => input.addEventListener("change", renderPricingPreview));
+  document.querySelectorAll("[data-preview-pages], [data-preview-copies], [data-preview-paper], [data-preview-kind], [data-admin-preview-layout], [data-admin-preview-binding], [name='binding'], [data-rate-size]").forEach((input) => input.addEventListener("input", renderPricingPreview));
+  document.querySelectorAll("[data-preview-paper], [data-preview-kind], [data-admin-preview-layout], [data-admin-preview-binding]").forEach((input) => input.addEventListener("change", renderPricingPreview));
   renderPricingPreview();
   document.querySelector("[data-download-qr]")?.addEventListener("click", () => void downloadShopQr());
   document.querySelector("[data-shop-qr]")?.addEventListener("error", (event) => { event.currentTarget.hidden = true; });
@@ -1992,12 +2054,14 @@ function renderPricingPreview() {
   const pricing = state.settings.pricing;
   const minimum = Number(form.querySelector('[name="minimum_order"]').value || 0);
   const fee = Number(form.querySelector('[name="service_fee"]').value || 0);
-  const beforeDiscount = Math.max(minimum, units * copies * rawRate);
+  const binding = form.querySelector("[data-admin-preview-binding]")?.checked ? Number(form.querySelector('[name="binding"]').value || 0) * copies : 0;
+  if (!Number.isFinite(binding) || binding < 0) { output.textContent = "Enter a valid binding price."; return; }
+  const beforeDiscount = Math.max(minimum, units * copies * rawRate + binding);
   const discountRate = Number(form.querySelector('[name="discount_rate"]').value || 0);
   const discount = beforeDiscount * discountRate / 100;
   const taxable = beforeDiscount - discount + fee;
   const tax = taxable * Number(form.querySelector('[name="tax_rate"]').value || 0) / 100;
-  output.textContent = `${pages} pages · ${n} per side × ${copies} copies, ${units} billable ${duplex ? "sheets" : "sides"} per copy, ${money(Math.round(beforeDiscount * 100))} before discount, ${money(Math.round(discount * 100))} discount, ${money(Math.round((taxable + tax) * 100))} total (sample)`;
+  output.textContent = `${pages} pages · ${n} per side × ${copies} copies, ${units} billable ${duplex ? "sheets" : "sides"} per copy${form.querySelector("[data-admin-preview-binding]")?.checked ? `, binding ${money(Math.round(binding * 100))}` : ""}, ${money(Math.round(beforeDiscount * 100))} before discount, ${money(Math.round(discount * 100))} discount, ${money(Math.round((taxable + tax) * 100))} total (sample)`;
 }
 
 async function loadShopQr() {
@@ -2102,39 +2166,93 @@ async function loadStaff() {
   document.querySelector("[data-refresh-staff]")?.addEventListener("click", () => void loadStaff());
 }
 
-async function loadPlatformView() {
-  const ctx = viewContext("platform");
-  if (state.owner.user.global_role !== "super_admin") { ownerContent(ownerNotice("Platform administrator access is required.", "error")); return; }
-  const [shops, stats] = await Promise.all([api("/api/super-admin/shops"), api("/api/super-admin/analytics")]);
-  if (!viewCurrent(ctx)) return;
-  state.owner.shops = shops.shops;
-  const a = stats.analytics;
-  const rows = shops.shops.map((shop) => `<tr><td><span class="table-primary">${esc(shop.name)}</span><div class="table-secondary">/${esc(shop.slug)}, created ${esc(dateTime(shop.created_at))}</div></td><td>${shop.order_count}</td><td>${statusBadge(shop.status)}</td><td><div class="detail-actions"><button class="btn secondary small" data-manage-shop="${esc(shop.slug)}">Manage shop</button><button class="btn ${shop.status === "active" ? "danger" : "secondary"} small" data-shop-action="${shop.status === "active" ? "suspend" : "activate"}" data-shop-id="${esc(shop.id)}">${shop.status === "active" ? "Suspend" : "Activate"}</button></div></td></tr>`).join("");
-  ownerContent(`<div class="stats-grid"><article class="surface stat-card"><div class="stat-top">Registered shops</div><div class="stat-value">${a.shops}</div></article><article class="surface stat-card"><div class="stat-top">Active shops</div><div class="stat-value">${a.active_shops}</div></article><article class="surface stat-card"><div class="stat-top">Platform orders</div><div class="stat-value">${a.orders}</div></article><article class="surface stat-card"><div class="stat-top">Gross collections</div><div class="stat-value">${money(a.revenue_paise)}</div></article></div>
-    <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Registered shops</h2><p>Create an isolated shop workspace or temporarily suspend customer checkout.</p></div><button class="btn secondary small" data-create-shop-open>Create shop</button></div>
-    ${rows ? `<div class="table-wrap"><table><thead><tr><th>Shop</th><th>Orders</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyState("No shops yet", "Create a shop account to start onboarding.")}</section>`);
-  document.querySelector("[data-create-shop-open]")?.addEventListener("click", showCreateShopModal);
-  document.querySelectorAll("[data-manage-shop]").forEach((button) => button.addEventListener("click", () => {
-    state.owner.shop = state.owner.shops.find((shop) => shop.slug === button.dataset.manageShop);
-    state.ownerView = "overview"; renderOwnerShell(); void loadOwnerView();
-  }));
-  document.querySelectorAll("[data-shop-action]").forEach((button) => button.addEventListener("click", async () => {
-    const verb = button.dataset.shopAction;
-    if (verb === "suspend" && !confirm("Suspend this shop? Customers will not be able to place new orders.")) return;
-    try { await api(`/api/super-admin/shops/${button.dataset.shopId}/${verb}`, { method: "POST", body: {} }); await loadPlatformView(); }
-    catch (error) { toast(error.message, "error"); }
-  }));
+const PLATFORM_NAV = [
+  ["overview","Network overview","overview"], ["shops","Shops & onboarding","platform"],
+  ["operations","Operations","queue"], ["finance","Financial activity","payments"], ["activity","Audit trail","lock"]
+];
+const platformNumber = value => new Intl.NumberFormat("en-IN").format(Number(value)||0);
+function renderPlatformShell() {
+  const user = state.owner.user;
+  document.title = "Platform console | Blue Quire";
+  root.innerHTML = `<div class="admin-app platform-app"><aside class="admin-sidebar platform-sidebar">
+    ${wordmark("Platform console")}<div class="platform-workspace"><span class="platform-shield">${icon("lock")}</span><div><strong>Platform control</strong><small>All shop workspaces</small></div></div>
+    <nav class="side-nav" aria-label="Platform navigation"><span class="workspace-group-title">MANAGEMENT</span>
+    ${PLATFORM_NAV.map(([id,label,i])=>`<button data-platform-view="${id}" type="button" ${state.platformView===id?'aria-current="page" class="active"':''}>${icon(i)}${esc(label)}</button>`).join("")}</nav>
+    <div class="sidebar-footer"><a class="sidebar-link" href="/legal#support">${icon("help")} Help & support</a><button data-change-password type="button">${icon("lock")} Account security</button><button data-platform-logout type="button">Sign out</button></div></aside>
+    <main class="admin-main platform-main"><div class="platform-mobile-brand">${wordmark("Platform console")}</div>
+    <header class="admin-topbar platform-topbar"><div class="admin-heading"><span class="eyebrow">PLATFORM / ADMINISTRATION</span><h1 id="platform-title">Network overview</h1><p id="platform-subtitle">Monitor your shops from a single workspace.</p></div>
+    <div class="top-actions"><button class="btn secondary" data-platform-refresh type="button">${icon("refresh")} Refresh</button><button class="user-chip" data-change-password aria-label="Account security"><span class="avatar">${esc((user.name||"A")[0])}</span><span class="user-details"><strong>${esc(user.name)}</strong><small>Super admin</small></span></button></div></header>
+    <nav class="platform-mobile-nav" aria-label="Platform navigation">${PLATFORM_NAV.map(([id,label,i])=>`<button type="button" data-platform-view="${id}">${icon(i)}<span>${esc(label)}</span></button>`).join("")}<button data-platform-logout type="button">Sign out</button></nav>
+    <div class="admin-content" id="owner-content"><div class="loading-block" role="status"><span class="loading-spinner"></span>Loading network data…</div></div></main></div>`;
+  document.querySelectorAll("[data-platform-view]").forEach(btn=>btn.onclick=()=>{state.platformView=btn.dataset.platformView;state.platformQuery="";state.platformFilter="all";renderPlatformData();});
+  document.querySelector("[data-platform-refresh]").onclick=()=>void loadPlatformView();
+  document.querySelectorAll("[data-change-password]").forEach(btn=>btn.onclick=showChangePassword);
+  document.querySelectorAll("[data-platform-logout]").forEach(btn=>btn.onclick=async()=>{btn.disabled=true;try{await api("/api/auth/logout",{method:"POST",body:{}});state.platformData=null;renderOwnerLogin("Signed out.",true);}catch(error){btn.disabled=false;toast(error.message,"error");}});
 }
-
+function platformMetric(label,value,foot,i) {
+  return `<article class="surface platform-metric"><div class="platform-metric-top"><span>${esc(label)}</span><span class="platform-metric-icon">${icon(i)}</span></div><strong>${esc(value)}</strong><small>${esc(foot)}</small></article>`;
+}
+function platformChart(days,key,label,formatter) {
+  const max=Math.max(1,...days.map(d=>Number(d[key])||0));
+  return `<section class="surface platform-panel"><div class="platform-panel-top"><div><h2>${label}</h2><p>Last 14 days · India time</p></div><span class="platform-period">14 days</span></div>
+    <div class="platform-chart" role="list" aria-label="${label} by day">${days.map(d=>`<div class="platform-bar-cell" role="listitem" title="${esc(d.day)}: ${esc(formatter(d[key]))}"><span class="sr-only">${esc(d.day)}: ${esc(formatter(d[key]))}</span><svg class="platform-bar-track" viewBox="0 0 20 100" preserveAspectRatio="none" aria-hidden="true"><rect class="platform-bar-bg" width="20" height="100" rx="2"/><rect class="platform-bar" x="0" y="${100-Math.max(0,Math.min(100,100*(Number(d[key])||0)/max))}" width="20" height="${Math.max(0,Math.min(100,100*(Number(d[key])||0)/max))}" rx="2"/></svg><small aria-hidden="true">${esc(d.day.slice(8))}</small></div>`).join("")}</div><div class="platform-chart-note">Total ${esc(formatter(days.reduce((n,d)=>n+(Number(d[key])||0),0)))} · Current day may be incomplete</div></section>`;
+}
+function platformAttention(s) {return Boolean(s.payment_exceptions||s.exception_jobs||(s.status==="active"&&s.agent_count>s.agents_online));}
+function platformShopTable(shops, mode) {
+  let rows=shops.filter(s=>(!state.platformQuery||[s.name,s.slug].some(v=>v.toLowerCase().includes(state.platformQuery.toLowerCase()))) && (state.platformFilter==="all"||state.platformFilter==="attention"&&platformAttention(s)||s.status===state.platformFilter));
+  rows=rows.slice().sort((a,b)=>Number(platformAttention(b))-Number(platformAttention(a))||b.today_orders-a.today_orders||a.name.localeCompare(b.name));
+  return `<section class="surface platform-panel"><div class="platform-panel-top"><div><h2>${mode==="operations"?"Shop operations":mode==="finance"?"Collections by shop":"Shop directory"}</h2><p>${rows.length} of ${shops.length} shops · ${mode==="finance"?"Lifetime recorded amounts":"Attention items first"}</p></div>${mode==="shops"?'<button class="btn accent" data-create-shop-open type="button">+ Onboard shop</button>':""}</div>
+  <form class="platform-filters" data-platform-filter-form><label><span class="sr-only">Search shops</span><input name="q" placeholder="Search shop name or URL…" value="${esc(state.platformQuery)}"></label><label><span class="sr-only">Filter status</span><select name="filter">${[["all","All shops"],["active","Active"],["suspended","Suspended"],["attention","Needs attention"]].map(([v,l])=>`<option value="${v}" ${state.platformFilter===v?"selected":""}>${l}</option>`).join("")}</select></label><button class="btn secondary" type="submit">Filter</button></form>
+  ${rows.length?`<div class="table-wrap"><table class="platform-table"><thead><tr><th>Shop</th><th>Status</th>${mode==="finance"?"<th>Gross</th><th>Refunds</th><th>Net collections</th>":mode==="operations"?"<th>Open orders</th><th>Print queue / exceptions</th><th>Print agents</th>":"<th>Orders today</th><th>Lifetime orders</th><th>Net collected</th>"}<th>Actions</th></tr></thead><tbody>
+  ${rows.map(s=>`<tr><td><div class="platform-shop-ident"><span class="platform-shop-mark">${esc(s.name.slice(0,2).toUpperCase())}</span><div><strong>${esc(s.name)}</strong><small>/${esc(s.slug)}</small></div></div></td><td>${statusBadge(s.status)}${platformAttention(s)?'<small class="platform-warning">Needs review</small>':""}</td>
+  ${mode==="finance"?`<td>${money(s.gross_paise)}</td><td>${money(s.refunded_paise)}</td><td>${money(s.net_paise)}${s.payment_exceptions?`<small class="platform-warning">${s.payment_exceptions} exceptions</small>`:""}</td>`:mode==="operations"?`<td>${platformNumber(s.open_orders)}</td><td>${platformNumber(s.pending_jobs)} queued <small>${platformNumber(s.exception_jobs)} exceptions</small></td><td>${s.agent_count?`${platformNumber(s.agents_online)} / ${platformNumber(s.agent_count)} online`:"Manual / no agent"}<small>${s.last_agent_seen?"Last signal "+esc(dateTime(s.last_agent_seen)):"No heartbeat"}</small></td>`:`<td>${platformNumber(s.today_orders)}</td><td>${platformNumber(s.order_count)}</td><td>${money(s.net_paise)}</td>`}
+  <td><div class="platform-row-actions"><button class="btn secondary small" data-manage-shop="${esc(s.id)}">Open workspace</button>${mode==="shops"?`<button class="btn ${s.status==="active"?"danger":"secondary"} small" data-shop-action="${s.status==="active"?"suspend":"activate"}" data-shop-id="${esc(s.id)}">${s.status==="active"?"Suspend":"Activate"}</button>`:""}</div></td></tr>`).join("")}</tbody></table></div>`:emptyState("No matching shops","Change your filters or onboard a new shop.")}</section>`;
+}
+function renderPlatformData() {
+  const data=state.platformData;
+  if(!data||state.owner?.user.global_role!=="super_admin") return;
+  const view=state.platformView, a=data.analytics, shops=data.shops, days=data.daily;
+  const copy={overview:["Network overview","Monitor your print network from one workspace."],shops:["Shops & onboarding","Create and manage isolated shop accounts."],operations:["Operations","Review order, print and agent health across your shops."],finance:["Financial activity","Track recorded shop collections and refunds."],activity:["Audit trail","Review recent platform-administrator activity."]};
+  document.getElementById("platform-title").textContent=copy[view][0];document.getElementById("platform-subtitle").textContent=copy[view][1];
+  document.querySelectorAll("[data-platform-view]").forEach(btn=>{const active=btn.dataset.platformView===view;btn.classList.toggle("active",active);if(active)btn.setAttribute("aria-current","page");else btn.removeAttribute("aria-current");});
+  const stamp=`<div class="platform-context"><span><span class="platform-dot"></span> Records as of ${esc(dateTime(data.as_of))} IST</span><span>Platform administrator · All shops</span></div>`;
+  const metric=(label,v,foot,i)=>platformMetric(label,v,foot,i);
+  const grid=(...cards)=>`<div class="platform-metrics">${cards.join("")}</div>`;
+  let html="";
+  if(view==="overview") html=grid(metric("Active shops",platformNumber(a.active_shops),`${a.shops} registered · ${a.shops-a.active_shops} suspended`,"platform"),metric("Orders today",platformNumber(a.today_orders),`${a.open_orders} open orders across network`,"orders"),metric("Today's collections",money(a.today_collected_paise),"Recorded shop payments · not platform income","payments"),metric("Needs attention",platformNumber(a.needs_attention),"Shops with print, agent or payment exceptions","queue"))+
+    `<div class="platform-chart-grid">${platformChart(days,"orders","Order volume",platformNumber)}${platformChart(days,"collected_paise","Gross collections",money)}</div>`+
+    `<section class="surface platform-panel platform-quick"><div><h2>Grow your network</h2><p>Give each shop a dedicated, isolated workspace and customer order link.</p></div><button class="btn accent" data-create-shop-open>+ Onboard a shop</button></section>`+platformShopTable(shops,"overview");
+  else if(view==="shops") html=grid(metric("Registered shops",platformNumber(a.shops),"All workspaces","platform"),metric("Active",platformNumber(a.active_shops),"Available for customer checkout","check"),metric("Suspended",platformNumber(a.shops-a.active_shops),"Checkout and owner access paused","lock"),metric("Members",platformNumber(a.member_count),"Active shop memberships","staff"))+platformShopTable(shops,"shops");
+  else if(view==="operations") html=grid(metric("Open orders",platformNumber(a.open_orders),"Not completed, cancelled or failed","orders"),metric("Pending print jobs",platformNumber(a.pending_jobs),"Queued and in-progress jobs","queue"),metric("Print exceptions",platformNumber(a.exception_jobs),"Failed or uncertain jobs","help"),metric("Agents online",platformNumber(a.agents_online),`Of ${a.agent_count} paired · heartbeat within 60 seconds`,"agent"))+platformShopTable(shops,"operations");
+  else if(view==="finance") html=grid(metric("Gross collections",money(a.gross_paise),"Lifetime confirmed shop receipts","payments"),metric("Processed refunds",money(a.refunded_paise),"Lifetime completed refunds","refresh"),metric("Net collections",money(a.net_paise),"Gross less completed refunds","check"),metric("Payment exceptions",platformNumber(a.payment_exceptions),"Uncertain or mismatched provider records","help"))+`<section class="surface platform-panel"><h2>Platform billing</h2><p>Subscription and platform fees are not configured. Shop collections are not Blue Quire revenue.</p><span class="status-badge pending">Not configured</span></section>`+platformShopTable(shops,"finance");
+  else html=`<section class="surface platform-panel"><div class="platform-panel-top"><div><h2>Administrator activity</h2><p>Latest 100 platform actions · no customer files or identities</p></div><span class="platform-period">Audit log</span></div>${data.activity.length?`<div class="table-wrap"><table class="platform-table"><thead><tr><th>Action</th><th>Workspace</th><th>Administrator</th><th>Reason</th><th>Time (IST)</th></tr></thead><tbody>${data.activity.map(event=>`<tr><td><strong>${esc(pretty(event.action))}</strong></td><td>${esc(event.shop_name)}</td><td>${esc(event.actor_name)}</td><td class="platform-reason">${esc(event.reason||"—")}</td><td>${esc(dateTime(event.created_at))}</td></tr>`).join("")}</tbody></table></div>`:emptyState("No activity yet","Administrator actions will appear here.")}</section>`;
+  ownerContent(stamp+html);
+  document.querySelector("[data-platform-filter-form]")?.addEventListener("submit",e=>{e.preventDefault();const f=new FormData(e.currentTarget);state.platformQuery=String(f.get("q")||"");state.platformFilter=f.get("filter");renderPlatformData();});
+  document.querySelectorAll("[data-create-shop-open]").forEach(b=>b.onclick=showCreateShopModal);
+  document.querySelectorAll("[data-manage-shop]").forEach(b=>b.onclick=async()=>{const s=shops.find(s=>s.id===b.dataset.manageShop);if(!s||!confirm("Open "+s.name+" as platform administrator? This access is recorded."))return;b.disabled=true;try{const r=await api("/api/super-admin/shops/"+encodeURIComponent(s.id)+"/support-access",{method:"POST",body:{}});location.assign("/admin?shop="+encodeURIComponent(r.slug));}catch(e){b.disabled=false;toast(e.message,"error");}});
+  document.querySelectorAll("[data-shop-action]").forEach(b=>b.onclick=()=>{const s=shops.find(s=>s.id===b.dataset.shopId),verb=b.dataset.shopAction;if(!s)return;showModal(`${pretty(verb)} ${s.name}?`,`<p>${verb==="suspend"?"New customer checkout, shop-owner access and agent requests will be blocked. Existing records are retained.":"Restore customer checkout and shop access."}</p><form class="settings-form" data-platform-action-form><label class="field"><span>Reason (recorded in audit log)</span><textarea name="reason" maxlength="300" required></textarea></label><div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Cancel</button><button class="btn ${verb==="suspend"?"danger":"accent"}" type="submit">${pretty(verb)} shop</button></div></form>`);
+    document.querySelector("[data-platform-action-form]").onsubmit=async e=>{e.preventDefault();const submit=e.currentTarget.querySelector("[type=submit]");submit.disabled=true;try{await api("/api/super-admin/shops/"+encodeURIComponent(s.id)+"/"+verb,{method:"POST",body:{reason:new FormData(e.currentTarget).get("reason")}});closeModal();toast("Shop status updated.","success");await loadPlatformView();}catch(err){submit.disabled=false;toast(err.message,"error");}};
+  });
+}
+async function loadPlatformView() {
+  if(state.owner?.user.global_role!=="super_admin")return;
+  if(location.pathname!=="/platform"){location.assign("/platform");return;}
+  if(state.platformBusy)return;state.platformBusy=true;
+  const refresh=document.querySelector("[data-platform-refresh]");if(refresh)refresh.disabled=true;
+  try {const [data,activity]=await Promise.all([api("/api/super-admin/analytics"),api("/api/super-admin/activity")]);if(state.owner?.user.global_role!=="super_admin")return;state.platformData={...data,activity:activity.activity||[]};state.owner.shops=data.shops;renderPlatformData();}
+  catch(error){if(error.status===401){state.platformData=null;renderOwnerLogin("Session expired. Sign in again.");}else if(state.platformData){toast("Refresh failed. Data remains as of the displayed timestamp.","error");}else ownerContent(ownerNotice(error.message,"error"));}
+  finally{state.platformBusy=false;if(refresh)refresh.disabled=false;}
+}
 function showCreateShopModal() {
   showModal("Create a shop", `<p class="micro">The new shop gets its own owner account, order records, settings, files, and QR URL.</p><form class="settings-form" data-create-shop>
     <label class="field"><span>Shop name</span><input name="name" maxlength="120" required></label><div class="field-row"><label class="field"><span>Public URL slug</span><input name="slug" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="campus-copy" required></label><label class="field"><span>Contact phone</span><input name="phone"></label></div>
-    <label class="field"><span>Address</span><input name="address"></label><div class="field-row"><label class="field"><span>Owner name</span><input name="owner_name" required></label><label class="field"><span>Owner email</span><input name="owner_email" type="email" required></label></div><label class="field"><span>Temporary password (12+ characters)</span><input name="owner_password" type="password" minlength="12" required></label>
+    <label class="field"><span>Address</span><input name="address"></label><div class="field-row"><label class="field"><span>Owner name</span><input name="owner_name" required></label><label class="field"><span>Owner email</span><input name="owner_email" type="email" required></label></div><label class="field"><span>Temporary password (12+ characters)</span><input name="owner_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
     <div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Cancel</button><button class="btn" type="submit">Create shop</button></div></form>`);
   document.querySelector("[data-create-shop]")?.addEventListener("submit", async (event) => {
     event.preventDefault(); const data = Object.fromEntries(new FormData(event.currentTarget));
-    try { await api("/api/super-admin/shops", { method: "POST", body: data }); closeModal(); toast("Shop created.", "success"); await startOwner(); }
-    catch (error) { toast(error.message, "error"); }
+    const submit=event.currentTarget.querySelector("[type=submit]");submit.disabled=true;
+    try { await api("/api/super-admin/shops", { method: "POST", body: data }); closeModal(); toast("Shop created.", "success"); if(location.pathname==="/platform"){state.platformView="shops";await loadPlatformView();}else await startOwner(); }
+    catch (error) { submit.disabled=false;toast(error.message, "error"); }
   });
 }
 
@@ -2226,14 +2344,18 @@ async function showNotifications() {
 }
 
 function startApplication() {
-  if (location.pathname.startsWith("/admin")) {
+  if (location.pathname.startsWith("/admin") || location.pathname === "/platform") {
     void startOwner();
     clearInterval(state.ownerPoll);
     state.ownerPoll = setInterval(() => {
+      if(location.pathname==="/platform"){
+        if(state.owner?.user?.global_role==="super_admin"&&!state.modal&&!document.hidden&&!document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']"))void loadPlatformView();
+        return;
+      }
       if (!state.owner || !["overview", "orders", "queue", "payments"].includes(state.ownerView) || state.modal || state.selectedOrder || state.pollBusy || state.adminMutation || document.hidden || document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']")) return;
       state.pollBusy = true;
       void Promise.allSettled([loadOwnerView(), refreshNotifications()]).finally(() => { state.pollBusy = false; });
-    }, 15000);
+    }, location.pathname === "/platform" ? 30000 : 15000);
   } else if (location.pathname.startsWith("/track")) {
     void renderTrackingPage();
     clearInterval(state.trackPoll);

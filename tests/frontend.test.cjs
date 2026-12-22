@@ -23,6 +23,14 @@ const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
 assert.match(app, /startApplication\(\);\s*$/);
 vm.runInContext(app.replace(/startApplication\(\);\s*$/, ""), context);
 const evaluate = (source) => vm.runInContext(source, context);
+assert.equal(JSON.stringify(evaluate('withBinding(["stapling"],true)')),'["binding","stapling"]');
+assert.equal(JSON.stringify(evaluate('withBinding(["binding","stapling"],false)')),'["stapling"]');
+assert.equal(evaluate('finishingLabel({copies:2,add_ons:["binding"]})'),'Binding × 2');
+assert.match(evaluate('renderBindingChoice({id:"demo",settings:{copies:2,add_ons:[]}},null,{add_ons:["binding"],add_on_prices_paise:{binding:1500}})'), /No binding[\s\S]*Binding[\s\S]*₹15\.00 per copy/);
+assert.equal(evaluate('renderBindingChoice({id:"demo",settings:{copies:1,add_ons:[]}},null,{add_ons:[]})'),'');
+assert.match(evaluate('renderBindingChoice({id:"demo",settings:{copies:2,add_ons:["binding"]}},null,{add_ons:[]})'), /Not currently offered/);
+assert.match(evaluate('bindingConfirmation(true)'), /every copy.*binding is complete/);
+
 // Navigation animations only run on meaningful changes. A repricing or poll
 // never replays a view transition; backward movement is distinct.
 assert.equal(evaluate('stageTransition("", "upload")'),"enter");

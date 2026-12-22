@@ -75,7 +75,7 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
             needs_review = True
             line_items.append({"document_id": doc.get("id"), "name": doc.get("original_name", "Document"),
                                "pages": None, "copies": settings.get("copies", 1), "print_units": None,
-                               "unit_rate_paise": 0, "print_paise": 0, "add_ons": [], "add_ons_paise": 0,
+                               "unit_rate_paise": 0, "print_paise": 0, "add_ons": sorted(set(add_ons)), "add_ons_paise": 0, "add_on_lines": [],
                                "total_paise": 0, "paper_size": settings.get("paper_size", "A4"),
                                "color": settings.get("color", "bw"), "sides": settings.get("sides", "single"),
                                "pages_per_sheet": n, "printed_sides": None, "physical_sheets": None, "needs_review": True})
@@ -86,10 +86,12 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
         print_units = units_per_copy * copies
         print_amount = unit_rate * print_units
         unique_add_ons = sorted(set(add_ons))
-        extra_amount = 0
+        add_on_lines = []
         for service in unique_add_ons:
             extra_rate = _integer(pricing.get(f"{service}_per_copy_paise", 0), service)
-            extra_amount += extra_rate * copies
+            add_on_lines.append({"service": service, "unit_rate_paise": extra_rate, "copies": copies,
+                                 "total_paise": extra_rate * copies})
+        extra_amount = sum(line["total_paise"] for line in add_on_lines)
         amount = print_amount + extra_amount
         subtotal += amount
         line_items.append({
@@ -97,7 +99,7 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
             "pages": pages, "copies": copies, "print_units": print_units,
             "pages_per_sheet": n, "printed_sides": printed_sides, "physical_sheets": print_units,
             "unit_rate_paise": unit_rate, "print_paise": print_amount,
-            "add_ons": unique_add_ons, "add_ons_paise": extra_amount, "total_paise": amount,
+            "add_ons": unique_add_ons, "add_on_lines": add_on_lines, "add_ons_paise": extra_amount, "total_paise": amount,
             "paper_size": paper, "color": color, "sides": side,
         })
     minimum = _integer(pricing.get("minimum_order_paise", 0), "Minimum order")

@@ -158,6 +158,8 @@ class Application:
 
     def _check_abuse(self, method: str, path: str, remote_ip: str) -> None:
         segments = [p for p in path.strip("/").split("/") if p]
+        if segments[:2] == ["api", "super-admin"]:
+            self._limit([("platform-api", remote_ip, 120, 60)])
         if segments[:2] == ["api", "public"]:
             self._limit([("public", remote_ip, 300, 60)])
             action = segments[4] if len(segments) >= 5 and segments[2] == "shops" else ""
@@ -359,7 +361,10 @@ class Application:
             "slug": shop["slug"], "name": shop["name"], "profile": profile,
             "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - min(64 * 1024, config.MAX_REQUEST_BYTES // 4))),
             "max_files": general.get("max_files"), "paper_sizes": enabled_sizes,
-            "add_ons": general.get("enabled_add_ons", []), "available": profile.get("service_available", True),
+            "add_ons": general.get("enabled_add_ons", []),
+            "add_on_prices_paise": {service: pricing.get(f"{service}_per_copy_paise", 0)
+                                    for service in ("binding", "stapling") if service in general.get("enabled_add_ons", [])},
+            "available": profile.get("service_available", True),
             "pricing_ready": ready, "cash_allowed": general.get("cash_allowed", False),
             "online_payment_available": config.online_checkout_allowed(shop["slug"]),
         }})
@@ -1047,17 +1052,20 @@ class Application:
             payload = self._json(body)
             with atomic(conn):
                 if segments[2] == "confirm":
-                    job = owner_confirm_printed(conn, shop["id"], segments[1], user["id"])
+                    job = owner_confirm_printed(conn, shop["id"], segments[1], user["id"],
+                                                binding_confirmed=payload.get("binding_confirmed") is True)
                 else:
                     job = manual_job_state(conn, shop["id"], segments[1], payload.get("status", ""),
-                                           user["id"], payload.get("detail", ""))
+                                           user["id"], payload.get("detail", ""),
+                                           binding_confirmed=payload.get("binding_confirmed") is True)
             return json_response(200, {"job": job})
         if len(segments) == 3 and segments[0] == "print-jobs" and segments[2] == "resolve" and method == "POST":
             user, shop, _ = self._admin_context(conn, headers, "printing.approve")
             self._csrf(user, headers)
             payload = self._json(body)
             with atomic(conn):
-                job = resolve_unknown_submission(conn, shop["id"], segments[1], payload.get("result", ""), user["id"])
+                job = resolve_unknown_submission(conn, shop["id"], segments[1], payload.get("result", ""), user["id"],
+                                                 binding_confirmed=payload.get("binding_confirmed") is True)
             return json_response(200, {"job": job})
         if len(segments) == 3 and segments[0] == "print-jobs" and segments[2] == "queue" and method == "POST":
             user, shop, _ = self._admin_context(conn, headers, "printing.approve")
@@ -1573,10 +1581,8 @@ class Application:
         if user["global_role"] != "super_admin":
             raise HttpError(403, "super_admin_required", "Platform administrator access is required.")
         if segments == ["shops"] and method == "GET":
-            rows = conn.execute("SELECT s.id, s.slug, s.name, s.status, s.created_at, "
-                                "(SELECT count(*) FROM orders o WHERE o.shop_id = s.id) AS order_count "
-                                "FROM shops s ORDER BY s.created_at DESC").fetchall()
-            return json_response(200, {"shops": [dict(row) for row in rows]})
+            from .platform import shop_rollups
+            return json_response(200, {"shops": shop_rollups(conn)})
         if segments == ["shops"] and method == "POST":
             self._csrf(user, headers)
             payload = self._json(body)
@@ -1585,21 +1591,40 @@ class Application:
                 shop_id, owner_id = create_shop(conn, payload.get("name", ""), payload.get("slug", ""),
                                                 payload.get("owner_email", ""), payload.get("owner_password", ""),
                                                 payload.get("owner_name", ""), payload.get("address", ""), payload.get("phone", ""))
+                from .accounts import log_action
+                log_action(conn, shop_id, user["id"], "platform.shop_created", "shop", shop_id)
             return json_response(201, {"shop": {"id": shop_id, "owner_id": owner_id}})
         if len(segments) == 3 and segments[0] == "shops" and segments[2] in ("suspend", "activate") and method == "POST":
             self._csrf(user, headers)
             status = "suspended" if segments[2] == "suspend" else "active"
+            reason = self._json(body).get("reason", "")
+            if not isinstance(reason, str) or len(reason.strip()) > 300:
+                raise ValueError("Reason must contain at most 300 characters.")
             with atomic(conn):
                 changed = conn.execute("UPDATE shops SET status = ? WHERE id = ?", (status, segments[1])).rowcount
                 if not changed:
                     raise HttpError(404, "shop_not_found", "Shop not found.")
                 from .accounts import log_action
-                log_action(conn, segments[1], user["id"], f"shop.{status}", "shop", segments[1])
+                log_action(conn, segments[1], user["id"], f"shop.{status}", "shop", segments[1], {"reason": reason.strip()})
             return json_response(200, {"shop": {"id": segments[1], "status": status}})
         if segments == ["analytics"] and method == "GET":
-            shops = conn.execute("SELECT count(*) FROM shops").fetchone()[0]
-            active = conn.execute("SELECT count(*) FROM shops WHERE status = 'active'").fetchone()[0]
-            orders = conn.execute("SELECT count(*) FROM orders").fetchone()[0]
-            revenue = conn.execute("SELECT coalesce(sum(amount_paise), 0) FROM payments WHERE status IN ('captured','paid')").fetchone()[0]
-            return json_response(200, {"analytics": {"shops": shops, "active_shops": active, "orders": orders, "revenue_paise": revenue}})
+            from .platform import analytics
+            conn.execute("BEGIN")
+            try:
+                data = analytics(conn)
+            finally:
+                conn.rollback()
+            return json_response(200, data)
+        if segments == ["activity"] and method == "GET":
+            from .platform import activity
+            return json_response(200, {"activity": activity(conn)})
+        if len(segments) == 3 and segments[0] == "shops" and segments[2] == "support-access" and method == "POST":
+            self._csrf(user, headers)
+            with atomic(conn):
+                shop = conn.execute("SELECT slug FROM shops WHERE id=?", (segments[1],)).fetchone()
+                if not shop:
+                    raise HttpError(404, "shop_not_found", "Shop not found.")
+                from .accounts import log_action
+                log_action(conn, segments[1], user["id"], "platform.support_access", "shop", segments[1])
+            return json_response(200, {"slug": shop["slug"]})
         raise HttpError(404, "not_found", "This platform administrator route was not found.")

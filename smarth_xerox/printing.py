@@ -400,7 +400,8 @@ def report_job(conn: sqlite3.Connection, agent: dict, job_id: str, state: str,
 
 
 @atomic_operation
-def owner_confirm_printed(conn: sqlite3.Connection, shop_id: str, job_id: str, actor_id: str) -> dict:
+def owner_confirm_printed(conn: sqlite3.Connection, shop_id: str, job_id: str, actor_id: str,
+                          *, binding_confirmed: bool = False) -> dict:
     job = conn.execute("SELECT * FROM print_jobs WHERE shop_id = ? AND id = ?", (shop_id, job_id)).fetchone()
     if not job:
         raise ValueError("Print job not found.")
@@ -411,9 +412,16 @@ def owner_confirm_printed(conn: sqlite3.Connection, shop_id: str, job_id: str, a
         raise ValueError("This print job cannot be marked physically printed from its current state.")
     if job["method"] == "manual" and job["status"] == "queued":
         _require_printable_order(conn, shop_id, job["order_id"])
+    document = conn.execute("SELECT settings_json FROM documents WHERE shop_id = ? AND order_id = ? AND id = ?",
+                            (shop_id, job["order_id"], job["document_id"])).fetchone()
+    if not document:
+        raise ValueError("Print job document not found.")
+    binding_required = "binding" in json.loads(document["settings_json"]).get("add_ons", [])
+    if binding_required and binding_confirmed is not True:
+        raise ValueError("This document requires binding. Confirm every printed copy has also been bound before completing the job.")
     conn.execute("UPDATE print_jobs SET status = 'completed', updated_at = ? WHERE id = ?", (now_iso(), job_id))
     conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, state, detail, created_at) VALUES (?, ?, ?, 'physically_confirmed', ?, ?)",
-                 (str(uuid.uuid4()), shop_id, job_id, f"Confirmed by {actor_id}", now_iso()))
+                 (str(uuid.uuid4()), shop_id, job_id, f"Confirmed by {actor_id}" + ("; binding confirmed" if binding_required else ""), now_iso()))
     conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?", (job["agent_id"], job_id))
     unfinished = conn.execute(
         "SELECT 1 FROM documents d WHERE d.shop_id = ? AND d.order_id = ? AND NOT EXISTS "
@@ -424,19 +432,20 @@ def owner_confirm_printed(conn: sqlite3.Connection, shop_id: str, job_id: str, a
     if not unfinished and not active:
         _set_order_state(conn, shop_id, job["order_id"], "completed")
         notify(conn, shop_id, "owner", "Print jobs completed", "All document print jobs were confirmed by shop staff.", job["order_id"])
-    log_action(conn, shop_id, actor_id, "print.physically_confirmed", "print_job", job_id)
+    log_action(conn, shop_id, actor_id, "print.physically_confirmed", "print_job", job_id,
+               {"binding_confirmed": binding_required})
     return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
 
 
 @atomic_operation
 def resolve_unknown_submission(conn: sqlite3.Connection, shop_id: str, job_id: str,
-                               result: str, actor_id: str) -> dict:
+                               result: str, actor_id: str, *, binding_confirmed: bool = False) -> dict:
     job = conn.execute("SELECT * FROM print_jobs WHERE shop_id = ? AND id = ? AND method = 'automatic'",
                        (shop_id, job_id)).fetchone()
     if not job or job["status"] != "submitting":
         raise ValueError("This job does not have an unknown spooler result to review.")
     if result == "printed":
-        return owner_confirm_printed(conn, shop_id, job_id, actor_id)
+        return owner_confirm_printed(conn, shop_id, job_id, actor_id, binding_confirmed=binding_confirmed)
     if result != "not_printed":
         raise ValueError("Check the printer and choose whether it printed or did not print.")
     detail = "Spooler output was checked by staff; no print was found. Safe to retry."
@@ -484,7 +493,7 @@ def update_queue_job(conn: sqlite3.Connection, shop_id: str, job_id: str, action
 
 @atomic_operation
 def manual_job_state(conn: sqlite3.Connection, shop_id: str, job_id: str,
-                     status: str, actor_id: str, detail: str = "") -> dict:
+                     status: str, actor_id: str, detail: str = "", *, binding_confirmed: bool = False) -> dict:
     job = conn.execute("SELECT * FROM print_jobs WHERE shop_id = ? AND id = ? AND method = 'manual'",
                        (shop_id, job_id)).fetchone()
     if not job:
@@ -512,5 +521,5 @@ def manual_job_state(conn: sqlite3.Connection, shop_id: str, job_id: str,
         log_action(conn, shop_id, actor_id, "print.manual_failed", "print_job", job_id)
         return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
     if status == "completed":
-        return owner_confirm_printed(conn, shop_id, job_id, actor_id)
+        return owner_confirm_printed(conn, shop_id, job_id, actor_id, binding_confirmed=binding_confirmed)
     raise ValueError("This manual print job cannot accept that state transition.")

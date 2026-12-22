@@ -21,6 +21,7 @@ UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/[a-f0-9-
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/platform": ("index.html", "text/html; charset=utf-8"),
     "/admin": ("index.html", "text/html; charset=utf-8"),
     "/track": ("index.html", "text/html; charset=utf-8"),
     "/legal": ("legal.html", "text/html; charset=utf-8"),
