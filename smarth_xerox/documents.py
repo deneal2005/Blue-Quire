@@ -36,24 +36,25 @@ def _page_count(data: bytes, extension: str) -> int | None:
     # Raw lexical PDF scanning is useful for local fixtures, but cannot
     # verify compressed object trees or exclude embedded spoofed page markers.
     # In production require a proper parser, or fall back to staff review.
-    if getattr(config, "ENV", "development").lower() == "production":
-        parser = shutil.which("pdfinfo")
-        if not parser:
-            return None
+    production = getattr(config, "ENV", "development").lower() == "production"
+    parser = shutil.which("pdfinfo")
+    if parser:
         with tempfile.TemporaryDirectory(prefix="copera-pdf-") as tmp:
             path = Path(tmp) / "document.pdf"
             path.write_bytes(data)
             try:
-                result = subprocess.run(
-                    [parser, str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    timeout=10, check=False,
-                )
+                result = subprocess.run([parser, str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        timeout=10, check=False)
+                if result.returncode == 0:
+                    if re.search(rb"^Encrypted:\s*yes\b", result.stdout[:65536], re.MULTILINE):
+                        return None
+                    match = re.search(rb"^Pages:\s+(\d{1,8})\s*$", result.stdout[:65536], re.MULTILINE)
+                    if match and int(match.group(1)) > 0:
+                        return int(match.group(1))
             except (OSError, subprocess.TimeoutExpired):
-                return None
-            if result.returncode != 0 or re.search(rb"^Encrypted:\s*yes\b", result.stdout[:65536], re.MULTILINE):
-                return None
-            match = re.search(rb"^Pages:\s+(\d{1,8})\s*$", result.stdout[:65536], re.MULTILINE)
-            return int(match.group(1)) if match and int(match.group(1)) > 0 else None
+                pass
+    if production:
+        return None
     page_nodes = sum(1 for _ in PDF_PAGE.finditer(data))
     if page_nodes:
         return page_nodes
@@ -157,10 +158,10 @@ def validate_document(data: bytes, original_name: str, settings: dict) -> tuple[
         raise ValueError(f"{extension.upper() or 'This'} format is not enabled by the shop.")
     if not data:
         raise ValueError("The selected file is empty.")
-    if len(data) > settings["general"]["max_file_bytes"]:
+    if len(data) > min(settings["general"]["max_file_bytes"], 30 * 1024 ** 2):
         raise ValueError("This file is larger than the shop's upload limit.")
     if extension in ("doc", "docx"):
-        data, extension = _convert_office(data, name, settings["general"]["max_file_bytes"])
+        data, extension = _convert_office(data, name, min(settings["general"]["max_file_bytes"], 30 * 1024 ** 2))
     signature = SIGNATURES.get(extension)
     if not signature or not signature(data):
         raise ValueError("The file contents do not match a supported document format.")
@@ -260,7 +261,7 @@ def add_document(conn, shop_id: str, draft_id: str, original_name: str,
     document_id = str(uuid.uuid4())
     defaults = {
         "color": "bw", "sides": "single", "paper_size": "A4", "copies": 1,
-        "page_selection": "all", "add_ons": [], "orientation": "auto", "instructions": "",
+        "page_selection": "all", "add_ons": [], "orientation": "auto", "instructions": "", "pages_per_sheet": 1,
     }
     try:
         conn.execute(

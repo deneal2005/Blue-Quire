@@ -6,6 +6,7 @@
 !.dockerignore
 !app.py
 !manage.py
+!requirements.txt
 !smarth_xerox/
 !smarth_xerox/**
 !migrations/

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from email import policy
 from email.parser import BytesParser
 from http.cookies import SimpleCookie
+from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import config
@@ -298,6 +299,12 @@ class Application:
         if len(segments) == 6 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents":
             if segments[5] and method == "DELETE":
                 return self._delete_document(conn, segments[3], segments[5], headers)
+        if len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents":
+            if segments[6] == "preview" and method == "GET":
+                self._limit([("layout-preview", remote_ip, 90, 60)])
+                return self._preview_document(conn, segments[3], segments[5], headers, query)
+            if segments[6] == "replace" and method == "POST":
+                return self._replace_document(conn, segments[3], segments[5], headers, body)
         if len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents" and segments[6] == "settings" and method == "PATCH":
             return self._set_document_settings(conn, segments[3], segments[5], headers, body)
         if len(segments) == 6 and segments[:3] == ["api", "public", "shops"] and segments[4] == "orders":
@@ -350,7 +357,7 @@ class Application:
         )
         return json_response(200, {"shop": {
             "slug": shop["slug"], "name": shop["name"], "profile": profile,
-            "formats": formats, "max_file_bytes": general.get("max_file_bytes"),
+            "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - 1024 * 1024)),
             "max_files": general.get("max_files"), "paper_sizes": enabled_sizes,
             "add_ons": general.get("enabled_add_ons", []), "available": profile.get("service_available", True),
             "pricing_ready": ready, "cash_allowed": general.get("cash_allowed", False),
@@ -423,6 +430,79 @@ class Application:
         for document in created:
             document.pop("_storage_name", None)
         return json_response(201, {"documents": created})
+
+    def _preview_document(self, conn, slug, document_id, headers, query):
+        from .layout import render_document
+        shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
+        draft = find_draft(conn, shop["id"], headers.get("X-Order-Draft", "")) if shop else None
+        if not draft:
+            raise HttpError(401, "draft_expired", "This upload session expired. Upload your document again.")
+        doc = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND draft_id = ? AND id = ? AND order_id IS NULL",
+                           (shop["id"], draft["id"], document_id)).fetchone()
+        if not doc:
+            raise HttpError(404, "document_not_found", "Document not found in this upload session.")
+        if doc["needs_review"]:
+            raise HttpError(409, "review_required", "The shop must verify this document before previewing it.")
+        page_arg = query.get("page", ["1"])[0]
+        if not re.fullmatch(r"[1-9][0-9]{0,3}", page_arg):
+            raise ValueError("Invalid preview side.")
+        try:
+            path = document_path(shop["id"], doc["storage_name"])
+        except (OSError, ValueError):
+            raise HttpError(410, "document_unavailable", "This private document is no longer available.")
+        content, count = render_document(path, json.loads(doc["settings_json"]), doc["page_count"], int(page_arg))
+        return Response(200, content, "image/png", {"Cache-Control": "private, no-store",
+                        "Cross-Origin-Resource-Policy": "same-origin", "X-Preview-Pages": str(count)})
+
+    def _replace_document(self, conn, slug, document_id, headers, body):
+        created = None
+        old_path = None
+        try:
+            with atomic(conn):
+                shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
+                draft = find_draft(conn, shop["id"], headers.get("X-Order-Draft", "")) if shop else None
+                if not draft:
+                    raise HttpError(401, "draft_expired", "This upload session expired.")
+                settings = shop_settings(conn, shop["id"])
+                if not settings["profile"].get("service_available", True):
+                    raise HttpError(409, "shop_unavailable", "The shop is not accepting new uploads.")
+                old = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND draft_id = ? AND id = ? AND order_id IS NULL",
+                                   (shop["id"], draft["id"], document_id)).fetchone()
+                if not old:
+                    raise HttpError(404, "document_not_found", "Document not found in this upload session.")
+                files = multipart_files(headers.get("Content-Type", ""), body)
+                if len(files) != 1:
+                    raise ValueError("Choose exactly one replacement file.")
+                try:
+                    old_path = document_path(shop["id"], old["storage_name"])
+                except (OSError, ValueError):
+                    pass
+                # Delete metadata transactionally so add_document checks the actual
+                # net count/quotas and rolls back the old row on any validation error.
+                conn.execute("DELETE FROM documents WHERE shop_id = ? AND draft_id = ? AND id = ? AND order_id IS NULL",
+                             (shop["id"], draft["id"], document_id))
+                created = add_document(conn, shop["id"], draft["id"], *files[0], settings)
+        except Exception:
+            if created:
+                try:
+                    document_path(shop["id"], created["_storage_name"]).unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
+            raise
+        if old_path:
+            try:
+                old_path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("Replaced draft file requires storage cleanup")
+        created.pop("_storage_name", None)
+        return json_response(200, {"document": created})
+
+    @staticmethod
+    def _prepared_document(path, doc):
+        from .layout import render_document
+        content, _ = render_document(path, json.loads(doc["settings_json"]), doc["page_count"])
+        return Application._document_response(content, {"mime_type": "application/pdf",
+                      "original_name": Path(doc["original_name"]).stem + "-print.pdf"})
 
     def _quote(self, conn, slug: str, headers) -> Response:
         shop_row = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
@@ -736,6 +816,8 @@ class Application:
                 content = path.read_bytes()
             except (OSError, ValueError) as error:
                 raise HttpError(410, "document_unavailable", "This private document is no longer available.") from error
+            if "pages_per_sheet" in json.loads(document["settings_json"]):
+                return self._prepared_document(path, document)
             return self._document_response(content, document)
         if len(segments) == 3 and segments[0] == "jobs" and segments[2] == "report" and method == "POST":
             payload = self._json(body)
@@ -896,7 +978,7 @@ class Application:
             _, shop, _ = self._admin_context(conn, headers, "orders.view")
             return json_response(200, {"order": self._order_details(conn, shop["id"], segments[1])})
         if (len(segments) == 5 and segments[0] == "orders" and segments[2] == "documents"
-                and segments[4] == "download" and method == "GET"):
+                and segments[4] in ("download", "original", "print") and method == "GET"):
             _, shop, _ = self._admin_context(conn, headers, "orders.download")
             doc = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND order_id = ? AND id = ?",
                                (shop["id"], segments[1], segments[3])).fetchone()
@@ -909,6 +991,8 @@ class Application:
                 content = path.read_bytes()
             except (OSError, ValueError) as error:
                 raise HttpError(410, "document_unavailable", "This private document is no longer available.") from error
+            if segments[4] == "print" and "pages_per_sheet" in json.loads(doc["settings_json"]):
+                return self._prepared_document(path, doc)
             return self._document_response(content, doc)
         if len(segments) == 2 and segments[0] == "orders" and method == "PATCH":
             user, shop, _ = self._admin_context(conn, headers, "orders.manage")
@@ -1209,7 +1293,7 @@ class Application:
             allowed = set(DEFAULT_SETTINGS["general"])
             if set(incoming) - allowed:
                 raise HttpError(400, "invalid_general", "General settings contain unsupported fields.")
-            for setting, low, high in (("max_file_bytes", 1024, 100 * 1024 * 1024), ("max_files", 1, 30),
+            for setting, low, high in (("max_file_bytes", 1024, 30 * 1024 * 1024), ("max_files", 1, 30),
                                        ("max_pages", 1, 5000), ("retention_days", 1, 90)):
                 item = value.get(setting)
                 if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:

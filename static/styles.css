@@ -1031,3 +1031,13 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
   .user-chip { display: flex; padding: 0; }
   .user-chip .avatar { width: 37px; height: 37px; flex-basis: 37px; }
 }
+
+/* Print layout controls share the production design tokens and modal shell. */
+.modal.preview-modal { width: min(960px, 96vw); max-width: 960px; }
+.preview-tools { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin: .7rem 0; }
+.preview-tools label { display: inline-flex; align-items: center; gap: .45rem; font-size: .82rem; }
+.preview-tools select { min-height: 36px; padding: .25rem .55rem; }
+.preview-stage { min-height: 12rem; max-height: 54vh; overflow: auto; padding: 1rem; background: #e9eeeb; border: 1px solid #d7e0da; border-radius: 12px; text-align: center; }
+.preview-stage img { display: block; width: 100%; max-width: none; height: auto; margin: 0 auto; box-shadow: 0 6px 22px #17352822; background: white; }
+.preview-stage[aria-busy="true"] { display: grid; place-items: center; }
+@media(max-width: 600px) { .modal.preview-modal { width: 100%; max-height: 92dvh; } .preview-tools { gap: .45rem; } .preview-stage { padding: .5rem; max-height: 48dvh; } }

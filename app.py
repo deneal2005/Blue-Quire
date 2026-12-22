@@ -17,6 +17,8 @@ from smarth_xerox.http_app import Application, Response, json_response
 from smarth_xerox.retention import cleanup_expired
 
 STATIC = Path(__file__).resolve().parent / "static"
+UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/[a-f0-9-]{36}/replace)?/?")
+UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/admin": ("index.html", "text/html; charset=utf-8"),
@@ -150,7 +152,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if method in ("GET", "HEAD") and size:
             raise RequestRejected(400, "unexpected_body", "This request method does not accept a body.")
         limit = config.MAX_REQUEST_BYTES
-        upload = method == "POST" and bool(re.fullmatch(r"/api/public/shops/[A-Za-z0-9-]+/documents/?", path))
+        upload = method == "POST" and bool(UPLOAD_PATH.fullmatch(path))
         if not upload:
             limit = min(limit, 1024 * 1024)
         if path in ("/api/auth/login", "/api/agent/pair"):
@@ -240,6 +242,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         self._serve("DELETE")
 
     def _dispatch(self, method: str, length: int):
+        upload = method == "POST" and bool(UPLOAD_PATH.fullmatch(urlsplit(self.path).path))
+        if upload and not UPLOAD_SLOTS.acquire(blocking=False):
+            self.close_connection = True
+            return json_response(503, {"error": {"code": "upload_busy", "message": "The shop is checking other files. Try again shortly."}}, {"Retry-After": "3"})
+        try:
+            return self._dispatch_body(method, length)
+        finally:
+            if upload:
+                UPLOAD_SLOTS.release()
+
+    def _dispatch_body(self, method: str, length: int):
         try:
             body = self.rfile.read(length) if length else b""
         except (socket.timeout, TimeoutError, OSError):

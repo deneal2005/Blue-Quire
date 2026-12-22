@@ -102,7 +102,7 @@ def api_request(config_value: dict, method: str, path: str, payload: dict | None
         data = json.dumps(payload, separators=(",", ":")).encode()
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=20) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=105 if path.endswith("/document") else 20) as response:
             body = response.read(max_bytes + 1)
             if len(body) > max_bytes:
                 raise RuntimeError("Server response exceeded the configured size limit.")
@@ -258,6 +258,8 @@ def print_document(config_value: dict, printer_name: str, settings: dict, ticket
     else:
         sides = "one-sided"
     args.extend(["-o", f"sides={sides}"])
+    if settings.get("pages_per_sheet") == 1:
+        args.extend(["-o", "number-up=1", "-o", "Collate=True"])
     args.extend(["-o", "ColorModel=RGB" if settings.get("color") == "color" else "ColorModel=Gray"])
     if settings.get("orientation") in ("portrait", "landscape"):
         args.extend(["-o", "orientation-requested=" + ("4" if settings["orientation"] == "landscape" else "3")])

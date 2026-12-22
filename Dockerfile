@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Poppler's pdfinfo verifies PDF page counts. Keep security updates current by
 # installing the signed package from Debian's configured repositories.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends poppler-utils \
+    && apt-get install -y --no-install-recommends poppler-utils ghostscript \
     && rm -rf /var/lib/apt/lists/* \
     && pdfinfo -v \
     && groupadd --system --gid 10001 copera \
@@ -22,6 +22,8 @@ RUN apt-get update \
     && install -d -m 0700 -o 10001 -g 10001 /data /data/private-documents
 
 WORKDIR /app
+COPY --chown=0:0 requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 # Intentionally copy only application assets, not the build context or secrets.
 COPY --chown=0:0 app.py manage.py /app/
 COPY --chown=0:0 smarth_xerox /app/smarth_xerox

@@ -14,13 +14,14 @@ This repository supports a controlled, single-instance self-hosted pilot. It doe
 - Manual printing or a paired Linux/CUPS or Windows/SumatraPDF Print Agent. Spooler acceptance does **not** prove the physical print completed; authorized shop staff confirms that outcome.
 - Shop-scoped owner/staff accounts, permission checks, platform administration, audit and notifications, dashboards and CSV reporting.
 - Document lifecycle cleanup, including expired drafts, eligible old finished-order files, and configured abandoned unpaid-order expiration subject to eligibility checks. Business records are retained.
+- Print layout controls (one, two, or four PDF pages per side), live grayscale/color preview, sheet-based quotes and a shared composed print PDF for new orders.
 - Public legal-information pages, restrictive production configuration requirements, non-root container, persistent private data volume, isolated CI verification and coordinated backup/restore operations.
 
 ## Local development
 
 Requirements:
 
-- Python 3.13 (the container uses an exactly pinned 3.13.18 base image). The application uses the Python standard library and requires no `pip install`.
+- Python 3.13 (the container uses an exactly pinned 3.13.18 base image). Install the pinned layout dependencies with `python -m pip install -r requirements.txt`; install Poppler (pdfinfo/pdftoppm) and Ghostscript for print-layout rendering.
 - Install the maintained Poppler `pdfinfo` utility (`poppler-utils` on Debian/Ubuntu) for reliable PDF page-count inspection. Without a trustworthy count, the affected order needs staff review before confirmed pricing/payment.
 - The print agent separately uses CUPS on supported Linux workstations or SumatraPDF on Windows.
 - LibreOffice is not installed in the default container. DOC/DOCX conversion is optional on separately configured hosts; only enable it after reviewing dependency security and isolating untrusted conversion. PDF/JPEG/PNG are the default formats.

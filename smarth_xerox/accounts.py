@@ -19,7 +19,7 @@ DEFAULT_SETTINGS = {
         "binding_per_copy_paise": 0, "stapling_per_copy_paise": 0,
     },
     "general": {
-        "max_file_bytes": 10 * 1024 * 1024, "max_files": 10, "max_pages": 1000,
+        "max_file_bytes": 30 * 1024 * 1024, "max_files": 10, "max_pages": 1000,
         "retention_days": 7, "currency": "INR", "timezone": "Asia/Kolkata",
         "cash_allowed": True, "formats": ["pdf", "jpg", "jpeg", "png"],
         "enabled_paper_sizes": ["A4"], "enabled_add_ons": [],

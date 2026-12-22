@@ -55,7 +55,7 @@ def draft_documents(conn, shop_id: str, draft_id: str) -> list[dict]:
 @atomic_operation
 def update_document_settings(conn, shop_id: str, draft_id: str, document_id: str, settings: dict,
                               shop_config: dict) -> dict:
-    allowed = {"color", "sides", "paper_size", "copies", "page_selection", "add_ons", "orientation", "instructions"}
+    allowed = {"color", "sides", "paper_size", "copies", "page_selection", "add_ons", "orientation", "instructions", "pages_per_sheet", "margin_mm", "gap_mm"}
     if not isinstance(settings, dict) or set(settings) - allowed:
         raise ValueError("The document settings contain unsupported fields.")
     row = conn.execute(
@@ -67,7 +67,7 @@ def update_document_settings(conn, shop_id: str, draft_id: str, document_id: str
     ).fetchone()
     if not row:
         raise ValueError("Document not found in this active upload session.")
-    updated = {**json.loads(row["settings_json"]), **settings}
+    updated = {"pages_per_sheet": 1, **json.loads(row["settings_json"]), **settings}
     _validate_settings(updated, row["page_count"], shop_config)
     updated["add_ons"] = sorted(set(updated.get("add_ons", [])))
     if updated.get("page_selection", "").strip().lower() in ("all", ""):
@@ -97,6 +97,8 @@ def _validate_settings(settings: dict, pages: int | None, shop_config: dict) -> 
         raise ValueError("Custom instructions must be text of 500 characters or fewer.")
     if settings.get("orientation", "auto") not in ("auto", "portrait", "landscape"):
         raise ValueError("Choose a supported print orientation.")
+    from .layout import validate_layout
+    validate_layout(settings)
     selected_page_count(settings.get("page_selection", "all"), pages)
 
 

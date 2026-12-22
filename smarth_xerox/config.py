@@ -32,7 +32,7 @@ if not DATABASE.is_absolute():
 STORAGE = Path(os.getenv("SMX_STORAGE", "data/private-documents"))
 if not STORAGE.is_absolute():
     STORAGE = ROOT / STORAGE
-MAX_REQUEST_BYTES = int(os.getenv("SMX_MAX_REQUEST_BYTES", str(12 * 1024 * 1024)))
+MAX_REQUEST_BYTES = int(os.getenv("SMX_MAX_REQUEST_BYTES", str(32 * 1024 * 1024)))
 PUBLIC_BASE_URL = os.getenv("SMX_PUBLIC_BASE_URL", f"http://127.0.0.1:{PORT}").rstrip("/")
 SECURE_COOKIES = os.getenv("SMX_SECURE_COOKIES", "false").lower() == "true"
 # Forwarded client IPs are ignored unless the immediate peer is explicitly trusted.

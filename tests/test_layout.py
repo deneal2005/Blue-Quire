@@ -1,0 +1,80 @@
+import io
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, NameObject, DictionaryObject
+from smarth_xerox.layout import imposed_pdf, preview_png, validate_layout, render_document
+from smarth_xerox.pricing import quote_order
+
+class LayoutTests(unittest.TestCase):
+    def test_modes_ranges_orientation_and_duplex(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'source.pdf'
+            for count in (1, 3, 5, 100):
+                writer = PdfWriter()
+                for i in range(count):
+                    page = writer.add_blank_page(842 if i % 2 else 595, 595 if i % 2 else 842)
+                    font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Helvetica')})
+                    page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({NameObject('/F1'): font})})
+                    stream = DecodedStreamObject(); stream.set_data(f'BT /F1 20 Tf 50 50 Td (Page{i+1}) Tj ET'.encode())
+                    page[NameObject('/Contents')] = stream
+                writer.write(source)
+                for n in (1, 2, 4):
+                    for orientation in ('auto', 'portrait', 'landscape'):
+                        for selection in ('all', f'1-{min(count,3)}'):
+                            selected = count if selection == 'all' else min(count,3)
+                            settings = dict(pages_per_sheet=n, orientation=orientation, color='color', paper_size='A4', page_selection=selection)
+                            pdf, sides = imposed_pdf(source, settings)
+                            reader = PdfReader(io.BytesIO(pdf))
+                            self.assertEqual(sides, math.ceil(selected/n))
+                            self.assertEqual(' '.join(p.extract_text() for p in reader.pages).split(), [f'Page{i+1}' for i in range(selected)])
+                            first = reader.pages[0]
+                            self.assertEqual(float(first.mediabox.width) > float(first.mediabox.height), orientation == 'landscape' or (orientation == 'auto' and n > 1))
+                            for duplex in ('single', 'double'):
+                                settings.update(sides=duplex, copies=3)
+                                rates = {'A4': {'color_simplex_per_side': 1000, 'color_duplex_per_sheet': 1500}}
+                                item = quote_order({'rates': rates}, [{'settings': settings, 'page_count': count}])['items'][0]
+                                sheets = math.ceil(sides/2) if duplex == 'double' else sides
+                                self.assertEqual(item['physical_sheets'], sheets * 3)
+                                self.assertEqual(item['print_paise'], sheets * 3 * (1500 if duplex == 'double' else 1000))
+            settings.update(color='bw', page_selection='1', pages_per_sheet=1)
+            pdf, _ = imposed_pdf(source, settings)
+            self.assertTrue(preview_png(pdf,1).startswith(b'\x89PNG'))
+
+    def test_bounded_worker_preview_matches_print_sides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "sixteen.pdf"
+            writer = PdfWriter()
+            for i in range(16):
+                writer.add_blank_page(595, 842)
+            writer.write(source)
+            settings = dict(pages_per_sheet=4, orientation="auto", color="bw", paper_size="A4",
+                            page_selection="all", copies=1, sides="double")
+            preview, count = render_document(source, settings, 16, 4)
+            self.assertTrue(preview.startswith(b"\x89PNG"))
+            self.assertEqual(count, 4)
+            pdf, sides = render_document(source, settings, 16)
+            self.assertEqual(len(PdfReader(io.BytesIO(pdf)).pages), 4)
+            self.assertEqual(sides, count)
+            with self.assertRaises(ValueError):
+                render_document(source, settings, 15)
+            with self.assertRaises(ValueError):
+                render_document(source, settings, 16, 5)
+
+    def test_invalid_settings(self):
+        for settings in ({'pages_per_sheet': True}, {'pages_per_sheet': 3}, {'margin_mm': -1}, {'gap_mm': float('nan')}, {'orientation': 'sideways'}):
+            with self.assertRaises(ValueError): validate_layout(settings)
+
+    def test_30_mib_upload_boundary(self):
+        from unittest.mock import patch
+        from smarth_xerox.documents import validate_document
+        from smarth_xerox.accounts import DEFAULT_SETTINGS
+        limit = 30 * 1024 * 1024
+        data = b'%PDF-1.4\n' + b' ' * (limit - 14) + b'%%EOF'
+        self.assertEqual(len(data), limit)
+        with patch('smarth_xerox.documents._page_count', return_value=1):
+            self.assertEqual(validate_document(data, 'large.pdf', DEFAULT_SETTINGS)[3], 1)
+            with self.assertRaisesRegex(ValueError, 'upload limit'):
+                validate_document(data + b'\n', 'large.pdf', DEFAULT_SETTINGS)

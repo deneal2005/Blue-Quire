@@ -67,6 +67,58 @@ class HttpWorkflowTests(unittest.TestCase):
     def admin_headers(self):
         return {"X-CSRF-Token": self.csrf, "X-Shop-Slug": "north-copy"}
 
+    def test_live_print_layout_quote_replacement_and_private_output(self):
+        import io
+        from pypdf import PdfWriter, PdfReader
+        prices = {"rates": {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125,
+                                  "color_simplex_per_side": 1000, "color_duplex_per_sheet": 750}},
+                  "minimum_order_paise": 0, "service_fee_paise": 0, "tax_rate_bps": 0,
+                  "binding_per_copy_paise": 0, "stapling_per_copy_paise": 0}
+        self.assertEqual(self.call("PUT", "/api/admin/settings", {"key": "pricing", "value": prices}, self.admin_headers())[0], 200)
+        base = "/api/public/shops/north-copy"
+        _, draft = self.call("POST", base + "/drafts", headers={"Idempotency-Key": "layout-draft-001"})
+        headers = {"X-Order-Draft": draft["token"]}
+        writer = PdfWriter()
+        for _ in range(16): writer.add_blank_page(595, 842)
+        buff = io.BytesIO(); writer.write(buff); pdf = buff.getvalue()
+        boundary = "layout-test"
+        def upload(path, data, name="study.pdf"):
+            body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{name}\"\r\nContent-Type: application/pdf\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+            return self.call("POST", path, headers=headers, raw=body, content_type=f"multipart/form-data; boundary={boundary}")
+        status, doc = upload(base + "/documents", pdf)
+        self.assertEqual(status, 201, doc)
+        doc_id = doc["documents"][0]["id"]
+        route = base + "/documents/" + doc_id
+        self.assertEqual(upload(route + "/replace", b"invalid")[0], 422)
+        self.assertEqual(self.call("GET", base + "/documents", headers=headers)[1]["documents"][0]["id"], doc_id)
+        status, replaced = upload(route + "/replace", pdf, "updated.pdf")
+        self.assertEqual(status, 200, replaced)
+        doc_id = replaced["document"]["id"]
+        route = base + "/documents/" + doc_id
+        self.assertEqual(self.call("GET", route + "/preview", headers={"X-Order-Draft": "wrong"})[0], 401)
+        self.assertEqual(self.call("GET", route + "/preview", headers={"X-Order-Draft": draft["token"]})[0], 200)
+        for n, singles, doubles in ((1,16,8),(2,8,4),(4,4,2)):
+            for sides, sheets in (("single", singles), ("double", doubles)):
+                status, updated = self.call("PATCH", route + "/settings", {"settings": {"pages_per_sheet": n, "sides": sides}}, headers)
+                self.assertEqual(status, 200, updated)
+                self.assertEqual(updated["quote"]["items"][0]["physical_sheets"], sheets)
+                self.assertEqual(updated["quote"]["total_paise"], sheets * (125 if sides == "double" else 200))
+        request = urllib.request.Request(self.base + route + "/preview?page=4", headers=headers)
+        with self.client.open(request, timeout=15) as response:
+            self.assertEqual(response.headers["X-Preview-Pages"], "4")
+            self.assertEqual(response.headers["Cache-Control"], "private, no-store")
+            self.assertTrue(response.read().startswith(b"\x89PNG"))
+        status, placed = self.call("POST", base + "/orders", {"customer_name": "Study user", "customer_phone": "9876543210", "payment_method": "counter"}, {**headers, "Idempotency-Key": "layout-order-001"})
+        self.assertEqual(status, 201, placed)
+        order_id = placed["order"]["id"]
+        self.assertEqual(self.call("GET", route + "/preview", headers=headers)[0], 404)
+        admin_route = f"/api/admin/orders/{order_id}/documents/{doc_id}"
+        status, prepared = self.call("GET", admin_route + "/print", headers=self.admin_headers())
+        self.assertEqual(status, 200, prepared if status != 200 else "")
+        self.assertEqual(len(PdfReader(io.BytesIO(prepared)).pages), 4)
+        self.assertEqual(self.call("GET", admin_route + "/original", headers=self.admin_headers())[1], pdf)
+        self.assertEqual(self.call("GET", admin_route + "/print", headers={**self.admin_headers(), "X-Shop-Slug": "south-copy"})[0], 403)
+
     def test_customer_order_counter_payment_and_manual_print_are_connected(self):
         prices = {
             "rates": {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125,

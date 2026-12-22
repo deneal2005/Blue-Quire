@@ -68,6 +68,9 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
         add_ons = settings.get("add_ons", [])
         if not isinstance(add_ons, list) or any(item not in ("binding", "stapling") for item in add_ons):
             raise ValueError("This document has an unsupported additional service.")
+        n = settings.get("pages_per_sheet", 1)
+        if type(n) is not int or n not in (1, 2, 4):
+            raise ValueError("Choose 1, 2 or 4 pages per side.")
         if pages is None:
             needs_review = True
             line_items.append({"document_id": doc.get("id"), "name": doc.get("original_name", "Document"),
@@ -75,9 +78,10 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
                                "unit_rate_paise": 0, "print_paise": 0, "add_ons": [], "add_ons_paise": 0,
                                "total_paise": 0, "paper_size": settings.get("paper_size", "A4"),
                                "color": settings.get("color", "bw"), "sides": settings.get("sides", "single"),
-                               "needs_review": True})
+                               "pages_per_sheet": n, "printed_sides": None, "physical_sheets": None, "needs_review": True})
             continue
-        units_per_copy = (pages + 1) // 2 if side == "double" else pages
+        printed_sides = (pages + n - 1) // n
+        units_per_copy = (printed_sides + 1) // 2 if side == "double" else printed_sides
         print_units = units_per_copy * copies
         print_amount = unit_rate * print_units
         unique_add_ons = sorted(set(add_ons))
@@ -90,6 +94,7 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
         line_items.append({
             "document_id": doc.get("id"), "name": doc.get("original_name", "Document"),
             "pages": pages, "copies": copies, "print_units": print_units,
+            "pages_per_sheet": n, "printed_sides": printed_sides, "physical_sheets": print_units,
             "unit_rate_paise": unit_rate, "print_paise": print_amount,
             "add_ons": unique_add_ons, "add_ons_paise": extra_amount, "total_paise": amount,
             "paper_size": paper, "color": color, "sides": side,
