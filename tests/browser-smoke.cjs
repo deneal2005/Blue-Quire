@@ -94,11 +94,12 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:"#file-picker"});
   await cdp("DOM.setFileInputFiles",{nodeId,files:[file]});
   await until("document.querySelector('[data-document]') && state.quote?.items?.[0]?.pages===16","16-page PDF upload and quote");
-  assert(await evaluate("document.querySelector('[data-customer-stage]').dataset.transition==='forward' && document.querySelector('[data-document]').compareDocumentPosition(document.querySelector('.upload-zone'))===Node.DOCUMENT_POSITION_FOLLOWING"),"print settings immediately precede add more files");
+  assert.equal(await evaluate("document.querySelector('main[data-customer-stage]').dataset.transition"),"forward","first upload transitions forward");
+  assert(await evaluate("Boolean(document.querySelector('[data-document]').compareDocumentPosition(document.querySelector('.upload-zone')) & Node.DOCUMENT_POSITION_FOLLOWING)"),"print settings immediately precede add more files");
   assert(await evaluate("document.activeElement.matches('[data-document-heading]')"),"first upload moves focus to the print settings");
   await select('[data-doc-setting="pages_per_sheet"]',"4");
   await until("state.quote?.items?.[0]?.physical_sheets===4 && !state.customerBusy","four pages per printed side");
-  assert(await evaluate("!document.querySelector('[data-customer-stage]').hasAttribute('data-transition')"),"repricing never replays the step entrance");
+  assert(await evaluate("!document.querySelector('main[data-customer-stage]').hasAttribute('data-transition')"),"repricing never replays the step entrance");
   await select('[data-doc-setting="sides"]',"double");
   await until("state.quote?.items?.[0]?.physical_sheets===2 && state.quote.total_paise===250 && !state.customerBusy","duplex sheet count and rupee quote");
   await click("[data-preview-upload]");

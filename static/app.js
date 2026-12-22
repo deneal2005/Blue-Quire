@@ -206,11 +206,11 @@ function renderCustomerShell(content, stage = state.customerStage) {
     checkout: "Check your files and total before placing your order.",
   };
   document.title = `${title || "Print ticket"} · ${state.shop.name} | Blue Quire`;
-  const previousStage = root.dataset.customerStage || "";
-  const previousQuote = root.dataset.quoteDisplay;
+  const previousStage = root.dataset.renderedCustomerStage || "";
+  const previousQuote = root.dataset.renderedQuoteDisplay;
   const transition = stageTransition(previousStage, stage);
-  root.dataset.customerStage = stage;
-  root.dataset.quoteDisplay = displayQuoteKey();
+  root.dataset.renderedCustomerStage = stage;
+  root.dataset.renderedQuoteDisplay = displayQuoteKey();
   root.innerHTML = `<main data-customer-stage="${stage}" class="customer-page ${["upload", "configure", "checkout"].includes(stage) ? "with-mobile-order" : ""}"><div class="customer-wrap">${customerHeader()}
     ${title ? `<section class="customer-hero ${stage === "upload" ? "" : "compact"}">
       <div class="hero-copy"><span class="hero-label">${stage === "upload" ? "ONLINE PRINT ORDERS" : stage === "configure" ? "DOCUMENT OPTIONS" : "ORDER CHECKOUT"}</span><h1>${title}</h1><p>${instructions[stage]}</p></div>
@@ -1077,6 +1077,7 @@ function renderOwnerLogin(message = "", success = false, email = "") {
   document.title = "Shop sign in | Blue Quire";
   state.owner = null;
   state.csrf = "";
+  state.notifications = [];
   root.innerHTML = `<main class="customer-page login-page"><div class="login-layout"><div class="login-intro"><div class="login-brand">${wordmark("Shop workspace")}</div><span class="hero-label">THE PRINT WORKSPACE</span><h1>Keep every print order in focus.</h1><p>Manage customer requests, payments and your print queue from one organised workspace.</p>
     <ul class="login-benefits"><li>${icon("queue")} See and manage print orders</li><li>${icon("payments")} Review payment records</li><li>${icon("agent")} Coordinate printer jobs</li></ul>${printerArt()}</div><section class="surface admin-login"><div class="login-mobile-brand">${wordmark("Shop workspace")}</div><span class="eyebrow">WELCOME</span>
     <h1>Sign in to your shop</h1><p>Use the account provided by your shop administrator.</p>${ownerNotice(message, success ? "success" : "error")}
@@ -1122,6 +1123,7 @@ async function startOwner() {
       selectedShop = shops.find((shop) => shop.slug === preferred) || shops.find(shop => shop.status === "active") || shops[0] || null;
     }
     state.owner = { ...(previousOwner || {}), user, shops, shop: selectedShop || shops[0] || null };
+    if (previousOwner?.user?.id !== user.id || previousOwner?.shop?.slug !== state.owner.shop?.slug) state.notifications = [];
     if (user.global_role === "super_admin" && !state.owner.shop) state.ownerView = "platform";
     if (state.owner.shop && state.ownerView === "platform") state.ownerView = "overview";
     if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
@@ -1165,11 +1167,12 @@ function renderOwnerShell() {
   document.title = `${title} | Blue Quire`;
   state.viewEpoch++;
   const initials = (owner.user.name || owner.user.email || "S").slice(0, 1).toUpperCase();
+  const unread = state.notifications.filter(item => !item.read_at).length;
   root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar">${wordmark("Shop workspace")}${shopSelect}
       <nav class="side-nav" aria-label="Shop navigation">${navButtons}</nav>
       <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">${icon("arrow")} Customer order page</a><a class="sidebar-link" href="/legal#support">${icon("help")} Help & support</a><button type="button" data-change-password>${icon("lock")} Change password</button><button type="button" data-owner-logout>Sign out</button></div></aside>
     <main class="admin-main"><div class="mobile-workspace">${wordmark(owner.shop?.name || "Platform")}${showShopSelect ? `<label class="mobile-shop-select"><span class="sr-only">Choose shop workspace</span><select data-shop-select>${shopOptions}</select></label>` : ""}</div><header class="admin-topbar"><div class="admin-heading"><span class="eyebrow workspace-breadcrumb">${esc(owner.shop?.name || "Platform administration")}</span><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
-      ${ownerCan("orders.view") && owner.shop ? `<button class="btn secondary notification-button" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Updates</span><span data-unread-count></span></button>` : ""}
+      ${ownerCan("orders.view") && owner.shop ? `<button class="btn secondary notification-button" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Updates</span><span data-unread-count>${unread || ""}</span></button>` : ""}
       <button type="button" class="user-chip" data-change-password aria-label="Account security and change password"><span class="avatar" aria-hidden="true">${esc(initials)}</span><span class="user-details"><strong>${esc(owner.user.name || owner.user.email)}</strong><small>${esc(isPlatformAdmin ? "Platform admin" : pretty(owner.shop?.role || "Staff"))}</small></span></button></div></header>
       <div class="admin-content" id="owner-content"><div class="loading-block" role="status"><span class="loading-spinner" aria-hidden="true"></span>Loading shop data…</div></div></main>
     <nav class="admin-mobilebar counter-mobilebar" aria-label="Mobile navigation">${mobileNav}<button type="button" data-more-tools aria-haspopup="dialog" class="${shortcuts.some(([id]) => id === state.ownerView) ? "" : "active"}">${icon("settings")}<span>Menu</span></button></nav></div>`;
@@ -1180,6 +1183,7 @@ function renderOwnerShell() {
   document.querySelectorAll("[data-shop-select]").forEach(select => select.addEventListener("change", (event) => {
     clearTimeout(state.orderSearchTimer);
     state.owner.shop = state.owner.shops.find((shop) => shop.slug === event.target.value) || null;
+    state.notifications = [];
     state.ownerView = state.owner.shop ? "overview" : "platform";
     if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
     state.selectedOrder = null;
