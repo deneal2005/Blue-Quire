@@ -212,7 +212,7 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(billing._add_months(start, 2).date().isoformat(), "2027-03-31")
 
     def test_pricing_page_follows_the_saved_plans(self):
-        billing.update_plan(self.conn, "starter", {"price_paise": 24900, "monthly_orders": 600, "monthly_pages": 31000}, self.admin)
+        billing.update_plan(self.conn, "starter", {"price_paise": 24900, "monthly_orders": 600, "monthly_pages": 31000, "tagline": "Files & prices together"}, self.admin)
         with self.assertRaises(ValueError):
             billing.update_plan(self.conn, "free", {"price_paise": 100, "monthly_orders": 50, "monthly_pages": 2500}, self.admin)
         template = Path(__file__).resolve().parents[1] / "static/pricing.html"
@@ -221,6 +221,9 @@ class BillingTests(unittest.TestCase):
         self.assertIn("₹249", page)
         self.assertIn("600 orders", page)
         self.assertIn("31,000 pages", page)
+        self.assertIn("Files &amp; prices together", page)
+        self.assertIn("As low as 42 paise an order", page)
+        self.assertIn("Handle the daily rush", page)
         self.assertNotIn("{{", page)
 
     def test_existing_shops_get_a_free_month_when_billing_is_added(self):

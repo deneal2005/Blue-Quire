@@ -289,9 +289,13 @@ def update_plan(conn, plan_id: str, payload: dict, actor_id: str) -> None:
     price = _whole(payload.get("price_paise"), "Price in paise", 0, MAX_AMOUNT_PAISE)
     orders = _whole(payload.get("monthly_orders"), "Monthly orders", 1, 10_000_000)
     pages = _whole(payload.get("monthly_pages"), "Monthly pages", 1, 1_000_000_000)
+    tagline = payload.get("tagline", plan["tagline"])
+    if not isinstance(tagline, str) or len(tagline.strip()) > 160:
+        raise ValueError("The description must be 160 characters or fewer.")
     if (plan_id == "free") != (price == 0):
         raise ValueError("The Free plan must stay ₹0, and paid plans must cost more than ₹0.")
-    conn.execute("UPDATE plans SET price_paise = ?, monthly_orders = ?, monthly_pages = ? WHERE id = ?", (price, orders, pages, plan_id))
+    conn.execute("UPDATE plans SET price_paise = ?, monthly_orders = ?, monthly_pages = ?, tagline = ? WHERE id = ?",
+                 (price, orders, pages, tagline.strip(), plan_id))
     log_action(conn, None, actor_id, "billing.plan_changed", "plan", plan_id,
                {"from": [plan["price_paise"], plan["monthly_orders"], plan["monthly_pages"]], "to": [price, orders, pages]})
 

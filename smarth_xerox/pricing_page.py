@@ -16,10 +16,12 @@ def _rupees(paise: int) -> str:
 
 def _card(plan: dict, trial_plan: str, contact: str) -> str:
     featured = plan["id"] == trial_plan
+    each = plan["price_paise"] / plan["monthly_orders"]
+    value = "Free for as long as you like" if not each else f"As low as {round(each)} paise an order" if each < 100 else f"As low as {_rupees(round(each))} an order"
     return (f'<li class="plan{" plan-featured" if featured else ""}">'
             f'{"<p class=\"plan-flag\">Your free first month</p>" if featured else ""}'
             f'<h3>{escape(plan["name"])}</h3><p class="plan-tagline">{escape(plan["tagline"])}</p>'
-            f'<p class="plan-price"><strong>{_rupees(plan["price_paise"])}</strong> <span>/ month</span></p>'
+            f'<p class="plan-price"><strong>{_rupees(plan["price_paise"])}</strong> <span>/ month</span></p><p class="plan-value">{value}</p>'
             f'<p class="plan-orders"><strong>{indian(plan["monthly_orders"])} orders</strong> a month<br><strong>{indian(plan["monthly_pages"])} pages</strong> a month</p>'
             f'<a class="button{"" if featured else " button-quiet"}" href="{contact}">Start free month</a></li>')
 

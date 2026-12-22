@@ -10,10 +10,10 @@ CREATE TABLE plans (
     sort_order INTEGER NOT NULL
 );
 INSERT INTO plans(id, name, tagline, price_paise, monthly_orders, monthly_pages, sort_order) VALUES
-    ('free', 'Free', 'For new and small shops', 0, 50, 2500, 0),
-    ('starter', 'Starter', 'For a steady counter', 19900, 500, 25000, 1),
-    ('growth', 'Growth', 'For busy shops', 49900, 1500, 75000, 2),
-    ('pro', 'Pro', 'For high-volume shops', 99900, 4000, 200000, 3);
+    ('free', 'Free', 'Put your QR on the counter and take real orders at no cost.', 0, 50, 2500, 0),
+    ('starter', 'Starter', 'Stop searching WhatsApp. Every order arrives with its file, settings and price.', 19900, 500, 25000, 1),
+    ('growth', 'Growth', 'Handle the daily rush. Customers place their own orders while you keep printing.', 49900, 1500, 75000, 2),
+    ('pro', 'Pro', 'Ready for exam season and bulk jobs, at our lowest price per order.', 99900, 4000, 200000, 3);
 
 CREATE TABLE billing_rules (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -24,7 +24,7 @@ CREATE TABLE billing_rules (
     pause_percent INTEGER NOT NULL DEFAULT 110 CHECK (pause_percent BETWEEN 100 AND 1000),
     extra_orders INTEGER NOT NULL DEFAULT 100 CHECK (extra_orders BETWEEN 1 AND 100000),
     extra_pages INTEGER NOT NULL DEFAULT 5000 CHECK (extra_pages BETWEEN 1 AND 10000000),
-    extra_price_paise INTEGER NOT NULL DEFAULT 4900 CHECK (extra_price_paise >= 0),
+    extra_price_paise INTEGER NOT NULL DEFAULT 9900 CHECK (extra_price_paise >= 0),
     payment_instructions TEXT NOT NULL DEFAULT ''
 );
 INSERT INTO billing_rules(id) VALUES (1);

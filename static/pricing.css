@@ -55,6 +55,7 @@ h1, h2 { letter-spacing: -.035em; line-height: 1.1; text-wrap: balance; }
 .plan-price { margin: 20px 0 14px; }
 .plan-price strong { font-size: 38px; letter-spacing: -.045em; line-height: 1; }
 .plan-price span { color: var(--muted); }
+.plan-value { margin: 4px 0 18px; color: #1b57ad; font-size: 15px; font-weight: 600; }
 .plan-orders { margin-bottom: 24px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 15px; }
 .plan-orders strong { color: var(--ink); }
 .plan .button { margin-top: auto; }
@@ -80,3 +81,5 @@ details p { max-width: 70ch; padding-bottom: 20px; color: var(--muted); }
   .plans, .included ul { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .button { transition: none; } }
+/* Side by side, prices line up whatever the description length. */
+@media (min-width: 621px) { .plan-tagline { min-height: 5em; } }

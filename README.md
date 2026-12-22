@@ -155,4 +155,4 @@ Every new shop gets a free first month with Growth limits, then moves to Free un
 | Growth | ₹499 | 1,500 | 75,000 |
 | Pro | ₹999 | 4,000 | 2,00,000 |
 
-These are starting values. Prices, limits, the extra pack (100 orders and 5,000 pages for ₹49) and the payment instructions shown to owners are edited under **Plans & payments** in the console, and `/pricing` always shows the saved values. Money is collected outside the app (UPI, bank or cash) and recorded by a platform administrator with **Record payment**; nothing is charged automatically and no GST invoice is produced. A wrong entry is voided, never deleted.
+These are starting values. Prices, limits, the extra pack (100 orders and 5,000 pages for ₹99) and the payment instructions shown to owners are edited under **Plans & payments** in the console, and `/pricing` always shows the saved values. Money is collected outside the app (UPI, bank or cash) and recorded by a platform administrator with **Record payment**; nothing is charged automatically and no GST invoice is produced. A wrong entry is voided, never deleted.
