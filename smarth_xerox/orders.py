@@ -113,6 +113,23 @@ def quote_draft(conn, shop_id: str, draft_id: str, shop_config: dict) -> dict:
     return _quote_with_revision(shop_config, draft_documents(conn, shop_id, draft_id))
 
 
+def _check_upi(payment_method: str, shop_config: dict, quote: dict) -> None:
+    if payment_method != "upi":
+        return
+    if not shop_config["general"].get("upi_id"):
+        raise ValueError("UPI payment is not enabled by this shop.")
+    if quote["total_paise"] < 100:
+        raise ValueError("UPI payment requires an order total of at least ₹1.00.")
+
+
+def _expect_payment(conn, shop_id: str, order_id: str, amount_paise: int, timestamp: str) -> None:
+    """A pending receipt that shop staff confirm once the cash or UPI money has arrived."""
+    conn.execute(
+        "INSERT INTO payments(id, shop_id, order_id, provider, amount_paise, status, idempotency_key, created_at, updated_at) "
+        "VALUES (?, ?, ?, 'counter', ?, 'pending', ?, ?, ?)",
+        (str(uuid.uuid4()), shop_id, order_id, amount_paise, f"counter:{order_id}", timestamp, timestamp))
+
+
 def _ticket(conn, shop_id: str) -> str:
     year = datetime.now(timezone.utc).year
     row = conn.execute(
@@ -191,8 +208,9 @@ def create_order(conn, shop: dict, draft: dict, draft_token: str, customer_name:
         if payment_method != "review":
             raise ValueError("A document page count needs shop verification. Request a price review before choosing payment.")
     else:
-        if payment_method not in ("counter", "razorpay"):
+        if payment_method not in ("counter", "upi", "razorpay"):
             raise ValueError("Choose an available payment method.")
+        _check_upi(payment_method, shop_config, quote)
         if payment_method == "counter" and not shop_config["general"].get("cash_allowed", False):
             raise ValueError("Counter payment is not enabled by this shop.")
         if payment_method == "razorpay":
@@ -215,12 +233,8 @@ def create_order(conn, shop: dict, draft: dict, draft_token: str, customer_name:
     )
     conn.execute("UPDATE documents SET order_id = ?, draft_id = NULL WHERE shop_id = ? AND draft_id = ?",
                  (order_id, shop["id"], draft["id"]))
-    if payment_method == "counter":
-        conn.execute(
-            "INSERT INTO payments(id, shop_id, order_id, provider, amount_paise, status, idempotency_key, created_at, updated_at) "
-            "VALUES (?, ?, ?, 'counter', ?, 'pending', ?, ?, ?)",
-            (str(uuid.uuid4()), shop["id"], order_id, quote["total_paise"], f"counter:{order_id}", timestamp, timestamp),
-        )
+    if payment_method in ("counter", "upi"):
+        _expect_payment(conn, shop["id"], order_id, quote["total_paise"], timestamp)
     notify(conn, shop["id"], "owner", "New print order",
            f"{ticket} needs page-count review before its final price and payment can be confirmed." if quote["needs_review"]
            else f"{ticket} is waiting for payment verification.", order_id)
@@ -253,7 +267,7 @@ def finalize_page_count_review(conn, shop_id: str, order_id: str, page_counts: d
             raise ValueError(f"Page counts must be whole numbers between 1 and {max_pages}.")
         conn.execute("UPDATE documents SET page_count = ?, needs_review = 0 WHERE shop_id = ? AND order_id = ? AND id = ?",
                      (pages, shop_id, order_id, document_id))
-    if payment_method not in ("counter", "razorpay"):
+    if payment_method not in ("counter", "upi", "razorpay"):
         raise ValueError("Choose how the customer will pay after the price is confirmed.")
     if payment_method == "counter" and not shop_config["general"].get("cash_allowed", False):
         raise ValueError("Counter payment is disabled for this shop.")
@@ -270,6 +284,7 @@ def finalize_page_count_review(conn, shop_id: str, order_id: str, page_counts: d
     quote = quote_order(shop_config["pricing"], documents)
     if quote["needs_review"]:
         raise ValueError("One or more page counts still need review.")
+    _check_upi(payment_method, shop_config, quote)
     if payment_method == "razorpay" and quote["total_paise"] < 100:
         raise ValueError("Online payment requires an order total of at least ₹1.00.")
     timestamp = now_iso()
@@ -277,16 +292,15 @@ def finalize_page_count_review(conn, shop_id: str, order_id: str, page_counts: d
                  "total_paise = ?, pricing_snapshot_json = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
                  (payment_method, quote["subtotal_paise"], quote["tax_paise"], quote["total_paise"],
                   json.dumps(quote, separators=(",", ":")), timestamp, shop_id, order_id))
-    if payment_method == "counter":
-        conn.execute("INSERT INTO payments(id, shop_id, order_id, provider, amount_paise, status, idempotency_key, created_at, updated_at) "
-                     "VALUES (?, ?, ?, 'counter', ?, 'pending', ?, ?, ?)",
-                     (str(uuid.uuid4()), shop_id, order_id, quote["total_paise"], f"counter:{order_id}", timestamp, timestamp))
+    if payment_method in ("counter", "upi"):
+        _expect_payment(conn, shop_id, order_id, quote["total_paise"], timestamp)
     from .accounts import log_action
     log_action(conn, shop_id, actor_id, "order.page_count_reviewed", "order", order_id,
                {"page_counts": page_counts, "payment_method": payment_method, "total_paise": quote["total_paise"]})
     notify(conn, shop_id, "customer", "Price confirmed",
            f"The shop confirmed your document pages. The order total is ₹{quote['total_paise'] / 100:.2f}. "
-           + ("Pay at the counter when you arrive." if payment_method == "counter" else "Open your tracking page to pay online."), order_id)
+           + ("Pay at the counter when you arrive." if payment_method == "counter"
+              else "Pay by UPI from this page." if payment_method == "upi" else "Open your tracking page to pay online."), order_id)
     notify(conn, shop_id, "owner", "Price confirmed", f"{order['ticket']} is ready for payment.", order_id)
     return {"id": order_id, "ticket": order["ticket"], "status": "awaiting_payment",
             "payment_method": payment_method, "payment_status": "pending", "total_paise": quote["total_paise"],
@@ -297,7 +311,9 @@ def tracking_order(conn, shop_id: str, ticket: str, tracking_token: str) -> dict
     row = conn.execute(
         "SELECT id, ticket, customer_name, status, payment_status, payment_method, total_paise, created_at, updated_at, "
         "(SELECT n.message FROM notifications n WHERE n.shop_id = orders.shop_id AND n.order_id = orders.id "
-        "AND n.audience = 'customer' ORDER BY n.created_at DESC LIMIT 1) AS customer_notice "
+        "AND n.audience = 'customer' ORDER BY n.created_at DESC LIMIT 1) AS customer_notice, "
+        "(SELECT p.claimed_at FROM payments p WHERE p.shop_id = orders.shop_id AND p.order_id = orders.id "
+        "AND p.claimed_at IS NOT NULL LIMIT 1) AS payment_claimed_at "
         "FROM orders WHERE shop_id = ? AND ticket = ? AND tracking_token_hash = ?",
         (shop_id, ticket, hashlib.sha256(tracking_token.encode()).hexdigest()),
     ).fetchone()
@@ -311,4 +327,29 @@ def tracking_order(conn, shop_id: str, ticket: str, tracking_token: str) -> dict
         settings.get("copies", 1) for settings in (json.loads(doc["settings_json"]) for doc in settings_rows)
         if "binding" in settings.get("add_ons", [])
     )
+    order["can_cancel"] = _customer_can_cancel(conn, shop_id, order)
     return order
+
+
+def _customer_can_cancel(conn, shop_id: str, order: dict) -> bool:
+    """Only before any money could have moved. After that the shop has to settle it."""
+    return (order["status"] in ("payment_verification", "awaiting_payment") and order["payment_status"] == "pending"
+            and not conn.execute("SELECT 1 FROM payments WHERE shop_id = ? AND order_id = ? AND "
+                                 "(provider != 'counter' OR status != 'pending' OR claimed_at IS NOT NULL)", (shop_id, order["id"])).fetchone())
+
+
+@atomic_operation
+def cancel_by_customer(conn, shop_id: str, ticket: str, tracking_token: str) -> bool:
+    order = tracking_order(conn, shop_id, ticket, tracking_token)
+    if not order:
+        return False
+    if order["status"] == "cancelled":
+        return True
+    if not order["can_cancel"]:
+        raise ValueError("This order can no longer be cancelled here. Please ask the shop.")
+    conn.execute("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE shop_id = ? AND id = ?",
+                 (now_iso(), shop_id, order["id"]))
+    from .accounts import log_action
+    log_action(conn, shop_id, None, "order.cancelled_by_customer", "order", order["id"])
+    notify(conn, shop_id, "owner", "Order cancelled", f"{order['ticket']} was cancelled by the customer before payment.", order["id"])
+    return True

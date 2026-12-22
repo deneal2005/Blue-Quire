@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from .billing import platform_overview
 from .db import now_iso
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -38,7 +39,10 @@ def shop_rollups(conn):
         ), m AS (
           SELECT shop_id, count(*) member_count FROM shop_members WHERE is_active = 1 GROUP BY shop_id
         )
-        SELECT s.id,s.slug,s.name,s.status,s.created_at,
+        SELECT s.id,s.slug,s.name,s.status,s.created_at,s.approved_at,
+          (SELECT json_extract(value_json,'$.phone') FROM shop_settings x WHERE x.shop_id=s.id AND x.setting_key='profile') phone,
+          (SELECT json_extract(value_json,'$.address') FROM shop_settings x WHERE x.shop_id=s.id AND x.setting_key='profile') address,
+          (SELECT u.name FROM shop_members x JOIN users u ON u.id=x.user_id WHERE x.shop_id=s.id AND x.role='owner' ORDER BY x.created_at LIMIT 1) owner_name,
           coalesce(o.order_count,0) order_count,coalesce(o.today_orders,0) today_orders,
           coalesce(o.open_orders,0) open_orders,coalesce(o.failed_orders,0) failed_orders,o.last_order_at,
           coalesce(p.gross_paise,0) gross_paise,coalesce(p.today_collected_paise,0) today_collected_paise,coalesce(p.undated_collected_paise,0) undated_collected_paise,
@@ -72,14 +76,14 @@ def analytics(conn):
     daily = [{"day":day.isoformat(),"orders":counts.get(day.isoformat(),0),"collected_paise":collected.get(day.isoformat(),0)}
              for day in (first+timedelta(days=i) for i in range(14))]
     return {"analytics":total,"daily":daily,"shops":shops,"as_of":now_iso(),"timezone":"Asia/Kolkata","currency":"INR",
-            "subscription_billing":"not_configured"}
+            "billing":platform_overview(conn)}
 
 
 def activity(conn):
     # Only administrator actions. Do not return arbitrary audit payloads, user emails, or personal data.
     return [dict(row) for row in conn.execute("""
         SELECT l.id,l.action,l.created_at,coalesce(s.name,'Platform') shop_name,coalesce(u.name,'Former administrator') actor_name,
-          CASE WHEN l.action IN ('shop.active','shop.suspended') AND json_valid(l.details_json) THEN json_extract(l.details_json,'$.reason') ELSE NULL END reason
+          CASE WHEN l.action IN ('shop.active','shop.suspended','billing.payment_voided') AND json_valid(l.details_json) THEN json_extract(l.details_json,'$.reason') ELSE NULL END reason
         FROM audit_log l LEFT JOIN shops s ON s.id=l.shop_id JOIN users u ON u.id=l.actor_id
         WHERE u.global_role='super_admin'
         ORDER BY l.created_at DESC,l.id DESC LIMIT 100

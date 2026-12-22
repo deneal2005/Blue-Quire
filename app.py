@@ -21,12 +21,19 @@ UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/[a-f0-9-
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
-    "/platform": ("index.html", "text/html; charset=utf-8"),
+    "/platform": ("platform.html", "text/html; charset=utf-8"),
+    "/pricing": ("pricing.html", "text/html; charset=utf-8"),
     "/admin": ("index.html", "text/html; charset=utf-8"),
+    "/signup": ("index.html", "text/html; charset=utf-8"),
+    "/reset": ("index.html", "text/html; charset=utf-8"),
     "/track": ("index.html", "text/html; charset=utf-8"),
     "/legal": ("legal.html", "text/html; charset=utf-8"),
     "/static/legal.css": ("legal.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/account.js": ("account.js", "text/javascript; charset=utf-8"),
+    "/static/platform.js": ("platform.js", "text/javascript; charset=utf-8"),
+    "/static/platform.css": ("platform.css", "text/css; charset=utf-8"),
+    "/static/pricing.css": ("pricing.css", "text/css; charset=utf-8"),
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/icon.svg": ("icon.svg", "image/svg+xml; charset=utf-8"),
     "/static/brand-64.png": ("brand-64.png", "image/png"),
@@ -215,6 +222,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                     if route == "/legal":
                         from smarth_xerox.legal import render_legal_html
                         content = render_legal_html(content)
+                    elif route == "/pricing":
+                        from smarth_xerox.pricing_page import render_pricing_html
+                        content = render_pricing_html(content)
                     response = Response(200, content, content_type, {"Cache-Control": "no-cache"})
             elif method == "HEAD" and route != "/api/health":
                 # Do not turn a HEAD into a potentially state-changing agent GET.

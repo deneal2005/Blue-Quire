@@ -10,9 +10,11 @@ import uuid
 
 from . import config
 from .accounts import log_action, notify, shop_settings
+from .billing import record_order_usage
 from .db import atomic, atomic_operation, now_iso
 from .printing import create_print_jobs
 from .pricing import selected_page_count
+from .upi import payment_request
 from .security import digest, verify_razorpay_callback, verify_razorpay_webhook
 
 RAZORPAY_API = "https://api.razorpay.com/v1"
@@ -206,6 +208,7 @@ def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id
         return "paid_cancelled"
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (now_iso(), payment["shop_id"], payment["order_id"]))
+    record_order_usage(conn, payment["shop_id"], payment["order_id"])
     notify(conn, payment["shop_id"], "owner", "Payment received", "A print order has been paid and is ready for review.", payment["order_id"])
     _queue_automatic_if_allowed(conn, payment["shop_id"], payment["order_id"])
     return "paid"
@@ -414,13 +417,18 @@ def process_webhook(conn: sqlite3.Connection, raw_body: bytes, signature: str, e
 
 
 @atomic_operation
-def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, actor_id: str) -> dict:
+def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, actor_id: str,
+                      method: str | None = None) -> dict:
+    """Staff confirm money they received themselves, as cash or in the shop's own UPI account."""
     order = conn.execute("SELECT id, ticket, payment_status, payment_method, status FROM orders WHERE shop_id = ? AND id = ?",
                          (shop_id, order_id)).fetchone()
     if not order:
         raise ValueError("Order not found.")
-    if order["payment_method"] != "counter":
+    if order["payment_method"] not in ("counter", "upi"):
         raise ValueError("This order is not configured for counter payment.")
+    method = method or ("upi" if order["payment_method"] == "upi" else "cash")
+    if method not in ("cash", "upi"):
+        raise ValueError("Choose whether the customer paid by cash or UPI.")
     if order["status"] == "cancelled":
         raise ValueError("A cancelled order cannot receive a counter payment.")
     if order["payment_status"] == "refunded":
@@ -431,19 +439,52 @@ def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, act
         raise ValueError("This order is not currently accepting payment.")
     timestamp = now_iso()
     changed = conn.execute(
-        "UPDATE payments SET status = 'paid', updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE shop_id = ? AND order_id = ? "
+        "UPDATE payments SET status = 'paid', method = ?, updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE shop_id = ? AND order_id = ? "
         "AND provider = 'counter' AND status = 'pending' AND amount_paise = "
         "(SELECT total_paise FROM orders WHERE id = ? AND shop_id = ?)",
-        (timestamp, timestamp, shop_id, order_id, order_id, shop_id),
+        (method, timestamp, timestamp, shop_id, order_id, order_id, shop_id),
     ).rowcount
     if changed != 1:
         raise ValueError("The counter payment record is missing or does not match the order total.")
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (timestamp, shop_id, order_id))
-    log_action(conn, shop_id, actor_id, "payment.counter_received", "order", order_id)
-    notify(conn, shop_id, "owner", "Counter payment recorded", f"{order['ticket']} is now paid.", order_id)
+    record_order_usage(conn, shop_id, order_id)
+    log_action(conn, shop_id, actor_id, "payment.counter_received", "order", order_id, {"method": method})
+    notify(conn, shop_id, "owner", "UPI payment recorded" if method == "upi" else "Counter payment recorded", f"{order['ticket']} is now paid.", order_id)
     _queue_automatic_if_allowed(conn, shop_id, order_id)
     return {**dict(order), "payment_status": "paid", "status": "confirmed"}
+
+
+def upi_request(conn: sqlite3.Connection, shop_id: str, order: dict) -> dict | None:
+    """What the customer needs to pay an open UPI order, or None when UPI does not apply."""
+    if order["payment_method"] != "upi" or order["status"] != "awaiting_payment" or order["payment_status"] != "pending":
+        return None
+    upi_id = shop_settings(conn, shop_id)["general"].get("upi_id")
+    if not upi_id:
+        return None
+    name = conn.execute("SELECT name FROM shops WHERE id = ?", (shop_id,)).fetchone()["name"]
+    return payment_request(upi_id, name, order["total_paise"], order["ticket"])
+
+
+@atomic_operation
+def report_upi_payment(conn: sqlite3.Connection, shop_id: str, ticket: str, tracking_token: str, reference) -> None:
+    """The customer says they paid. This only tells the shop to look; it never marks the order paid."""
+    reference = "" if reference is None else reference
+    if not isinstance(reference, str) or not re.fullmatch(r"(?:[A-Za-z0-9]{6,40})?", reference.strip()):
+        raise ValueError("Enter the UPI transaction ID using letters and numbers only, or leave it empty.")
+    row = conn.execute(
+        "SELECT p.id, p.claimed_at, o.id AS order_id, o.ticket, o.total_paise FROM orders o JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
+        "WHERE o.shop_id = ? AND o.ticket = ? AND o.tracking_token_hash = ? AND o.payment_method = 'upi' "
+        "AND o.status = 'awaiting_payment' AND p.provider = 'counter' AND p.status = 'pending'",
+        (shop_id, ticket, digest(tracking_token))).fetchone()
+    if not row:
+        raise ValueError("This order is not waiting for a UPI payment.")
+    timestamp = now_iso()
+    conn.execute("UPDATE payments SET claimed_at = coalesce(claimed_at, ?), customer_reference = coalesce(nullif(?, ''), customer_reference), "
+                 "updated_at = ? WHERE id = ?", (timestamp, reference.strip(), timestamp, row["id"]))
+    if not row["claimed_at"]:
+        notify(conn, shop_id, "owner", "Check a UPI payment", f"{row['ticket']}: the customer says they paid "
+               f"₹{row['total_paise'] / 100:.2f}. Check your UPI app, then confirm it.", row["order_id"])
 
 
 def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_paise: int,

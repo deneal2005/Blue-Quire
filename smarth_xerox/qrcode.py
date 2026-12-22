@@ -138,7 +138,7 @@ def _encode(text: str) -> list[list[bool]]:
     return [[bool(cell) for cell in row] for row in matrix]
 
 
-def svg(text: str, foreground: str = "#183b35", background: str = "#ffffff", scale: int = 8) -> str:
+def svg(text: str, foreground: str = "#183b35", background: str = "#ffffff", scale: int = 8, label: str = "Shop QR code") -> str:
     matrix = _encode(text)
     border = 4
     size = len(matrix) + border * 2
@@ -146,10 +146,15 @@ def svg(text: str, foreground: str = "#183b35", background: str = "#ffffff", sca
     backdrop = html.escape(background, quote=True)
     modules = []
     for y, row in enumerate(matrix):
-        for x, dark in enumerate(row):
-            if dark:
-                modules.append(f'<rect x="{x + border}" y="{y + border}" width="1" height="1"/>')
+        x = 0
+        while x < len(row):
+            run = 0
+            while x + run < len(row) and row[x + run]:
+                run += 1
+            if run:
+                modules.append(f"M{x + border} {y + border}h{run}v1h-{run}z")
+            x += run + 1
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size * scale}" height="{size * scale}" '
-            f'viewBox="0 0 {size} {size}" role="img" aria-label="Shop QR code" shape-rendering="crispEdges">'
+            f'viewBox="0 0 {size} {size}" role="img" aria-label="{html.escape(label, quote=True)}" shape-rendering="crispEdges">'
             f'<rect width="{size}" height="{size}" fill="{backdrop}"/>'
-            f'<g fill="{color}">{"".join(modules)}</g></svg>')
+            f'<path fill="{color}" d="{"".join(modules)}"/></svg>')

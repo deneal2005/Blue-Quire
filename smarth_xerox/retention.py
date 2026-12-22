@@ -30,7 +30,7 @@ def cleanup_expired(conn=None) -> dict[str, int]:
                     "SELECT o.id, o.ticket FROM orders o WHERE o.shop_id = ? AND o.payment_status = 'pending' "
                     "AND o.status IN ('awaiting_payment','payment_verification') AND o.updated_at < ? "
                     "AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.shop_id = o.shop_id AND p.order_id = o.id "
-                    "AND (p.provider != 'counter' OR p.status != 'pending')) "
+                    "AND (p.provider != 'counter' OR p.status != 'pending' OR p.claimed_at IS NOT NULL)) "
                     "AND NOT EXISTS (SELECT 1 FROM print_jobs j WHERE j.shop_id = o.shop_id AND j.order_id = o.id)",
                     (shop_id, abandoned_cutoff),
                 ).fetchall()

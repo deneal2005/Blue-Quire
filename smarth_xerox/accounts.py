@@ -21,7 +21,7 @@ DEFAULT_SETTINGS = {
     "general": {
         "max_file_bytes": 30 * 1024 * 1024, "max_files": 10, "max_pages": 1000,
         "retention_days": 7, "currency": "INR", "timezone": "Asia/Kolkata",
-        "cash_allowed": True, "formats": ["pdf", "jpg", "jpeg", "png"],
+        "cash_allowed": True, "upi_id": "", "formats": ["pdf", "jpg", "jpeg", "png"],
         "enabled_paper_sizes": ["A4"], "enabled_add_ons": [],
     },
     "printing": {
@@ -94,44 +94,30 @@ def setup_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, passw
                owner_name: str = "Shop owner", address: str = "", phone: str = "") -> tuple[str, str]:
     if conn.execute("SELECT 1 FROM shops LIMIT 1").fetchone():
         raise ValueError("A shop is already configured. Use the owner dashboard to manage it.")
+    return create_shop(conn, name, slug, email, password, owner_name, address, phone, action="shop.initialized")
+
+
+def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, password: str | None,
+                owner_name: str, address: str = "", phone: str = "", *, approved: bool = True,
+                verifier: str | None = None, action: str = "shop.created") -> tuple[str, str]:
+    """Create a shop and its owner. A caller that already hashed the password passes the verifier."""
+    from .billing import start_trial
     name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
         name, slug, email, owner_name, address, phone)
     shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
-    hashed_password = password_hash(password)
-    profile = {**DEFAULT_SETTINGS["profile"], "address": address.strip(), "phone": phone.strip(), "email": clean_email}
-    conn.execute("INSERT INTO shops(id, slug, name, created_at) VALUES (?, ?, ?, ?)",
-                 (shop_id, clean_slug, name.strip(), timestamp))
+    profile = {**DEFAULT_SETTINGS["profile"], "address": address, "phone": phone, "email": clean_email}
+    conn.execute("INSERT INTO shops(id, slug, name, created_at, approved_at) VALUES (?, ?, ?, ?, ?)",
+                 (shop_id, clean_slug, name, timestamp, timestamp if approved else None))
     conn.execute("INSERT INTO users(id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                 (user_id, clean_email, owner_name.strip() or "Shop owner", hashed_password, timestamp))
-    conn.execute("INSERT INTO shop_members(shop_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)",
-                 (shop_id, user_id, timestamp))
-    for key, value in DEFAULT_SETTINGS.items():
-        initial = profile if key == "profile" else value
-        conn.execute(
-            "INSERT INTO shop_settings(shop_id, setting_key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (shop_id, key, json.dumps(initial, separators=(",", ":")), user_id, timestamp),
-        )
-    log_action(conn, shop_id, user_id, "shop.initialized", "shop", shop_id)
-    return shop_id, user_id
-
-
-def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, password: str,
-                owner_name: str, address: str = "", phone: str = "") -> tuple[str, str]:
-    name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
-        name, slug, email, owner_name, address, phone)
-    shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
-    profile = {**DEFAULT_SETTINGS["profile"], "address": address.strip(), "phone": phone.strip(), "email": clean_email}
-    conn.execute("INSERT INTO shops(id, slug, name, created_at) VALUES (?, ?, ?, ?)",
-                 (shop_id, clean_slug, name.strip(), timestamp))
-    conn.execute("INSERT INTO users(id, email, name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-                 (user_id, clean_email, owner_name.strip() or "Shop owner", password_hash(password), timestamp))
+                 (user_id, clean_email, owner_name or "Shop owner", verifier or password_hash(password), timestamp))
     conn.execute("INSERT INTO shop_members(shop_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)",
                  (shop_id, user_id, timestamp))
     for key, value in DEFAULT_SETTINGS.items():
         initial = profile if key == "profile" else value
         conn.execute("INSERT INTO shop_settings(shop_id, setting_key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
                      (shop_id, key, json.dumps(initial, separators=(",", ":")), user_id, timestamp))
-    log_action(conn, shop_id, None, "shop.created", "shop", shop_id)
+    start_trial(conn, shop_id)
+    log_action(conn, shop_id, None if action == "shop.created" else user_id, action, "shop", shop_id)
     return shop_id, user_id
 
 

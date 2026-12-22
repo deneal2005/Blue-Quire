@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#122942">
+  <meta name="description" content="Customers scan your QR, upload files and choose print options. You get a ready order. First month free.">
+  <title>Blue Quire for print shops: plans and pricing</title>
+  <link rel="icon" href="/static/brand-64.png" type="image/png" sizes="64x64">
+  <link rel="stylesheet" href="/static/pricing.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <a class="brand" href="/pricing"><img src="/static/brand-192.png" alt="" width="36" height="36"> Blue Quire</a>
+    <nav aria-label="Main"><a href="#plans">Plans</a><a href="#questions">Questions</a><a href="/admin">Sign in</a></nav>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="hero-copy">
+        <h1>No more WhatsApp files. No more crowded counter.</h1>
+        <p>Customers scan your QR, upload their files, choose print options and see the price. You get a ready order with a ticket number. You just print.</p>
+        <div class="hero-actions"><a class="button" href="{{CONTACT}}">Start free month</a><a class="text-link" href="#plans">See plans</a></div>
+      </div>
+      <figure class="ticket" aria-label="Example of an order as the shop receives it">
+        <figcaption>What reaches your counter</figcaption>
+        <p class="ticket-number">Ticket 00128</p>
+        <dl>
+          <div><dt>File</dt><dd>assignment.pdf</dd></div>
+          <div><dt>Print</dt><dd>12 pages, black &amp; white, both sides</dd></div>
+          <div><dt>Copies</dt><dd>2, with binding</dd></div>
+          <div class="ticket-total"><dt>Price shown to customer</dt><dd>₹45</dd></div>
+        </dl>
+        <p class="ticket-note">Example order</p>
+      </figure>
+    </section>
+
+    <section id="plans" class="section" aria-labelledby="plans-title">
+      <h2 id="plans-title">Start free. Pay only when your shop needs more.</h2>
+      <p class="lead">Your first {{TRIAL_DAYS}} days are free with full {{TRIAL_PLAN}} limits. After that, choose a plan or stay on Free. Nothing is ever charged automatically.</p>
+      <ul class="plans">{{PLANS}}</ul>
+      <p class="topup"><strong>Busier than expected?</strong> Add {{EXTRA_ORDERS}} orders and {{EXTRA_PAGES}} pages for {{EXTRA_PRICE}}, or upgrade at any time.</p>
+      <p class="fine">Use your orders any day of the month, even all in one day. Each plan has an order limit and a page limit, and whichever you reach first applies. A page is one printed side. Copies count, so 10 pages with 3 copies is 30 pages.</p>
+    </section>
+
+    <section class="section included" aria-labelledby="included-title">
+      <h2 id="included-title">Every plan includes</h2>
+      <ul>
+        <li><strong>Your own QR and order page</strong>Customers order from their phone, with no app or account.</li>
+        <li><strong>Your prices, worked out for you</strong>Colour, sides, copies, pages per side and binding.</li>
+        <li><strong>Print preview</strong>Customers check the layout before they order.</li>
+        <li><strong>Cash and UPI payments</strong>UPI goes straight to you. Track refunds and download your records.</li>
+        <li><strong>Staff logins</strong>Choose what each person can see and do.</li>
+        <li><strong>Order tracking</strong>Customers check their own status instead of asking you.</li>
+      </ul>
+    </section>
+
+    <section id="questions" class="section" aria-labelledby="questions-title">
+      <h2 id="questions-title">Questions shop owners ask</h2>
+      <details><summary>What happens when I reach my limit?</summary><p>We tell you before you get there. New orders pause at {{PAUSE}}% of your order or page limit. You can upgrade, or add {{EXTRA_ORDERS}} orders and {{EXTRA_PAGES}} pages for {{EXTRA_PRICE}}. Orders already placed are never blocked.</p></details>
+      <details><summary>Which orders count?</summary><p>Only orders the customer has paid for. Unpaid and cancelled orders do not count, and neither do walk-in jobs you print without Blue Quire.</p></details>
+      <details><summary>What if I don't want to pay after the first month?</summary><p>You keep the Free plan with {{FREE_ORDERS}} orders and {{FREE_PAGES}} pages a month. Your QR, prices and records stay as they are.</p></details>
+      <details><summary>How do my customers pay me?</summary><p>At your counter as they do now, or by UPI straight to your own UPI ID. Blue Quire does not take a share of your print sales.</p></details>
+      <details><summary>How long does setup take?</summary><p>Signing up takes about two minutes. We call to check every new shop, because customers trust you with private documents. You can set your prices while you wait.</p></details>
+    </section>
+  </main>
+  <footer class="foot"><span>Blue Quire</span><nav aria-label="Legal"><a href="/legal#privacy">Privacy</a><a href="/legal#terms">Terms</a><a href="/legal#support">Support</a></nav></footer>
+</body>
+</html>

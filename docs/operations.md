@@ -10,6 +10,7 @@ A code audit and automated tests are only part of production readiness. The oper
 - [ ] App container is non-root, source filesystem read-only, data volume private with correct ownership. Restore backup destinations are not inside git, the app's public directory, or the private document tree.
 - [ ] App and HTTPS health checked; shop and actual rates configured; all roles/access checked across two isolated dummy shops, including denied cross-shop access.
 - [ ] Phone and desktop order flow tested with empty and malformed files, wrong credentials, unverified PDF/page counts, duplicate submissions, cancelled/failed orders, tracking authorization and disabled checkout. No sensitive real documents used in a demo.
+- [ ] Direct UPI tested with a real small payment: the amount and payee are right, and staff confirm only after seeing the money in their own UPI app.
 - [ ] Counter payment tested; authorized staff confirms completion. If enabling online payment, separately complete the merchant account/payee, single approved shop configuration, test-mode callback/webhook signature/amount/idempotency, refund and settlement verification. Never switch to live keys merely because the UI looks ready.
 - [ ] On the actual printer-linked Linux/Windows workstation, verify pairing/authentication, test page and print settings (size, orientation, color, sides, copies, page selection); staff physically confirms print outcome and knows the manual fallback. No real prints until explicitly authorized.
 - [ ] Document retention and disk/active-draft quotas verified. Malware and exploit scanning/safe rendering of uploaded files need an operator-reviewed plan; file-format/size validation and Poppler page inspection are not antivirus.
@@ -185,6 +186,10 @@ If upload abuse, account compromise, unexpected cross-shop access or a payment/p
 4. Fix/test in isolation; verify recovery with the operator before reopening. Follow the approved privacy/security incident policy and any applicable reporting duties; involve appropriate technical and legal advisers where necessary.
 
 Do not paste raw tokens, passwords, customer PDFs, contact information or full diagnostics into an issue/chat to request help. Use redacted error summaries, request IDs/timestamps if available, version/commit and a synthetic reproduction.
+
+### Password links
+
+A shop owner creates a password link for staff under **Staff access**. A platform administrator creates one for a shop owner from the shop's details. Confirm who is asking by calling the phone number already on record, never a new number they give you. The link works once, for 24 hours, ends every session and turns off two-step sign-in. Platform administrators cannot be reset by link; use the offline recovery below.
 
 ### Local operator password recovery
 
