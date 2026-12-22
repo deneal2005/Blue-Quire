@@ -16,8 +16,6 @@ const state = {
   csrf: "",
   ownerView: "overview",
   platformView: "overview",
-  platformQuery: "",
-  platformFilter: "all",
   ownerOrders: [],
   ownerFilters: { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 },
   orderFiltersExpanded: false,
@@ -121,6 +119,7 @@ async function api(path, options = {}) {
 const paths = {
   upload: "M7 18H6a5 5 0 0 1-.6-10A7 7 0 0 1 19 9a4.5 4.5 0 0 1-1 9h-1M12 21V10m-4 4 4-4 4 4",
   file: "M14 2H5v20h14V7l-5-5v5h5M9 12h6m-6 4h4",
+  billing: "M4 20V10m5 10V4m5 16v-7m5 7V8",
   receipt: "M5 3l3 2 4-2 4 2 3-2v18l-3-2-4 2-4-2-3 2zM9 10h6m-6 4h4",
   shop: "M3 10l2-7h14l2 7a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0M5 14v7h14v-7M10 21v-5h4v5",
   pin: "M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0M15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
@@ -1063,14 +1062,14 @@ function trackingTimeline(status) {
 const OWNER_NAV = [
   ["overview", "Overview"], ["orders", "Orders"], ["queue", "Print queue"],
   ["payments", "Payments & reports"], ["settings", "Shop settings"],
-  ["agent", "Print Agent"], ["staff", "Staff access"],
+  ["agent", "Print Agent"], ["staff", "Staff access"], ["billing", "Plan & usage"],
 ];
 const ORDER_STATUSES = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing",
   "printing", "partially_completed", "ready_for_collection", "completed", "cancelled", "failed"];
 const STAFF_PERMISSIONS = ["orders.view", "orders.download", "orders.manage", "printing.approve",
   "payments.manage", "reports.view", "prices.manage", "settings.manage", "staff.manage"];
 const VIEW_PERMISSIONS = { overview: ["orders.view"], orders: ["orders.view"], queue: ["orders.view"],
-  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve"], staff: ["staff.manage"] };
+  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve"], staff: ["staff.manage"], billing: ["settings.manage"] };
 function ownerCan(permission) {
   return !!(state.owner?.user?.global_role === "super_admin" || (state.owner?.shop?.role === "owner") ||
     state.owner?.shop?.permissions?.[permission] === true);
@@ -1083,7 +1082,7 @@ function availableOwnerNav() {
     ...(owner.shop ? OWNER_NAV.filter(([view]) => VIEW_PERMISSIONS[view]?.some(ownerCan)) : []),
   ];
 }
-const WORKSPACE_GROUPS = [["Counter", ["overview", "orders", "queue", "payments"]], ["Shop management", ["settings", "agent", "staff"]], ["Administration", ["platform"]]];
+const WORKSPACE_GROUPS = [["Counter", ["overview", "orders", "queue", "payments"]], ["Shop management", ["settings", "agent", "staff", "billing"]], ["Administration", ["platform"]]];
 function groupedWorkspaceNav(nav, render) {
   return WORKSPACE_GROUPS.map(([name, ids]) => {
     const links = nav.filter(([id]) => ids.includes(id));
@@ -1162,8 +1161,8 @@ async function startOwner() {
       }
       state.owner = {user, shop:null, shops:[]};
       state.ownerView = "platform";
-      renderPlatformShell();
-      await loadPlatformView();
+      window.PlatformConsole.renderShell();
+      await window.PlatformConsole.load();
       return;
     }
     let shops = result.shops || [];
@@ -1205,6 +1204,7 @@ const OWNER_VIEW_COPY = {
     payments: ["Payments & reports", "Review receipts, pending amounts, and refunds."],
     settings: ["Shop settings", "Manage your public profile, prices, and print rules."],
     agent: ["Local Print Agent", "Connect this shop computer to the secure print queue."],
+    billing: ["Plan & usage", "Your Blue Quire plan and how much of it you have used."],
     staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
     platform: ["Platform", "Manage registered shops and platform activity."],
 };
@@ -1222,7 +1222,7 @@ function renderOwnerShell() {
   const shopSelect = showShopSelect ? `<label class="sidebar-shop-select"><span>WORKSPACE</span><select data-shop-select aria-label="Choose shop workspace">${shopOptions}</select></label>` :
     `<div class="sidebar-shop"><span>WORKSPACE</span><strong>${esc(owner.shop?.name || "Platform administration")}</strong><small>${esc(owner.shop ? `/${owner.shop.slug}` : "All registered shops")}</small></div>`;
   const navButtons = groupedWorkspaceNav(nav, ([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`);
-  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", platform: "Platform" };
+  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", billing: "Plan", platform: "Platform" };
   const primaryMobile = nav.filter(([id]) => ["overview", "orders", "queue"].includes(id));
   const shortcuts = primaryMobile.length ? primaryMobile : nav.slice(0, 3);
   const mobileNav = shortcuts.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
@@ -1321,7 +1321,8 @@ async function loadOwnerView() {
     return;
   }
   try {
-    if (state.ownerView === "platform") return await loadPlatformView();
+    // The platform console has its own page and script.
+    if (state.ownerView === "platform") { location.assign("/platform"); return; }
     if (state.ownerView === "overview") return await loadOverview();
     if (state.ownerView === "orders") return await loadOrders();
     if (state.ownerView === "queue") return await loadQueue();
@@ -1329,6 +1330,7 @@ async function loadOwnerView() {
     if (state.ownerView === "settings") return await loadSettings();
     if (state.ownerView === "agent") return await loadAgents();
     if (state.ownerView === "staff") return await loadStaff();
+    if (state.ownerView === "billing") return await loadBilling();
   } catch (error) {
     if (!viewCurrent(ctx)) return;
     if (error.status === 401) { renderOwnerLogin("Your session has expired. Please sign in again."); return; }
@@ -1407,7 +1409,7 @@ function renderCounterBrief(d, recent) {
   const recentSection = recent === null ? `<div class="inline-fetch-error" role="status"><strong>Tickets couldn’t load</strong><span>Other overview totals are still available.</span><button class="btn secondary small" type="button" data-retry-overview>Try again</button></div>`
     : recent.length ? counterTicketRows(recent, true) : emptyState("No tickets yet", "Customer tickets will appear here as orders arrive.");
   return `<div class="counter-board"><section class="shift-brief" aria-labelledby="shift-title"><div class="brief-meta"><span>${icon("shop")} Counter brief</span><span>${esc(date)}</span></div><div class="brief-main"><div><h2 id="shift-title">${esc(focus.copy[0])}</h2><p>${esc(focus.copy[1])}</p></div>${a}</div></section>
-    <dl class="counter-metrics" aria-label="Key shop measures">${metrics.map(m => counterMetric(...m)).join("")}</dl>
+    <dl class="counter-metrics" aria-label="Key shop measures">${metrics.map(m => counterMetric(...m)).join("")}</dl>${d.plan_usage ? planUsageStrip(d.plan_usage) : ""}
     <div class="counter-columns"><section class="surface counter-panel" aria-labelledby="lane-title"><div class="counter-panel-head"><div><span class="counter-kicker">Work by stage</span><h2 id="lane-title">Action inbox</h2><p>Open a stage to see its tickets across all dates.</p></div></div><div class="lane-stack">${actionList}</div></section>
     <section class="surface counter-panel" aria-labelledby="recent-title"><div class="counter-panel-head"><div><span class="counter-kicker">Ticket register</span><h2 id="recent-title">Recent orders</h2><p>Newest submissions first.</p></div><button type="button" class="counter-link" data-order-lane="">All orders ${icon("arrow")}</button></div>${recentSection}</section></div>
     <section aria-labelledby="floor-title" class="surface counter-panel counter-floor"><div class="counter-panel-head"><div><span class="counter-kicker">On the floor</span><h2 id="floor-title">Print production</h2></div><button type="button" class="counter-link" data-counter-view="queue">Print queue ${icon("arrow")}</button></div><dl class="floor-facts">
@@ -1585,7 +1587,7 @@ async function loadOrderDetail(orderId) {
   const canCancel = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing", "failed"].includes(order.status) && !jobsStarted;
   ownerContent(`<div class="detail-actions"><button class="btn subtle small" data-back-orders>Back to results</button><button class="btn secondary small" data-refresh-order>Refresh ticket</button></div>
     <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
-      <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${order.status === "payment_verification" ? "Awaiting page review" : periodMoney(order.total_paise)}</dd></dl>
+      <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${order.status === "payment_verification" ? "Awaiting page review" : periodMoney(order.total_paise)}</dd>${order.plan_usage ? `<dt>Counts in your plan as</dt><dd>1 order, ${countOf(order.plan_usage.pages, "page")}</dd>` : ""}</dl>
       <div class="detail-actions">${order.payment_method === "counter" && order.status === "awaiting_payment" && order.payment_status === "pending" ? `<button class="btn accent" data-counter-paid>Record counter payment received</button>` : ""}
         ${printable && order.documents.some(d => !order.print_jobs.some(j => j.document_id === d.id && j.status === "completed")) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Create manual print jobs</button>${order.automatic_printing_enabled === true ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Approve automatic jobs</button>` : ""}` : ""}
         ${printable && order.print_jobs.some(job => job.status === "completed") ? `<button class="btn secondary small" data-create-print="manual" data-confirm-reprint="true">Request intentional reprint</button>` : ""}
@@ -1769,6 +1771,50 @@ async function queueMutation(jobId, body) {
 async function queueState(jobId, body) {
   try { await api(`/api/admin/print-jobs/${jobId}/state`, { method: "POST", body }); await loadQueue(); }
   catch (error) { toast(error.message, "error"); }
+}
+
+const planPrice = paise => paise % 100 ? money(paise) : `₹${periodCount(paise / 100)}`;
+const planDate = (iso, year = true) => iso ? new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", ...(year ? { year: "numeric" } : {}), timeZone: "Asia/Kolkata" }).format(new Date(iso.length === 10 ? iso + "T12:00:00+05:30" : iso)) : "—";
+const countOf = (n, word) => `${periodCount(n)} ${word}${n === 1 ? "" : "s"}`;
+function usageMeter(u, kind) {
+  const percent = u[`${kind}_percent`], used = u[`${kind}s`], limit = u[`${kind}_limit`], near = percent >= Math.max(u.order_percent, u.page_percent);
+  return `<div class="usage-meter"><p><strong>${periodCount(used)}</strong> of ${countOf(limit, kind)}</p><svg class="usage-bar ${near ? esc(u.level) : ""}" aria-hidden="true"><rect width="100%" height="8" rx="4"/><rect class="usage-fill" width="${Math.min(100, percent)}%" height="8" rx="4"/></svg></div>`;
+}
+function usageMessage(u) {
+  if (u.level === "paused") return ["error", "New customer orders are paused. Orders already placed are not affected. Upgrade or add extra orders to open again."];
+  if (u.level === "full") return ["warning", `You have reached your ${u.page_percent > u.order_percent ? "page" : "order"} limit. New orders will pause soon.`];
+  if (u.status === "due") return ["warning", `Your ${u.plan_name} plan has ended. Pay by ${planDate(u.ends_at)} to keep it; after that you move to the Free plan.`];
+  if (u.level === "warning") return ["warning", `You have used ${Math.max(u.order_percent, u.page_percent)}% of your ${u.page_percent > u.order_percent ? "pages" : "orders"} for this month.`];
+  return null;
+}
+function planUsageStrip(u) {
+  const message = usageMessage(u);
+  return `<section class="surface usage-strip ${message ? "attention" : ""}" aria-label="Plan and usage"><div><strong>${esc(u.status === "trial" ? "Free month" : `${u.plan_name} plan`)}</strong><p>${esc(message ? message[1] : `Resets on ${planDate(u.resets_at, false)}.`)}</p></div>${usageMeter(u, "order")}${usageMeter(u, "page")}<button type="button" class="${message ? "btn accent small" : "counter-link"}" data-counter-view="billing">${message ? "See plans" : "Plan & usage"}</button></section>`;
+}
+async function loadBilling() {
+  const ctx = viewContext("billing"), b = await api("/api/admin/billing");
+  if (!viewCurrent(ctx)) return;
+  const u = b.usage, r = b.rules, message = usageMessage(u);
+  const current = u.status === "trial" ? null : u.plan_id, name = id => b.plans.find(plan => plan.id === id)?.name;
+  const next = u.next_plan_id ? `${name(u.next_plan_id)} is paid and starts on ${planDate(u.next_starts_at)}.`
+    : u.status === "trial" ? `Your free month has ${u.plan_name} limits and ends on ${planDate(u.ends_at)}. You then move to Free unless you choose a plan.`
+    : u.status === "active" ? `Paid until ${planDate(u.ends_at)}.` : u.status === "due" ? "" : u.lapsed_plan_id ? `Your ${name(u.lapsed_plan_id)} plan was not renewed.` : "";
+  const requested = u.requested_plan_id;
+  const planAction = plan => plan.id === current && u.status !== "due" ? '<span class="plan-current">Your plan</span>' : plan.id === u.next_plan_id ? '<span class="plan-current">Starts next</span>'
+    : plan.id === requested ? '<span class="plan-current">Requested</span>' : !plan.price_paise ? "" : `<button type="button" class="btn ${plan.id === "growth" && !requested ? "accent" : "secondary"} small" data-request-plan="${esc(plan.id)}" aria-label="${plan.id === current ? "Renew" : "Choose"} ${esc(plan.name)}">${plan.id === current ? "Renew" : "Choose"}</button>`;
+  ownerContent(`<div class="billing-page"><section class="surface admin-panel usage-card" aria-labelledby="usage-title"><div class="usage-top"><div><h2 id="usage-title">${esc(u.status === "trial" ? "Free month" : `${u.plan_name} plan`)}</h2>${next ? `<p>${esc(next)}</p>` : ""}</div><p class="usage-reset">Resets on<strong>${planDate(u.resets_at)}</strong></p></div><div class="usage-meters">${usageMeter(u, "order")}${usageMeter(u, "page")}</div>
+      ${u.extra_orders ? `<p>Includes ${countOf(u.extra_orders, "extra order")} and ${countOf(u.extra_pages, "extra page")}.</p>` : ""}${message ? ownerNotice(message[1], message[0]) : ""}</section>
+    <section class="surface admin-panel" aria-labelledby="plans-title"><h2 id="plans-title">Plans</h2>${requested ? ownerNotice(`You asked for ${requested === "extra" ? "an extra pack" : name(requested)}. It starts when Blue Quire records your payment.`, "info") : ""}
+      <ul class="plan-list">${b.plans.map(plan => `<li class="${plan.id === current ? "current" : ""}"><div><strong>${esc(plan.name)}</strong><span>${countOf(plan.monthly_orders, "order")} and ${countOf(plan.monthly_pages, "page")}</span></div><p><strong>${planPrice(plan.price_paise)}</strong> a month</p><div class="plan-action">${planAction(plan)}</div></li>`).join("")}</ul>
+      <h3>Just need a few more this month?</h3><div class="extra-pack"><p>An extra pack adds ${countOf(r.extra_orders, "order")} and ${countOf(r.extra_pages, "page")} until ${planDate(u.resets_at, false)} for <strong>${planPrice(r.extra_price_paise)}</strong>.</p>${requested === "extra" ? '<span class="plan-current">Requested</span>' : '<button type="button" class="btn secondary small" data-request-plan="extra">Get extra pack</button>'}</div>
+      <h3>How to pay</h3><p class="payment-instructions">${esc(r.payment_instructions || "Choose a plan and Blue Quire will contact you with payment details.")}</p></section>
+    <section class="surface admin-panel" aria-labelledby="count-title"><h2 id="count-title">How your limits work</h2><ul class="count-rules"><li>Use them any day you like, even all in one day.</li><li>You have an order limit and a page limit. Whichever you reach first applies.</li><li>A page is one printed side, and copies count. 10 pages with 3 copies is 30 pages.</li><li>Only paid orders count. Cancelled orders are free.</li><li>New orders pause at ${r.pause_percent}% of either limit. Orders already placed always go through.</li></ul></section>
+    <section class="surface admin-panel" aria-labelledby="paid-title"><h2 id="paid-title">Your payments to Blue Quire</h2>${b.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>For</th><th>Period</th><th>Amount</th></tr></thead><tbody>${b.payments.map(p => `<tr><td>${planDate(p.received_on)}</td><td>${p.kind === "plan" ? `${esc(name(p.plan_id))}, ${countOf(p.months, "month")}` : countOf(p.orders, "extra order")}</td><td>${planDate(p.period_start, false)} to ${planDate(p.period_end)}</td><td>${planPrice(p.amount_paise)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="micro">No payments yet.</p>'}</section></div>`);
+  document.querySelectorAll("[data-request-plan]").forEach(button => button.addEventListener("click", async () => {
+    button.disabled = true;
+    try { await api("/api/admin/billing/request", { method: "POST", body: { plan_id: button.dataset.requestPlan } }); toast("Request sent to Blue Quire.", "success"); await loadOwnerView(); }
+    catch (error) { button.disabled = false; toast(error.message, "error"); }
+  }));
 }
 
 async function loadPayments() {
@@ -2166,96 +2212,6 @@ async function loadStaff() {
   document.querySelector("[data-refresh-staff]")?.addEventListener("click", () => void loadStaff());
 }
 
-const PLATFORM_NAV = [
-  ["overview","Network overview","overview"], ["shops","Shops & onboarding","platform"],
-  ["operations","Operations","queue"], ["finance","Financial activity","payments"], ["activity","Audit trail","lock"]
-];
-const platformNumber = value => new Intl.NumberFormat("en-IN").format(Number(value)||0);
-function renderPlatformShell() {
-  const user = state.owner.user;
-  document.title = "Platform console | Blue Quire";
-  root.innerHTML = `<div class="admin-app platform-app"><aside class="admin-sidebar platform-sidebar">
-    ${wordmark("Platform console")}<div class="platform-workspace"><span class="platform-shield">${icon("lock")}</span><div><strong>Platform control</strong><small>All shop workspaces</small></div></div>
-    <nav class="side-nav" aria-label="Platform navigation"><span class="workspace-group-title">MANAGEMENT</span>
-    ${PLATFORM_NAV.map(([id,label,i])=>`<button data-platform-view="${id}" type="button" ${state.platformView===id?'aria-current="page" class="active"':''}>${icon(i)}${esc(label)}</button>`).join("")}</nav>
-    <div class="sidebar-footer"><a class="sidebar-link" href="/legal#support">${icon("help")} Help & support</a><button data-change-password type="button">${icon("lock")} Account security</button><button data-platform-logout type="button">Sign out</button></div></aside>
-    <main class="admin-main platform-main"><div class="platform-mobile-brand">${wordmark("Platform console")}</div>
-    <header class="admin-topbar platform-topbar"><div class="admin-heading"><span class="eyebrow">PLATFORM / ADMINISTRATION</span><h1 id="platform-title">Network overview</h1><p id="platform-subtitle">Monitor your shops from a single workspace.</p></div>
-    <div class="top-actions"><button class="btn secondary" data-platform-refresh type="button">${icon("refresh")} Refresh</button><button class="user-chip" data-change-password aria-label="Account security"><span class="avatar">${esc((user.name||"A")[0])}</span><span class="user-details"><strong>${esc(user.name)}</strong><small>Super admin</small></span></button></div></header>
-    <nav class="platform-mobile-nav" aria-label="Platform navigation">${PLATFORM_NAV.map(([id,label,i])=>`<button type="button" data-platform-view="${id}">${icon(i)}<span>${esc(label)}</span></button>`).join("")}<button data-platform-logout type="button">Sign out</button></nav>
-    <div class="admin-content" id="owner-content"><div class="loading-block" role="status"><span class="loading-spinner"></span>Loading network data…</div></div></main></div>`;
-  document.querySelectorAll("[data-platform-view]").forEach(btn=>btn.onclick=()=>{state.platformView=btn.dataset.platformView;state.platformQuery="";state.platformFilter="all";renderPlatformData();});
-  document.querySelector("[data-platform-refresh]").onclick=()=>void loadPlatformView();
-  document.querySelectorAll("[data-change-password]").forEach(btn=>btn.onclick=showChangePassword);
-  document.querySelectorAll("[data-platform-logout]").forEach(btn=>btn.onclick=async()=>{btn.disabled=true;try{await api("/api/auth/logout",{method:"POST",body:{}});state.platformData=null;renderOwnerLogin("Signed out.",true);}catch(error){btn.disabled=false;toast(error.message,"error");}});
-}
-function platformMetric(label,value,foot,i) {
-  return `<article class="surface platform-metric"><div class="platform-metric-top"><span>${esc(label)}</span><span class="platform-metric-icon">${icon(i)}</span></div><strong>${esc(value)}</strong><small>${esc(foot)}</small></article>`;
-}
-function platformChart(days,key,label,formatter) {
-  const max=Math.max(1,...days.map(d=>Number(d[key])||0));
-  return `<section class="surface platform-panel"><div class="platform-panel-top"><div><h2>${label}</h2><p>Last 14 days · India time</p></div><span class="platform-period">14 days</span></div>
-    <div class="platform-chart" role="list" aria-label="${label} by day">${days.map(d=>`<div class="platform-bar-cell" role="listitem" aria-label="${esc(d.day)}: ${esc(formatter(d[key]))}" title="${esc(d.day)}: ${esc(formatter(d[key]))}"><svg class="platform-bar-track" viewBox="0 0 20 100" preserveAspectRatio="none" aria-hidden="true"><rect class="platform-bar-bg" width="20" height="100" rx="2"/><rect class="platform-bar" x="0" y="${100-Math.max(0,Math.min(100,100*(Number(d[key])||0)/max))}" width="20" height="${Math.max(0,Math.min(100,100*(Number(d[key])||0)/max))}" rx="2"/></svg><small aria-hidden="true">${esc(d.day.slice(8))}</small></div>`).join("")}</div><div class="platform-chart-note">Total ${esc(formatter(days.reduce((n,d)=>n+(Number(d[key])||0),0)))} · Current day may be incomplete</div></section>`;
-}
-function platformAttention(s) {return Boolean(s.payment_exceptions||s.exception_jobs||(s.status==="active"&&s.agent_count>s.agents_online));}
-function platformShopTable(shops, mode) {
-  let rows=shops.filter(s=>(!state.platformQuery||[s.name,s.slug].some(v=>v.toLowerCase().includes(state.platformQuery.toLowerCase()))) && (state.platformFilter==="all"||state.platformFilter==="attention"&&platformAttention(s)||s.status===state.platformFilter));
-  rows=rows.slice().sort((a,b)=>Number(platformAttention(b))-Number(platformAttention(a))||b.today_orders-a.today_orders||a.name.localeCompare(b.name));
-  return `<section class="surface platform-panel"><div class="platform-panel-top"><div><h2>${mode==="operations"?"Shop operations":mode==="finance"?"Collections by shop":"Shop directory"}</h2><p>${rows.length} of ${shops.length} shops · ${mode==="finance"?"Lifetime recorded amounts":"Attention items first"}</p></div>${mode==="shops"?'<button class="btn accent" data-create-shop-open type="button">+ Onboard shop</button>':""}</div>
-  <form class="platform-filters" data-platform-filter-form><label><span class="sr-only">Search shops</span><input name="q" placeholder="Search shop name or URL…" value="${esc(state.platformQuery)}"></label><label><span class="sr-only">Filter status</span><select name="filter">${[["all","All shops"],["active","Active"],["suspended","Suspended"],["attention","Needs attention"]].map(([v,l])=>`<option value="${v}" ${state.platformFilter===v?"selected":""}>${l}</option>`).join("")}</select></label><button class="btn secondary" type="submit">Filter</button></form>
-  ${rows.length?`<div class="table-wrap"><table class="platform-table"><thead><tr><th>Shop</th><th>Status</th>${mode==="finance"?"<th>Gross</th><th>Refunds</th><th>Net collections</th>":mode==="operations"?"<th>Open orders</th><th>Print queue / exceptions</th><th>Print agents</th>":"<th>Orders today</th><th>Lifetime orders</th><th>Net collected</th>"}<th>Actions</th></tr></thead><tbody>
-  ${rows.map(s=>`<tr><td><div class="platform-shop-ident"><span class="platform-shop-mark">${esc(s.name.slice(0,2).toUpperCase())}</span><div><strong>${esc(s.name)}</strong><small>/${esc(s.slug)}</small></div></div></td><td>${statusBadge(s.status)}${platformAttention(s)?'<small class="platform-warning">Needs review</small>':""}</td>
-  ${mode==="finance"?`<td>${money(s.gross_paise)}</td><td>${money(s.refunded_paise)}</td><td>${money(s.net_paise)}${s.payment_exceptions?`<small class="platform-warning">${s.payment_exceptions} exceptions</small>`:""}</td>`:mode==="operations"?`<td>${platformNumber(s.open_orders)}</td><td>${platformNumber(s.pending_jobs)} queued <small>${platformNumber(s.exception_jobs)} exceptions</small></td><td>${s.agent_count?`${platformNumber(s.agents_online)} / ${platformNumber(s.agent_count)} online`:"Manual / no agent"}<small>${s.last_agent_seen?"Last signal "+esc(dateTime(s.last_agent_seen)):"No heartbeat"}</small></td>`:`<td>${platformNumber(s.today_orders)}</td><td>${platformNumber(s.order_count)}</td><td>${money(s.net_paise)}</td>`}
-  <td><div class="platform-row-actions"><button class="btn secondary small" data-manage-shop="${esc(s.id)}">Open workspace</button>${mode==="shops"?`<button class="btn ${s.status==="active"?"danger":"secondary"} small" data-shop-action="${s.status==="active"?"suspend":"activate"}" data-shop-id="${esc(s.id)}">${s.status==="active"?"Suspend":"Activate"}</button>`:""}</div></td></tr>`).join("")}</tbody></table></div>`:emptyState("No matching shops","Change your filters or onboard a new shop.")}</section>`;
-}
-function renderPlatformData() {
-  const data=state.platformData;
-  if(!data||state.owner?.user.global_role!=="super_admin") return;
-  const view=state.platformView, a=data.analytics, shops=data.shops, days=data.daily;
-  const copy={overview:["Network overview","Monitor your print network from one workspace."],shops:["Shops & onboarding","Create and manage isolated shop accounts."],operations:["Operations","Review order, print and agent health across your shops."],finance:["Financial activity","Track recorded shop collections and refunds."],activity:["Audit trail","Review recent platform-administrator activity."]};
-  document.getElementById("platform-title").textContent=copy[view][0];document.getElementById("platform-subtitle").textContent=copy[view][1];
-  document.querySelectorAll("[data-platform-view]").forEach(btn=>{const active=btn.dataset.platformView===view;btn.classList.toggle("active",active);if(active)btn.setAttribute("aria-current","page");else btn.removeAttribute("aria-current");});
-  const stamp=`<div class="platform-context"><span><span class="platform-dot"></span> Records as of ${esc(dateTime(data.as_of))} IST</span><span>Platform administrator · All shops</span></div>`;
-  const metric=(label,v,foot,i)=>platformMetric(label,v,foot,i);
-  const grid=(...cards)=>`<div class="platform-metrics">${cards.join("")}</div>`;
-  let html="";
-  if(view==="overview") html=grid(metric("Active shops",platformNumber(a.active_shops),`${a.shops} registered · ${a.shops-a.active_shops} suspended`,"platform"),metric("Orders today",platformNumber(a.today_orders),`${a.open_orders} open orders across network`,"orders"),metric("Today's collections",money(a.today_collected_paise),a.undated_collected_paise ? `${money(a.undated_collected_paise)} undated receipts excluded · shop payments` : "Recorded shop payments · not platform income","payments"),metric("Needs attention",platformNumber(a.needs_attention),"Shops with print, agent or payment exceptions","queue"))+
-    `<div class="platform-chart-grid">${platformChart(days,"orders","Order volume",platformNumber)}${platformChart(days,"collected_paise","Gross collections",money)}</div>`+
-    `<section class="surface platform-panel platform-quick"><div><h2>Grow your network</h2><p>Give each shop a dedicated, isolated workspace and customer order link.</p></div><button class="btn accent" data-create-shop-open>+ Onboard a shop</button></section>`+platformShopTable(shops,"overview");
-  else if(view==="shops") html=grid(metric("Registered shops",platformNumber(a.shops),"All workspaces","platform"),metric("Active",platformNumber(a.active_shops),"Available for customer checkout","check"),metric("Suspended",platformNumber(a.shops-a.active_shops),"Checkout and owner access paused","lock"),metric("Members",platformNumber(a.member_count),"Active shop memberships","staff"))+platformShopTable(shops,"shops");
-  else if(view==="operations") html=grid(metric("Open orders",platformNumber(a.open_orders),"Not completed, cancelled or failed","orders"),metric("Pending print jobs",platformNumber(a.pending_jobs),"Queued and in-progress jobs","queue"),metric("Print exceptions",platformNumber(a.exception_jobs),"Failed or uncertain jobs","help"),metric("Agents online",platformNumber(a.agents_online),`Of ${a.agent_count} paired · heartbeat within 60 seconds`,"agent"))+platformShopTable(shops,"operations");
-  else if(view==="finance") html=grid(metric("Gross collections",money(a.gross_paise),a.undated_collected_paise ? `Includes ${money(a.undated_collected_paise)} without receipt timestamps` : "Lifetime confirmed shop receipts","payments"),metric("Processed refunds",money(a.refunded_paise),"Lifetime completed refunds","refresh"),metric("Net collections",money(a.net_paise),"Gross less completed refunds","check"),metric("Payment exceptions",platformNumber(a.payment_exceptions),"Uncertain or mismatched provider records","help"))+`<section class="surface platform-panel"><h2>Platform billing</h2><p>Subscription and platform fees are not configured. Shop collections are not Blue Quire revenue.</p><span class="status-badge pending">Not configured</span></section>`+platformShopTable(shops,"finance");
-  else html=`<section class="surface platform-panel"><div class="platform-panel-top"><div><h2>Administrator activity</h2><p>Latest 100 platform actions · no customer files or identities</p></div><span class="platform-period">Audit log</span></div>${data.activity.length?`<div class="table-wrap"><table class="platform-table"><thead><tr><th>Action</th><th>Workspace</th><th>Administrator</th><th>Reason</th><th>Time (IST)</th></tr></thead><tbody>${data.activity.map(event=>`<tr><td><strong>${esc(pretty(event.action))}</strong></td><td>${esc(event.shop_name)}</td><td>${esc(event.actor_name)}</td><td class="platform-reason">${esc(event.reason||"—")}</td><td>${esc(dateTime(event.created_at))}</td></tr>`).join("")}</tbody></table></div>`:emptyState("No activity yet","Administrator actions will appear here.")}</section>`;
-  ownerContent(stamp+html);
-  document.querySelector("[data-platform-filter-form]")?.addEventListener("submit",e=>{e.preventDefault();const f=new FormData(e.currentTarget);state.platformQuery=String(f.get("q")||"");state.platformFilter=f.get("filter");renderPlatformData();});
-  document.querySelectorAll("[data-create-shop-open]").forEach(b=>b.onclick=showCreateShopModal);
-  document.querySelectorAll("[data-manage-shop]").forEach(b=>b.onclick=async()=>{const s=shops.find(s=>s.id===b.dataset.manageShop);if(!s||!confirm("Open "+s.name+" as platform administrator? This access is recorded."))return;b.disabled=true;try{const r=await api("/api/super-admin/shops/"+encodeURIComponent(s.id)+"/support-access",{method:"POST",body:{}});location.assign("/admin?shop="+encodeURIComponent(r.slug));}catch(e){b.disabled=false;toast(e.message,"error");}});
-  document.querySelectorAll("[data-shop-action]").forEach(b=>b.onclick=()=>{const s=shops.find(s=>s.id===b.dataset.shopId),verb=b.dataset.shopAction;if(!s)return;showModal(`${pretty(verb)} ${s.name}?`,`<p>${verb==="suspend"?"New customer checkout, shop-owner access and agent requests will be blocked. Existing records are retained.":"Restore customer checkout and shop access."}</p><form class="settings-form" data-platform-action-form><label class="field"><span>Reason (recorded in audit log)</span><textarea name="reason" maxlength="300" required></textarea></label><div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Cancel</button><button class="btn ${verb==="suspend"?"danger":"accent"}" type="submit">${pretty(verb)} shop</button></div></form>`);
-    document.querySelector("[data-platform-action-form]").onsubmit=async e=>{e.preventDefault();const submit=e.currentTarget.querySelector("[type=submit]");submit.disabled=true;try{await api("/api/super-admin/shops/"+encodeURIComponent(s.id)+"/"+verb,{method:"POST",body:{reason:new FormData(e.currentTarget).get("reason")}});closeModal();toast("Shop status updated.","success");await loadPlatformView();}catch(err){submit.disabled=false;toast(err.message,"error");}};
-  });
-}
-async function loadPlatformView() {
-  if(state.owner?.user.global_role!=="super_admin")return;
-  if(location.pathname!=="/platform"){location.assign("/platform");return;}
-  if(state.platformBusy)return;state.platformBusy=true;
-  const refresh=document.querySelector("[data-platform-refresh]");if(refresh)refresh.disabled=true;
-  try {const [data,activity]=await Promise.all([api("/api/super-admin/analytics"),api("/api/super-admin/activity")]);if(state.owner?.user.global_role!=="super_admin")return;state.platformData={...data,activity:activity.activity||[]};state.owner.shops=data.shops;renderPlatformData();}
-  catch(error){if(error.status===401){state.platformData=null;renderOwnerLogin("Session expired. Sign in again.");}else if(state.platformData){toast("Refresh failed. Data remains as of the displayed timestamp.","error");}else ownerContent(ownerNotice(error.message,"error"));}
-  finally{state.platformBusy=false;if(refresh)refresh.disabled=false;}
-}
-function showCreateShopModal() {
-  showModal("Create a shop", `<p class="micro">The new shop gets its own owner account, order records, settings, files, and QR URL.</p><form class="settings-form" data-create-shop>
-    <label class="field"><span>Shop name</span><input name="name" maxlength="120" required></label><div class="field-row"><label class="field"><span>Public URL slug</span><input name="slug" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="campus-copy" required></label><label class="field"><span>Contact phone</span><input name="phone"></label></div>
-    <label class="field"><span>Address</span><input name="address"></label><div class="field-row"><label class="field"><span>Owner name</span><input name="owner_name" required></label><label class="field"><span>Owner email</span><input name="owner_email" type="email" required></label></div><label class="field"><span>Temporary password (12+ characters)</span><input name="owner_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-    <div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Cancel</button><button class="btn" type="submit">Create shop</button></div></form>`);
-  document.querySelector("[data-create-shop]")?.addEventListener("submit", async (event) => {
-    event.preventDefault(); const data = Object.fromEntries(new FormData(event.currentTarget));
-    const submit=event.currentTarget.querySelector("[type=submit]");submit.disabled=true;
-    try { await api("/api/super-admin/shops", { method: "POST", body: data }); closeModal(); toast("Shop created.", "success"); if(location.pathname==="/platform"){state.platformView="shops";await loadPlatformView();}else await startOwner(); }
-    catch (error) { submit.disabled=false;toast(error.message, "error"); }
-  });
-}
-
 function showChangePassword() {
   if (!state.owner) return;
   showModal("Change account password", `<p class="micro">Changing your password signs you out of all sessions, including this one.</p>
@@ -2349,7 +2305,7 @@ function startApplication() {
     clearInterval(state.ownerPoll);
     state.ownerPoll = setInterval(() => {
       if(location.pathname==="/platform"){
-        if(state.owner?.user?.global_role==="super_admin"&&!state.modal&&!document.hidden&&!document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']"))void loadPlatformView();
+        if(state.owner?.user?.global_role==="super_admin"&&!state.modal&&!document.hidden&&!document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']"))void window.PlatformConsole.load();
         return;
       }
       if (!state.owner || !["overview", "orders", "queue", "payments"].includes(state.ownerView) || state.modal || state.selectedOrder || state.pollBusy || state.adminMutation || document.hidden || document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']")) return;

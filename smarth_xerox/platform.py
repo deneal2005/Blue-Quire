@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from .billing import platform_overview
 from .db import now_iso
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -72,14 +73,14 @@ def analytics(conn):
     daily = [{"day":day.isoformat(),"orders":counts.get(day.isoformat(),0),"collected_paise":collected.get(day.isoformat(),0)}
              for day in (first+timedelta(days=i) for i in range(14))]
     return {"analytics":total,"daily":daily,"shops":shops,"as_of":now_iso(),"timezone":"Asia/Kolkata","currency":"INR",
-            "subscription_billing":"not_configured"}
+            "billing":platform_overview(conn)}
 
 
 def activity(conn):
     # Only administrator actions. Do not return arbitrary audit payloads, user emails, or personal data.
     return [dict(row) for row in conn.execute("""
         SELECT l.id,l.action,l.created_at,coalesce(s.name,'Platform') shop_name,coalesce(u.name,'Former administrator') actor_name,
-          CASE WHEN l.action IN ('shop.active','shop.suspended') AND json_valid(l.details_json) THEN json_extract(l.details_json,'$.reason') ELSE NULL END reason
+          CASE WHEN l.action IN ('shop.active','shop.suspended','billing.payment_voided') AND json_valid(l.details_json) THEN json_extract(l.details_json,'$.reason') ELSE NULL END reason
         FROM audit_log l LEFT JOIN shops s ON s.id=l.shop_id JOIN users u ON u.id=l.actor_id
         WHERE u.global_role='super_admin'
         ORDER BY l.created_at DESC,l.id DESC LIMIT 100

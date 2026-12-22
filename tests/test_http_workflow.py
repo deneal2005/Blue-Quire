@@ -349,7 +349,8 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(analytics["analytics"]["shops"], 3)
         self.assertEqual(analytics["analytics"]["active_shops"], 3)
         self.assertEqual(len(analytics["daily"]), 14)
-        self.assertEqual(analytics["subscription_billing"], "not_configured")
+        self.assertEqual(analytics["billing"]["totals"]["mrr_paise"], 0)
+        self.assertEqual(analytics["billing"]["totals"]["trial_shops"], 3)
         self.assertEqual(analytics["analytics"]["gross_paise"], 0)
         self.assertEqual(analytics["analytics"]["agent_count"], 0)
         self.assertEqual(self.call("POST", f"/api/super-admin/shops/{shop_id}/support-access", {}, headers)[0], 200)
@@ -362,6 +363,53 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(self.call("GET", "/api/super-admin/analytics")[0], 401)
 
+
+    def test_plan_billing_is_admin_only_and_a_paused_shop_refuses_new_uploads(self):
+        payment = {"kind": "plan", "plan_id": "starter", "months": 1, "amount_paise": 19900, "method": "upi",
+                   "idempotency_key": "http-billing-key"}
+        path = f"/api/super-admin/shops/{self.shop_id}/payments"
+        self.assertEqual(self.call("POST", path, payment, self.admin_headers())[0], 403)
+        status, mine = self.call("GET", "/api/admin/billing", headers=self.admin_headers())
+        self.assertEqual((status, mine["usage"]["status"]), (200, "trial"))
+        self.assertEqual(self.call("POST", "/api/admin/billing/request", {"plan_id": "starter"})[0], 403)
+        status, mine = self.call("POST", "/api/admin/billing/request", {"plan_id": "starter"}, self.admin_headers())
+        self.assertEqual((status, mine["usage"]["requested_plan_id"]), (200, "starter"))
+        draft = {"Idempotency-Key": "draft-key-before"}
+        self.assertEqual(self.call("POST", "/api/public/shops/north-copy/drafts", headers=draft)[0], 201)
+        conn = connect()
+        conn.execute("UPDATE plans SET monthly_pages = 90")
+        stamp = "2026-01-01T00:00:00+00:00"
+        conn.execute("UPDATE shop_billing SET trial_started_at = ?", (stamp,))
+        conn.execute("INSERT INTO orders(id,shop_id,ticket,tracking_token_hash,payment_method,subtotal_paise,tax_paise,total_paise,"
+                     "pricing_snapshot_json,idempotency_key,request_hash,created_at,updated_at) VALUES('o',?,'T','t','counter',1,0,1,'{}','k','h',?,?)",
+                     (self.shop_id, stamp, stamp))
+        conn.execute("INSERT INTO order_usage VALUES('o', ?, 100, ?)", (self.shop_id, stamp))
+        create_super_admin(conn, "platform@example.test", "Platform", "platform passphrase 123")
+        conn.close()
+        self.assertFalse(self.call("GET", "/api/public/shops/north-copy")[1]["shop"]["available"])
+        self.assertTrue(self.call("GET", "/api/public/shops/south-copy")[1]["shop"]["available"])
+        status, refused = self.call("POST", "/api/public/shops/north-copy/drafts", headers={"Idempotency-Key": "draft-key-after"})
+        self.assertEqual((status, refused["error"]["code"]), (409, "shop_unavailable"))
+        _, login = self.call("POST", "/api/auth/login", {"email": "platform@example.test", "password": "platform passphrase 123"})
+        headers = {"X-CSRF-Token": login["csrf_token"]}
+        self.assertEqual(self.call("POST", path, payment)[0], 403)
+        status, created = self.call("POST", path, payment, headers)
+        self.assertEqual(status, 201, created)
+        self.assertEqual(self.call("POST", "/api/super-admin/shops/missing/payments", {**payment, "idempotency_key": "another-key-1"}, headers)[0], 404)
+        billing = self.call("GET", "/api/super-admin/analytics")[1]["billing"]
+        self.assertEqual(billing["totals"]["income_total_paise"], 19900)
+        self.assertIsNone(billing["shops"][self.shop_id]["requested_plan_id"])
+        status, exported = self.call("GET", "/api/super-admin/payments.csv")
+        self.assertEqual(status, 200)
+        self.assertIn(b"199.00", exported)
+        rules = {name: billing["rules"][name] for name in billing["rules"] if name != "trial_plan_id"}
+        self.assertEqual(self.call("PATCH", "/api/super-admin/billing-rules", {**rules, "extra_pages": 6000}, headers)[0], 200)
+        self.assertEqual(self.call("PATCH", "/api/super-admin/billing-rules", {**rules, "extra_pages": 0}, headers)[0], 422)
+        self.assertEqual(self.call("PATCH", "/api/super-admin/plans/pro", {"price_paise": 89900, "monthly_orders": 4000, "monthly_pages": 200000}, headers)[0], 200)
+        self.assertEqual(self.call("POST", f"/api/super-admin/payments/{created['payment']['id']}/void", {"reason": "Entered by mistake"}, headers)[0], 200)
+        status, page = self.call("GET", "/pricing")
+        self.assertEqual(status, 200)
+        self.assertIn("₹899".encode(), page)
 
 if __name__ == "__main__":
     unittest.main()

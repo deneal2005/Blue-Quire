@@ -94,6 +94,7 @@ def setup_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, passw
                owner_name: str = "Shop owner", address: str = "", phone: str = "") -> tuple[str, str]:
     if conn.execute("SELECT 1 FROM shops LIMIT 1").fetchone():
         raise ValueError("A shop is already configured. Use the owner dashboard to manage it.")
+    from .billing import start_trial
     name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
         name, slug, email, owner_name, address, phone)
     shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
@@ -111,12 +112,14 @@ def setup_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, passw
             "INSERT INTO shop_settings(shop_id, setting_key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
             (shop_id, key, json.dumps(initial, separators=(",", ":")), user_id, timestamp),
         )
+    start_trial(conn, shop_id)
     log_action(conn, shop_id, user_id, "shop.initialized", "shop", shop_id)
     return shop_id, user_id
 
 
 def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, password: str,
                 owner_name: str, address: str = "", phone: str = "") -> tuple[str, str]:
+    from .billing import start_trial
     name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
         name, slug, email, owner_name, address, phone)
     shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
@@ -131,6 +134,7 @@ def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, pass
         initial = profile if key == "profile" else value
         conn.execute("INSERT INTO shop_settings(shop_id, setting_key, value_json, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)",
                      (shop_id, key, json.dumps(initial, separators=(",", ":")), user_id, timestamp))
+    start_trial(conn, shop_id)
     log_action(conn, shop_id, None, "shop.created", "shop", shop_id)
     return shop_id, user_id
 

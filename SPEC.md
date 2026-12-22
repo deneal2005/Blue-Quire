@@ -84,7 +84,7 @@ Money is stored as integer paise. IDs, ticket references, and tokens are generat
 - Horizontal multi-instance service while SQLite is the active adapter; a PostgreSQL adapter is required before that deployment shape.
 - Automated malware scanning unless a scanner is present and configured.
 - SMS/WhatsApp/email delivery; in-app notifications are the initial channel.
-- Subscription billing and customer accounts; neither is required for a standard print order.
+- Automatic subscription charges and customer accounts; shops pay Blue Quire outside the app and an administrator records it.
 
 ## Open questions
 

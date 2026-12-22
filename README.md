@@ -135,11 +135,24 @@ Printer status/discovery reflect the OS spooler, not guaranteed physical output.
 
 ## Current deployment boundaries
 
-The product has no tested horizontally scalable PostgreSQL/database adapter, HA failover, independent marketplace settlement scheme, built-in malware detection or verified real-printer/payment deployment. More advanced pricing tiers, scanning, logo upload, business-hours rules, SMS/WhatsApp/email delivery, subscriptions and managed infrastructure integrations require actual implementation and validation rather than placeholder promises.
+The product has no tested horizontally scalable PostgreSQL/database adapter, HA failover, independent marketplace settlement scheme, built-in malware detection or verified real-printer/payment deployment. More advanced pricing tiers, scanning, logo upload, business-hours rules, SMS/WhatsApp/email delivery, automatic subscription charges and managed infrastructure integrations require actual implementation and validation rather than placeholder promises.
 
 A real launch requires an authorized legal/policy review, actual merchant configuration for any online payment, correct TLS and hosting, tested encrypted backups/restore, device/print validation, access controls and realistic load/abuse testing in the target environment.
 
 ### Platform-owner console (multi-shop)
 Run `python manage.py create-super-admin` on the server; enter credentials in the interactive prompt, not in source code. Sign in at `/platform` with that account. Shop staff continue to use `/admin?shop=YOUR-SHOP-SLUG`.
 
-The platform console shows network order volume and recorded INR shop collections (not Blue Quire subscription revenue), 14-day India-time trends, active/suspended shops, work-in-progress print jobs, payment exceptions, and agent heartbeat status. Shops with no paired agent are identified as manual/unpaired, not offline. Onboard a shop with its separate owner account; share the temporary password securely and ask the owner to change it. Shop suspension blocks new checkout, owner access and agent requests while preserving records. A platform administrator may deliberately open an individual shop for support; that action and shop status changes are audited. The network overview does not expose customer files, customer phone numbers or payment credentials. Platform billing, SSO/MFA, external uptime monitoring, automated onboarding emails and real payment/printer integrations remain deployment decisions, not simulated capabilities.
+The platform console opens on Blue Quire's own revenue: monthly recurring revenue, income received by month, paying and free-month shops, and a follow-up list of due payments, upgrade requests and shops near their limit. Shop collections are customer money and stay in a separate view. It also shows active/suspended shops, print queues, payment exceptions and agent heartbeat status. Shops with no paired agent are identified as manual/unpaired, not offline. Onboard a shop with its separate owner account; share the temporary password securely and ask the owner to change it. Shop suspension blocks new checkout, owner access and agent requests while preserving records. A platform administrator may deliberately open an individual shop for support; that action and shop status changes are audited. The network overview does not expose customer files, customer phone numbers or payment credentials. SSO/MFA, external uptime monitoring, automated onboarding emails and real payment/printer integrations remain deployment decisions, not simulated capabilities.
+
+### Plans and payments from shops
+
+Every new shop gets a free first month with Growth limits, then moves to Free unless it has paid for a plan. Each plan has a monthly order limit and a page limit, and whichever is reached first applies. A page is one printed side, copies included. Only paid orders count and cancelled orders do not. Owners are warned at 80%, and new customer orders pause at 110%; orders already placed are never blocked.
+
+| Plan | Price a month | Orders | Pages |
+|---|---|---|---|
+| Free | ₹0 | 50 | 2,500 |
+| Starter | ₹199 | 500 | 25,000 |
+| Growth | ₹499 | 1,500 | 75,000 |
+| Pro | ₹999 | 4,000 | 2,00,000 |
+
+These are starting values. Prices, limits, the extra pack (100 orders and 5,000 pages for ₹49) and the payment instructions shown to owners are edited under **Plans & payments** in the console, and `/pricing` always shows the saved values. Money is collected outside the app (UPI, bank or cash) and recorded by a platform administrator with **Record payment**; nothing is charged automatically and no GST invoice is produced. A wrong entry is voided, never deleted.

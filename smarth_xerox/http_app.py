@@ -21,6 +21,9 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import config
 from .accounts import (DEFAULT_SETTINGS, PERMISSION_NAMES, authenticate, membership, normalized_email, notify,
                       save_setting, shop_settings)
+from .billing import (BillingNotFound, accepting_orders, count_pages, owner_overview,
+                      record_payment, request_plan, shop_state, update_plan,
+                      update_rules, void_payment)
 from .db import atomic, connect, migrate, now_iso
 from .documents import add_document, document_path
 from .orders import (create_draft, create_order, draft_documents, find_draft,
@@ -364,7 +367,7 @@ class Application:
             "add_ons": general.get("enabled_add_ons", []),
             "add_on_prices_paise": {service: pricing.get(f"{service}_per_copy_paise", 0)
                                     for service in ("binding", "stapling") if service in general.get("enabled_add_ons", [])},
-            "available": profile.get("service_available", True),
+            "available": profile.get("service_available", True) and accepting_orders(conn, shop["id"]),
             "pricing_ready": ready, "cash_allowed": general.get("cash_allowed", False),
             "online_payment_available": config.online_checkout_allowed(shop["slug"]),
         }})
@@ -377,7 +380,8 @@ class Application:
         if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
             raise HttpError(400, "idempotency_required", "A valid upload session key is required.")
         with atomic(conn):
-            if not shop_settings(conn, shop["id"])["profile"].get("service_available", True):
+            if (not shop_settings(conn, shop["id"])["profile"].get("service_available", True)
+                    or not accepting_orders(conn, shop["id"])):
                 raise HttpError(409, "shop_unavailable", "The shop is not accepting new orders.")
             active = conn.execute(
                 "SELECT count(*) FROM drafts d WHERE d.shop_id = ? AND d.expires_at > ? "
@@ -910,6 +914,8 @@ class Application:
             "razorpay": bool(shop and config.online_checkout_allowed(shop["slug"])),
         }
         order["pricing_snapshot"] = json.loads(order.pop("pricing_snapshot_json"))
+        order["plan_usage"] = None if order["pricing_snapshot"].get("needs_review") else {
+            "pages": count_pages(order["pricing_snapshot"])}
         order.pop("tracking_token_hash", None)
         order.pop("request_hash", None)
         order.pop("idempotency_key", None)
@@ -986,7 +992,17 @@ class Application:
                 for key in ("today_revenue_paise", "today_refunds_paise", "today_net_collected_paise",
                             "unknown_paid_time_paise", "unknown_refund_time_paise", "pending_amount_paise"):
                     dashboard.pop(key, None)
+            if has_permission(user, member, "settings.manage"):
+                dashboard["plan_usage"] = shop_state(conn, shop["id"])
             return json_response(200, {"dashboard": dashboard})
+        if segments == ["billing"] and method == "GET":
+            _, shop, _ = self._admin_context(conn, headers, "settings.manage")
+            return json_response(200, owner_overview(conn, shop["id"]))
+        if segments == ["billing", "request"] and method == "POST":
+            user, shop, _ = self._admin_context(conn, headers, "settings.manage")
+            self._csrf(user, headers)
+            request_plan(conn, shop["id"], self._json(body).get("plan_id"), user["id"])
+            return json_response(200, owner_overview(conn, shop["id"]))
         if segments == ["orders"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "orders.view")
             return json_response(200, self._order_list(conn, shop["id"], query))
@@ -1574,6 +1590,19 @@ class Application:
                         {"Content-Disposition": "attachment; filename=shop-payments.csv", "Cache-Control": "private, no-store"})
 
     @staticmethod
+    def _platform_payments_csv(conn: sqlite3.Connection) -> Response:
+        output = io.StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(("Received on", "Shop", "Type", "Plan", "Months", "Extra orders", "Extra pages", "Amount (INR)", "Method", "Reference", "Period start (UTC)", "Period end (UTC)", "Voided at (UTC)", "Void reason"))
+        for row in conn.execute(
+                "SELECT p.received_on, s.name, p.kind, coalesce(p.plan_id,''), p.months, p.orders, p.pages, printf('%.2f', p.amount_paise / 100.0), p.method, p.reference, "
+                "p.period_start, p.period_end, p.voided_at, p.void_reason FROM platform_payments p JOIN shops s ON s.id = p.shop_id "
+                "ORDER BY p.received_on DESC, p.created_at DESC"):
+            writer.writerow(Application._csv_safe(value) for value in row)
+        return Response(200, output.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8",
+                        {"Content-Disposition": "attachment; filename=blue-quire-income.csv", "Cache-Control": "private, no-store"})
+
+    @staticmethod
     def _csv_safe(value):
         # Excel/LibreOffice execute formulas in CSV text cells even when quoted.
         # Prefix dangerous untrusted text with an apostrophe; preserve numeric cells.
@@ -1634,4 +1663,25 @@ class Application:
                 from .accounts import log_action
                 log_action(conn, segments[1], user["id"], "platform.support_access", "shop", segments[1])
             return json_response(200, {"slug": shop["slug"]})
+        if segments == ["payments.csv"] and method == "GET":
+            return self._platform_payments_csv(conn)
+        try:
+            if len(segments) == 3 and segments[0] == "shops" and segments[2] == "payments" and method == "POST":
+                self._csrf(user, headers)
+                payment = record_payment(conn, segments[1], self._json(body), user["id"])
+                return json_response(201, {"payment": {key: payment[key] for key in ("id", "period_start", "period_end")}})
+            if len(segments) == 3 and segments[0] == "payments" and segments[2] == "void" and method == "POST":
+                self._csrf(user, headers)
+                void_payment(conn, segments[1], self._json(body).get("reason", ""), user["id"])
+                return json_response(200, {"voided": True})
+            if len(segments) == 2 and segments[0] == "plans" and method == "PATCH":
+                self._csrf(user, headers)
+                update_plan(conn, segments[1], self._json(body), user["id"])
+                return json_response(200, {"updated": True})
+            if segments == ["billing-rules"] and method == "PATCH":
+                self._csrf(user, headers)
+                update_rules(conn, self._json(body), user["id"])
+                return json_response(200, {"updated": True})
+        except BillingNotFound as error:
+            raise HttpError(404, "not_found", str(error)) from error
         raise HttpError(404, "not_found", "This platform administrator route was not found.")

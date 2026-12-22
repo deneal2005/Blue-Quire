@@ -10,6 +10,7 @@ import uuid
 
 from . import config
 from .accounts import log_action, notify, shop_settings
+from .billing import record_order_usage
 from .db import atomic, atomic_operation, now_iso
 from .printing import create_print_jobs
 from .pricing import selected_page_count
@@ -206,6 +207,7 @@ def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id
         return "paid_cancelled"
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (now_iso(), payment["shop_id"], payment["order_id"]))
+    record_order_usage(conn, payment["shop_id"], payment["order_id"])
     notify(conn, payment["shop_id"], "owner", "Payment received", "A print order has been paid and is ready for review.", payment["order_id"])
     _queue_automatic_if_allowed(conn, payment["shop_id"], payment["order_id"])
     return "paid"
@@ -440,6 +442,7 @@ def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, act
         raise ValueError("The counter payment record is missing or does not match the order total.")
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (timestamp, shop_id, order_id))
+    record_order_usage(conn, shop_id, order_id)
     log_action(conn, shop_id, actor_id, "payment.counter_received", "order", order_id)
     notify(conn, shop_id, "owner", "Counter payment recorded", f"{order['ticket']} is now paid.", order_id)
     _queue_automatic_if_allowed(conn, shop_id, order_id)

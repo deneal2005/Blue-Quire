@@ -37,7 +37,7 @@
 | Uploaded files | Format/size/dimension checks, private storage, limits, stripped worker env, retention | Separate least-privilege renderer/scanner with no network or secrets, customer-file malware scanning and OS spooler safety. Do not accept arbitrary public files until this is verified. |
 | Hosting | Docker non-root, read-only root filesystem, loopback service, health endpoint, bounded workers | Real TLS reverse proxy, firewall/WAF/rate controls, secrets management, disk and operational monitoring, log access, backup drills and exact-image vulnerability scan |
 | Privacy and policies | Draft trust centre and production startup checks | Actual entity, support and grievance contacts, separately reviewed approved policy HTML, data retention/rights process and legal review |
-| SaaS billing | Not configured; shop collections are not platform revenue | Choose subscription/commission, billing provider, invoicing, tax/settlement and entitlement lifecycle before charging shops |
+| SaaS billing | Plans, order and page limits, free first month, and administrator-recorded shop payments with a voidable ledger. Shop collections are kept separate from platform revenue | GST treatment and invoicing, refund terms, and a payment provider if charges should become automatic |
 | Scale / HA | Single-process SQLite, app-enforced tenant isolation, private filesystem | Managed relational DB and object storage migration, distributed rate limits, job workers, load tests and disaster recovery before horizontal scale. Not compatible with direct DATABASE_URL substitution. |
 
 ## Connect infrastructure in this order
