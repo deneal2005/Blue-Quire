@@ -36,6 +36,22 @@ const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../static/manifes
 assert.equal(manifest.short_name,'Blue Quire');
 assert.equal(manifest.icons[0].src,'/static/icon.svg');
 assert.doesNotMatch(app, /Copera|Smart Xerox/);
+// Blue Quire's brand colors must preserve readable action and status contrast.
+const css=fs.readFileSync(path.join(__dirname,'../static/styles.css'),'utf8');
+const token=name=>css.match(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`,'i'))[1];
+function relativeLuminance(hex) {
+  const channels=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255)
+    .map(c=>c<=.04045 ? c/12.92 : ((c+.055)/1.055)**2.4);
+  return .2126*channels[0]+.7152*channels[1]+.0722*channels[2];
+}
+const contrast=(fg,bg)=>{
+ const a=relativeLuminance(fg),b=relativeLuminance(bg);return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+};
+for(const [fg,bg] of [['ink','paper'],['muted','surface'],['surface','accent'],['sidebar-text','ink'],['success','success-soft'],['warning','warning-soft'],['danger','danger-soft']])
+ assert(contrast(token(fg),token(bg))>=4.5,`palette contrast: ${fg}/${bg}`);
+assert(contrast(token('focus'),token('surface'))>=3);
+assert(contrast(token('line-strong'),token('surface'))>=3);
+
 
 
 assert.equal(evaluate("esc(" + JSON.stringify('<script>"&') + ")"), "&lt;script&gt;&quot;&amp;");

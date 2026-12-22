@@ -124,30 +124,30 @@ function brandMark() {
 
 function printerArt() {
   return `<svg class="printer-art" aria-hidden="true" viewBox="0 0 420 260" fill="none">
-    <circle cx="263" cy="126" r="116" fill="#225c4f"/>
-    <circle cx="263" cy="126" r="95" stroke="#62ae96" stroke-opacity=".5" stroke-width="1" stroke-dasharray="3 6"/>
+    <circle cx="263" cy="126" r="116" fill="#244b79"/>
+    <circle cx="263" cy="126" r="95" stroke="#79a9e2" stroke-opacity=".5" stroke-width="1" stroke-dasharray="3 6"/>
     <g class="hero-sheet" transform="rotate(-9 211 85)">
-      <rect x="157" y="16" width="107" height="132" rx="8" fill="#092f27" opacity=".3" transform="translate(6 8)"/>
+      <rect x="157" y="16" width="107" height="132" rx="8" fill="#102946" opacity=".3" transform="translate(6 8)"/>
       <path d="M159 20h78l27 28v99H159a9 9 0 0 1-9-9V29a9 9 0 0 1 9-9Z" fill="#fff"/>
-      <path d="M237 20v19a9 9 0 0 0 9 9h18" fill="#d7efe6"/>
-      <path d="M173 57h59M173 69h75M173 81h52" stroke="#8db9a8" stroke-width="5" stroke-linecap="round"/>
-      <rect x="173" y="95" width="29" height="23" rx="4" fill="#9ee5c9"/>
-      <path d="M211 103h30m-30 9h20" stroke="#639583" stroke-width="3" stroke-linecap="round"/>
+      <path d="M237 20v19a9 9 0 0 0 9 9h18" fill="#d9e9ff"/>
+      <path d="M173 57h59M173 69h75M173 81h52" stroke="#a4beda" stroke-width="5" stroke-linecap="round"/>
+      <rect x="173" y="95" width="29" height="23" rx="4" fill="#a5c7f5"/>
+      <path d="M211 103h30m-30 9h20" stroke="#789ac4" stroke-width="3" stroke-linecap="round"/>
     </g>
     <g class="hero-device">
-      <rect x="119" y="98" width="218" height="105" rx="17" fill="#082e26" opacity=".35" transform="translate(3 8)"/>
-      <rect x="121" y="96" width="214" height="104" rx="17" fill="#d9e9e3"/>
-      <rect x="127" y="102" width="202" height="40" rx="11" fill="#f4f7f5"/>
-      <path d="M145 126h28" stroke="#719d8e" stroke-width="5" stroke-linecap="round"/>
+      <rect x="119" y="98" width="218" height="105" rx="17" fill="#102946" opacity=".35" transform="translate(3 8)"/>
+      <rect x="121" y="96" width="214" height="104" rx="17" fill="#d9e6f7"/>
+      <rect x="127" y="102" width="202" height="40" rx="11" fill="#f4f7fb"/>
+      <path d="M145 126h28" stroke="#8eaed1" stroke-width="5" stroke-linecap="round"/>
       <circle cx="310" cy="121" r="5" fill="#087f6b"/>
-      <path d="M142 151h172v19H142z" fill="#143d35"/>
+      <path d="M142 151h172v19H142z" fill="#173550"/>
       <path d="M164 158h129v78a9 9 0 0 1-9 9H155a7 7 0 0 1-7-8l16-79Z" fill="#fff"/>
-      <path d="M174 177h86m-88 12h67m-69 12h85m-87 12h43" stroke="#a2c6b7" stroke-width="4" stroke-linecap="round"/>
+      <path d="M174 177h86m-88 12h67m-69 12h85m-87 12h43" stroke="#b3c8e3" stroke-width="4" stroke-linecap="round"/>
       <rect x="253" y="211" width="25" height="20" rx="3" fill="#d7f5e8"/>
       <path d="m259 221 5 5 9-10" stroke="#087f6b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
-    <g transform="translate(315 38) rotate(9)"><rect width="68" height="68" rx="13" fill="#a5eaca"/><path d="M16 16h14v14H16zm22 0h14v14H38zM16 38h14v14H16zM39 39h6v6h-6zm10 8h4v6h-4zm-11 4h7" stroke="#143d35" stroke-width="4" stroke-linecap="round"/></g>
-    <g opacity=".85" stroke="#9ee5c9" stroke-width="2" stroke-linecap="round"><path d="M98 41v14m-7-7h14M373 131v12m-6-6h12"/><path d="M82 177c1 6 5 10 11 11-6 1-10 5-11 11-1-6-5-10-11-11 6-1 10-5 11-11Z" fill="#9ee5c9" stroke="none"/></g>
+    <g transform="translate(315 38) rotate(9)"><rect width="68" height="68" rx="13" fill="#a9ceff"/><path d="M16 16h14v14H16zm22 0h14v14H38zM16 38h14v14H16zM39 39h6v6h-6zm10 8h4v6h-4zm-11 4h7" stroke="#173550" stroke-width="4" stroke-linecap="round"/></g>
+    <g opacity=".85" stroke="#a5c7f5" stroke-width="2" stroke-linecap="round"><path d="M98 41v14m-7-7h14M373 131v12m-6-6h12"/><path d="M82 177c1 6 5 10 11 11-6 1-10 5-11 11-1-6-5-10-11-11 6-1 10-5 11-11Z" fill="#a5c7f5" stroke="none"/></g>
   </svg>`;
 }
 
@@ -852,7 +852,7 @@ async function launchRazorpay(order) {
       },
       modal: { ondismiss: () => { void settle("Checkout was closed. Check your ticket for the current payment status."); } },
       prefill: { name: state.checkout.name || "", contact: state.checkout.phone || "" },
-      theme: { color: "#143d35" },
+      theme: { color: "#173550" },
     });
     checkout.on("payment.failed", () => { toast("Payment did not complete. Follow the checkout instructions or close it to check your ticket.", "error"); });
     checkout.open();
