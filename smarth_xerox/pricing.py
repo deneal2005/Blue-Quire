@@ -70,7 +70,7 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
             raise ValueError("This document has an unsupported additional service.")
         n = settings.get("pages_per_sheet", 1)
         if type(n) is not int or n not in (1, 2, 4):
-            raise ValueError("Choose 1, 2 or 4 pages per side.")
+            raise ValueError("Choose 1, 2 or 4 pages per sheet.")
         if pages is None:
             needs_review = True
             line_items.append({"document_id": doc.get("id"), "name": doc.get("original_name", "Document"),

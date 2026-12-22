@@ -41,13 +41,26 @@ def page_numbers(selection, total):
 
 
 def landscape(settings):
-    return settings.get('orientation') == 'landscape' or (settings.get('orientation', 'auto') == 'auto' and settings.get('pages_per_sheet', 1) > 1)
+    # Two upright pages fit best on a sideways sheet. One or four fit best upright.
+    return settings.get('orientation') == 'landscape' or (settings.get('orientation', 'auto') == 'auto' and settings.get('pages_per_sheet', 1) == 2)
+
+
+def sheet_places(settings):
+    """The sheet's size, then the left, top, width and height of each page place on it, in points."""
+    w, h = PAPERS[settings.get('paper_size', 'A4').upper()]
+    if landscape(settings):
+        w, h = h, w
+    n = settings.get('pages_per_sheet', 1)
+    cols, rows = (1, 1) if n == 1 else (2, n // 2)
+    margin, gap = settings.get('margin_mm', 6) * 72 / 25.4, settings.get('gap_mm', 4) * 72 / 25.4
+    cw, ch = (w - 2 * margin - (cols - 1) * gap) / cols, (h - 2 * margin - (rows - 1) * gap) / rows
+    return w, h, [(margin + (slot % cols) * (cw + gap), margin + (slot // cols) * (ch + gap), cw, ch) for slot in range(n)]
 
 
 def side_count(pages, settings):
     n = settings.get("pages_per_sheet", 1)
     if type(n) is not int or n not in (1, 2, 4):
-        raise ValueError("Choose 1, 2 or 4 pages per side.")
+        raise ValueError("Choose 1, 2 or 4 pages per sheet.")
     return (pages + n - 1) // n
 
 
@@ -87,18 +100,13 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
         indices = page_numbers(settings.get('page_selection', 'all'), len(reader.pages))
         if not indices:
             raise ValueError('Select at least one page.')
-        w, h = PAPERS[settings.get('paper_size', 'A4').upper()]
-        if landscape(settings):
-            w, h = h, w
+        w, h, places = sheet_places(settings)
         n = settings.get('pages_per_sheet', 1)
         total = side_count(len(indices), settings)
         if preview_side is not None:
             if not 1 <= preview_side <= total:
                 raise ValueError('Preview side is outside this document.')
             indices = indices[(preview_side - 1) * n:preview_side * n]
-        cols, rows = (1, 1) if n == 1 else (2, n // 2)
-        margin, gap = settings.get('margin_mm', 6) * 72 / 25.4, settings.get('gap_mm', 4) * 72 / 25.4
-        cw, ch = (w - 2 * margin - (cols - 1) * gap) / cols, (h - 2 * margin - (rows - 1) * gap) / rows
         writer = PdfWriter()
         for offset in range(0, len(indices), n):
             sheet = writer.add_blank_page(w, h)
@@ -112,9 +120,10 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
                 box = page.cropbox
                 if not all(math.isfinite(float(v)) and 0 < float(v) <= 200000 for v in (box.width, box.height)):
                     raise ValueError('Invalid PDF page dimensions.')
+                left, top, cw, ch = places[slot]
                 scale = min(cw / float(box.width), ch / float(box.height))
-                x = margin + (slot % cols) * (cw + gap) + (cw - float(box.width) * scale) / 2
-                y = h - margin - (slot // cols + 1) * ch - (slot // cols) * gap + (ch - float(box.height) * scale) / 2
+                x = left + (cw - float(box.width) * scale) / 2
+                y = h - top - ch + (ch - float(box.height) * scale) / 2
                 transform = Transformation().translate(-float(box.left), -float(box.bottom)).scale(scale).translate(x, y)
                 sheet.merge_transformed_page(page, transform)
         if preview_side is None and artifact_page_count(total, settings) > total:
@@ -145,6 +154,31 @@ def preview_png(pdf, page):
             return target.with_suffix('.png').read_bytes()
         except Exception as error:
             raise ValueError('Preview could not be rendered. Please retry.') from error
+
+
+def mark_empty_places(png, settings, used):
+    """Outline unused places in the preview, so a short file does not look broken. Never printed."""
+    from PIL import Image, ImageDraw, ImageFont
+    w, _, places = sheet_places(settings)
+    if used >= len(places):
+        return png
+    image = Image.open(io.BytesIO(png)).convert('RGB')
+    draw, zoom = ImageDraw.Draw(image), image.width / w
+    dash, line, color = round(9 * zoom), max(1, round(zoom)), '#8a9bb0'
+    font = ImageFont.load_default(round(32 * zoom))
+    for place in places[used:]:
+        x, y, cw, ch = (round(value * zoom) for value in place)
+        for start in range(x, x + cw, dash * 2):
+            for edge in (y, y + ch):
+                draw.line((start, edge, min(start + dash, x + cw), edge), fill=color, width=line)
+        for start in range(y, y + ch, dash * 2):
+            for edge in (x, x + cw):
+                draw.line((edge, start, edge, min(start + dash, y + ch)), fill=color, width=line)
+        draw.text((x + cw / 2, y + ch / 2), 'Empty', fill=color, font=font, anchor='mm')
+    output = io.BytesIO()
+    image.save(output, format='PNG')
+    return output.getvalue()
+
 
 # Each request runs in a fresh bounded process, sharing no application secrets
 # in its environment. This is resource isolation, not a complete malware sandbox.
@@ -198,6 +232,9 @@ if __name__ == '__main__':
     path, root = Path(sys.argv[1]), Path(sys.argv[2])
     pdf, count = imposed_pdf(path, payload['settings'], payload['preview_side'], payload['expected_pages'])
     if payload['preview_side'] is not None:
-        pdf = preview_png(pdf, 1)
+        shown = payload['settings']
+        n = shown.get('pages_per_sheet', 1)
+        selected = len(page_numbers(shown.get('page_selection', 'all'), payload['expected_pages']))
+        pdf = mark_empty_places(preview_png(pdf, 1), shown, min(n, selected - (payload['preview_side'] - 1) * n))
     (root / 'result').write_bytes(pdf)
     (root / 'count').write_text(str(count))

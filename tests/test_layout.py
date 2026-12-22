@@ -31,7 +31,7 @@ class LayoutTests(unittest.TestCase):
                             self.assertEqual(sides, math.ceil(selected/n))
                             self.assertEqual(' '.join(p.extract_text() for p in reader.pages).split(), [f'Page{i+1}' for i in range(selected)])
                             first = reader.pages[0]
-                            self.assertEqual(float(first.mediabox.width) > float(first.mediabox.height), orientation == 'landscape' or (orientation == 'auto' and n > 1))
+                            self.assertEqual(float(first.mediabox.width) > float(first.mediabox.height), orientation == 'landscape' or (orientation == 'auto' and n == 2))
                             for duplex in ('single', 'double'):
                                 settings.update(sides=duplex, copies=3)
                                 rates = {'A4': {'color_simplex_per_side': 1000, 'color_duplex_per_sheet': 1500}}
@@ -99,6 +99,23 @@ class LayoutTests(unittest.TestCase):
             center = Image.open(io.BytesIO(gray)).convert("RGB").getpixel((result.width//2,result.height//2))
             self.assertTrue(max(center) - min(center) <= 2, center)
             self.assertTrue(0 < center[0] < 255, center)
+
+    def test_preview_marks_empty_places_but_the_print_file_does_not(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "one.pdf"
+            writer = PdfWriter(); writer.add_blank_page(595, 842); writer.write(source)
+            settings = dict(pages_per_sheet=4, orientation="auto", color="color", paper_size="A4", page_selection="all")
+            image = Image.open(io.BytesIO(render_document(source, settings, 1, 1)[0])).convert("L")
+            self.assertGreater(image.height, image.width)
+            half_w, half_h = image.width // 2, image.height // 2
+            quarters = [image.crop((x, y, x + half_w, y + half_h)).getextrema()[0] for y in (0, half_h) for x in (0, half_w)]
+            self.assertEqual(quarters[0], 255)
+            self.assertTrue(all(darkest < 200 for darkest in quarters[1:]), quarters)
+            printed = Image.open(io.BytesIO(preview_png(render_document(source, settings, 1)[0], 1))).convert("L")
+            self.assertEqual(printed.getextrema(), (255, 255))
+            settings["pages_per_sheet"] = 1
+            self.assertEqual(Image.open(io.BytesIO(render_document(source, settings, 1, 1)[0])).convert("L").getextrema(), (255, 255))
 
     def test_invalid_settings(self):
         for settings in ({'pages_per_sheet': True}, {'pages_per_sheet': 3}, {'margin_mm': -1}, {'gap_mm': float('nan')}, {'orientation': 'sideways'}):

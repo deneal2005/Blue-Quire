@@ -20,7 +20,7 @@ This repository supports a controlled, single-instance self-hosted pilot. It doe
 - Customers can cancel an unpaid order from their private tracking page.
 - Shop-scoped owner/staff accounts, permission checks, platform administration, audit and notifications, dashboards and CSV reporting.
 - Document lifecycle cleanup, including expired drafts, eligible old finished-order files, and configured abandoned unpaid-order expiration subject to eligibility checks. Business records are retained.
-- Print layout controls (one, two, or four PDF pages per side), live grayscale/color preview, sheet-based quotes and a shared composed print PDF for new orders.
+- Print layout controls (one, two, or four PDF pages per sheet), live grayscale/color preview, sheet-based quotes and a shared composed print PDF for new orders.
 - Public legal-information pages, restrictive production configuration requirements, non-root container, persistent private data volume, isolated CI verification and coordinated backup/restore operations.
 
 ## Local development

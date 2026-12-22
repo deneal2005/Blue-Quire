@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from smarth_xerox.accounts import DEFAULT_SETTINGS, save_setting, setup_shop, shop_settings
 from smarth_xerox.db import connect, migrate
+from smarth_xerox.layout import landscape
 from smarth_xerox.documents import add_document
 from smarth_xerox.orders import create_draft, create_order, find_draft
 from smarth_xerox.printing import (agent_document, claim_next_job, create_pairing_code,
@@ -71,7 +72,8 @@ class AgentWorkflowTests(unittest.TestCase):
         self.assertEqual(claimed["settings"]["pages_per_sheet"], 1)
         self.assertEqual(claimed["settings"]["copies"], 2)
         self.assertEqual(claimed["settings"]["sides"], "double")
-        self.assertEqual(claimed["settings"]["orientation"], "landscape")
+        self.assertEqual(claimed["settings"]["orientation"], "portrait")  # Four upright pages fill an upright sheet.
+        self.assertTrue(landscape({"orientation": "auto", "pages_per_sheet": 2}))
         self.assertEqual(claimed["page_count"], 4)
         self.assertEqual(claimed["mime_type"], "application/pdf")
 
