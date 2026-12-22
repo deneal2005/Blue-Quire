@@ -34,7 +34,7 @@ from .printing import (agent_document, authenticate_agent, claim_next_job, creat
                        create_print_jobs, list_agents, manual_job_state, owner_confirm_printed,
                        pair_agent, report_job, resolve_unknown_submission, update_heartbeat, update_queue_job)
 from .qrcode import svg as make_qr_svg
-from .security import (RateLimiter, SESSION_TTL_HOURS, csrf_valid, digest, has_permission,
+from .security import (RateLimiter, SharedRateLimiter, SESSION_TTL_HOURS, csrf_valid, digest, has_permission,
                        issue_session, password_hash, safe_equal, session_user, verify_password)
 from .signin import (approve_shop, check_sign_up, clear_two_step, create_reset_link, enable_two_step, finish_reset,
                      reset_user, sign_up, start_two_step, use_second_step)
@@ -100,7 +100,7 @@ def multipart_files(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
 class Application:
     def __init__(self):
         migrate()
-        self.rate_limiter = RateLimiter()
+        self.rate_limiter = SharedRateLimiter(connect) if config.DATABASE_URL else RateLimiter()
         # Scrypt is intentionally memory/CPU intensive. Cap parallel sign-ins.
         self.auth_slots = threading.BoundedSemaphore(4)
 
@@ -119,7 +119,7 @@ class Application:
             self._check_abuse(method, path, remote_ip)
             if path.startswith("/api/"):
                 conn = connect()
-                return self._api(conn, method, path, query, headers, body, remote_ip)
+                return self._ranged(headers, self._api(conn, method, path, query, headers, body, remote_ip))
             return json_response(404, {"error": {"code": "not_found", "message": "This route was not found."}})
         except HttpError as error:
             return json_response(error.status, {"error": {"code": error.code, "message": error.message}}, error.headers)
@@ -154,7 +154,7 @@ class Application:
         host_origin = config.origin_tuple(f"{actual[0]}://{headers.get('Host', '')}") if actual else None
         if (actual is None or host_origin != actual
                 or (configured is not None and actual[0] != configured[0])
-                or (config.ENV.lower() == "production" and actual != configured)):
+                or (config.is_public() and actual != configured)):
             raise HttpError(403, "cross_origin", "Cross-origin requests are not accepted.")
 
     def _limit(self, limits, code="rate_limited", message="Too many requests. Wait and try again.") -> None:
@@ -171,6 +171,8 @@ class Application:
             action = segments[4] if len(segments) >= 5 and segments[2] == "shops" else ""
             if method == "POST" and action == "drafts":
                 self._limit([("draft-creation", remote_ip, 50, 600)])
+            elif method == "POST" and segments[5:] == ["parts"]:
+                self._limit([("upload-part", remote_ip, 600, 300)])
             elif method == "POST" and action == "documents":
                 self._limit([("upload", remote_ip, 100, 300)])
             elif method == "POST" and action == "orders":
@@ -252,7 +254,59 @@ class Application:
                 or not safe_equal(submitted or "", self._cookie(headers, "smx_csrf") or "")):
             raise HttpError(403, "csrf_failed", "Refresh the dashboard and try again.")
 
+    def _incoming_files(self, conn, draft: dict, headers, body: bytes) -> list[tuple[str, bytes]]:
+        """Files from a form, or one large file whose pieces have already arrived."""
+        if headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
+            return multipart_files(headers.get("Content-Type", ""), body)
+        payload = self._json(body)
+        upload, name, parts = payload.get("upload_id"), payload.get("name"), payload.get("parts")
+        if not isinstance(upload, str) or not isinstance(name, str) or not isinstance(parts, int):
+            raise HttpError(400, "invalid_upload", "This upload is incomplete. Try again.")
+        rows = conn.execute("SELECT part, content FROM upload_parts WHERE draft_id = ? AND upload_id = ? ORDER BY part",
+                            (draft["id"], upload)).fetchall()
+        if not rows or [row["part"] for row in rows] != list(range(parts)):
+            raise HttpError(409, "upload_incomplete", "Part of this file did not arrive. Try again.")
+        conn.execute("DELETE FROM upload_parts WHERE draft_id = ?", (draft["id"],))
+        return [(name, b"".join(bytes(row["content"]) for row in rows))]
+
+    def _upload_part(self, conn, slug: str, headers, body: bytes, query) -> Response:
+        shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
+        draft = find_draft(conn, shop["id"], headers.get("X-Order-Draft", "")) if shop else None
+        if not draft:
+            raise HttpError(401, "draft_expired", "This upload session has expired. Start a new order.")
+        upload, part = query.get("upload", [""])[0], query.get("part", [""])[0]
+        if not re.fullmatch(r"[a-f0-9-]{36}", upload) or not re.fullmatch(r"[0-9]{1,2}", part) or not body:
+            raise HttpError(400, "invalid_upload", "This upload is incomplete. Try again.")
+        limit = min(shop_settings(conn, shop["id"])["general"]["max_file_bytes"], 30 * 1024 ** 2)
+        with atomic(conn):
+            # One file at a time in each draft, so abandoned pieces cannot pile up.
+            conn.execute("DELETE FROM upload_parts WHERE draft_id = ? AND (upload_id != ? OR part = ?)", (draft["id"], upload, int(part)))
+            held = conn.execute("SELECT coalesce(sum(length(content)), 0) FROM upload_parts WHERE draft_id = ?", (draft["id"],)).fetchone()[0]
+            if held + len(body) > limit:
+                raise HttpError(413, "file_too_large", "This file is larger than the shop's upload limit.")
+            conn.execute("INSERT INTO upload_parts(draft_id, upload_id, part, content) VALUES (?, ?, ?, ?)", (draft["id"], upload, int(part), body))
+        return json_response(201, {"received": int(part)})
+
+    @staticmethod
+    def _ranged(headers, response: Response) -> Response:
+        """Serve one piece of a file, for hosts that limit the size of a response."""
+        wanted = re.fullmatch(r"bytes=([0-9]{1,10})-([0-9]{1,10})", headers.get("Range", "") or "")
+        if response.status != 200 or response.headers.get("Accept-Ranges") != "bytes" or not wanted:
+            return response
+        total, start, end = len(response.body), int(wanted[1]), int(wanted[2])
+        if start >= total or end < start:
+            return json_response(416, {"error": {"code": "invalid_range", "message": "That part of the file does not exist."}})
+        piece = response.body[start:end + 1]
+        return Response(206, piece, response.content_type,
+                        {**response.headers, "Content-Range": f"bytes {start}-{start + len(piece) - 1}/{total}"})
+
     def _api(self, conn, method, path, query, headers, body, remote_ip) -> Response:
+        if path == "/api/maintenance" and method == "GET":
+            # Safe for anyone to call: it only removes files that are already due, once a day.
+            if not self.rate_limiter.reserve([("maintenance", "daily", 1, 20 * 3600)]):
+                from .retention import cleanup_expired
+                cleanup_expired(conn)
+            return json_response(200, {"status": "ok"})
         segments = [part for part in path.strip("/").split("/") if part]
         if segments == ["api", "health"] and method == "GET":
             return json_response(200, {"status": "ok", "configured": bool(conn.execute("SELECT 1 FROM shops LIMIT 1").fetchone())})
@@ -306,6 +360,8 @@ class Application:
             if action == "orders" and method == "POST":
                 return self._create_order(conn, slug, headers, body)
         if len(segments) == 6 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents":
+            if segments[5] == "parts" and method == "POST":
+                return self._upload_part(conn, segments[3], headers, body, query)
             if segments[5] and method == "DELETE":
                 return self._delete_document(conn, segments[3], segments[5], headers)
         if len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "documents":
@@ -358,7 +414,7 @@ class Application:
         settings = shop_settings(conn, shop["id"])
         general, pricing, profile = settings["general"], settings["pricing"], settings["profile"]
         formats = general.get("formats", [])
-        if config.ENV.lower() == "production":
+        if config.is_public():
             formats = [item for item in formats if item in ("pdf", "jpg", "jpeg", "png")]
         enabled_sizes = general.get("enabled_paper_sizes", [])
         return json_response(200, {"shop": {
@@ -369,7 +425,7 @@ class Application:
             "add_on_prices_paise": {service: pricing.get(f"{service}_per_copy_paise", 0)
                                     for service in ("binding", "stapling") if service in general.get("enabled_add_ons", [])},
             "available": profile.get("service_available", True) and accepting_orders(conn, shop["id"]),
-            "approved": bool(shop["approved_at"]),
+            "approved": bool(shop["approved_at"]), "trial": config.ENV.lower() == "trial",
             "pricing_ready": self._pricing_ready(settings), "cash_allowed": general.get("cash_allowed", False),
             "upi_available": bool(general.get("upi_id")),
             "online_payment_available": config.online_checkout_allowed(shop["slug"]),
@@ -417,7 +473,7 @@ class Application:
             settings = shop_settings(conn, shop["id"])
             if not settings["profile"].get("service_available", True):
                 raise HttpError(409, "shop_unavailable", "The shop is not accepting new uploads.")
-            incoming = multipart_files(headers.get("Content-Type", ""), body)
+            incoming = self._incoming_files(conn, draft, headers, body)
             existing_count = conn.execute("SELECT count(*) FROM documents WHERE shop_id = ? AND draft_id = ?",
                                           (shop["id"], draft["id"])).fetchone()[0]
             if existing_count + len(incoming) > settings["general"].get("max_files", 10):
@@ -489,7 +545,7 @@ class Application:
                                    (shop["id"], draft["id"], document_id)).fetchone()
                 if not old:
                     raise HttpError(404, "document_not_found", "Document not found in this upload session.")
-                files = multipart_files(headers.get("Content-Type", ""), body)
+                files = self._incoming_files(conn, draft, headers, body)
                 if len(files) != 1:
                     raise ValueError("Choose exactly one replacement file.")
                 try:
@@ -519,7 +575,18 @@ class Application:
     @staticmethod
     def _prepared_document(path, doc):
         from .layout import render_document
-        content, _ = render_document(path, json.loads(doc["settings_json"]), doc["page_count"])
+        ready = None
+        if config.DATABASE_URL:
+            # Pieces of one download must come from the same rendering. The copy has
+            # no document record, so the daily cleanup removes it.
+            from .documents import DatabaseFile
+            ready = DatabaseFile(path.shop_id, digest(f"{path.name}:{doc['settings_json']}")[:32] + ".pdf")
+        if ready is not None and ready.is_file():
+            content = ready.read_bytes()
+        else:
+            content, _ = render_document(path, json.loads(doc["settings_json"]), doc["page_count"])
+            if ready is not None and len(content) > config.TRANSFER_CHUNK_BYTES:
+                ready.write_bytes(content)
         return Application._document_response(content, {"mime_type": "application/pdf",
                       "original_name": Path(doc["original_name"]).stem + "-print.pdf"})
 
@@ -939,6 +1006,7 @@ class Application:
         # explicitly present a Blob preview. Never emit unescaped file names in headers.
         filename = quote(str(document["original_name"])[:120], safe="")
         return Response(200, content, mime, {
+            "Accept-Ranges": "bytes",
             "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
             "Cache-Control": "private, no-store",
             "Cross-Origin-Resource-Policy": "same-origin",
@@ -1121,6 +1189,8 @@ class Application:
                 response = self._document_response(content, doc)
             # Log successful document access without file names, data or tokens.
             from .accounts import log_action
+            if headers.get("Range", "").startswith("bytes=") and not headers["Range"].startswith("bytes=0-"):
+                return response  # Another piece of a download that is already logged.
             with atomic(conn):
                 log_action(conn, shop["id"], user["id"], "document.accessed", "document", doc["id"],
                            {"representation": segments[4]})
@@ -1226,7 +1296,7 @@ class Application:
                     "pricing": settings["pricing"],
                     "general": {k: settings["general"][k] for k in ("enabled_paper_sizes", "enabled_add_ons")},
                 }, "shop": {"slug": shop["slug"], "name": shop["name"], "status": shop["status"]}})
-            if config.ENV.lower() == "production":
+            if config.is_public():
                 settings["general"]["formats"] = [item for item in settings["general"]["formats"]
                                                    if item in ("pdf", "jpg", "jpeg", "png")]
             return json_response(200, {"settings": {**settings, "profile": {**settings["profile"], "name": shop["name"]}},
@@ -1473,7 +1543,7 @@ class Application:
                     or set(formats) - allowed_formats):
                 raise HttpError(400, "invalid_general", "Choose supported upload formats.")
             if set(formats) & {"doc", "docx"}:
-                if config.ENV.lower() == "production":
+                if config.is_public():
                     if "formats" in incoming:
                         raise HttpError(422, "conversion_unavailable", "Word uploads are disabled in production until isolated conversion is available.")
                     formats = [item for item in formats if item not in ("doc", "docx")]

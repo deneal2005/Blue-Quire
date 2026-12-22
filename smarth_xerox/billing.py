@@ -258,7 +258,7 @@ def record_payment(conn, shop_id: str, payload: dict, actor_id: str) -> dict:
            "idempotency_key": key, "recorded_by": actor_id, "created_at": now_iso()}
     conn.execute(f"INSERT INTO platform_payments({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
     conn.execute("UPDATE shop_billing SET requested_plan_id = NULL, requested_at = NULL WHERE shop_id = ? "
-                 "AND (requested_plan_id = 'extra') = ?", (shop_id, kind == "extra"))
+                 f"AND requested_plan_id {'=' if kind == 'extra' else '!='} 'extra'", (shop_id,))
     log_action(conn, shop_id, actor_id, "billing.payment_recorded", "platform_payment", row["id"],
                {"amount_paise": amount, "kind": kind, "plan_id": plan_id})
     notify(conn, shop_id, "owner", "Plan updated" if kind == "plan" else "Extra orders added",

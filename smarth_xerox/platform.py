@@ -70,9 +70,9 @@ def analytics(conn):
     start = datetime.combine(first, datetime.min.time(), IST).astimezone(timezone.utc).isoformat()
     end = datetime.combine(today+timedelta(days=1), datetime.min.time(), IST).astimezone(timezone.utc).isoformat()
     counts = {row["day"]:row["n"] for row in conn.execute(
-        "SELECT date(created_at,'+5 hours','+30 minutes') day,count(*) n FROM orders WHERE created_at>=? AND created_at<? GROUP BY day",(start,end))}
+        "SELECT date(created_at,'+5 hours','+30 minutes') AS day,count(*) n FROM orders WHERE created_at>=? AND created_at<? GROUP BY day",(start,end))}
     collected = {row["day"]:row["paise"] for row in conn.execute(
-        "SELECT date(paid_at,'+5 hours','+30 minutes') day,sum(amount_paise) paise FROM payments WHERE status IN ('paid','captured') AND paid_at>=? AND paid_at<? GROUP BY day",(start,end))}
+        "SELECT date(paid_at,'+5 hours','+30 minutes') AS day,sum(amount_paise) paise FROM payments WHERE status IN ('paid','captured') AND paid_at>=? AND paid_at<? GROUP BY day",(start,end))}
     daily = [{"day":day.isoformat(),"orders":counts.get(day.isoformat(),0),"collected_paise":collected.get(day.isoformat(),0)}
              for day in (first+timedelta(days=i) for i in range(14))]
     return {"analytics":total,"daily":daily,"shops":shops,"as_of":now_iso(),"timezone":"Asia/Kolkata","currency":"INR",

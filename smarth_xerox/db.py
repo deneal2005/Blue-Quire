@@ -15,7 +15,16 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_pool = None
+
+
 def connect(database: str | Path | None = None) -> sqlite3.Connection:
+    if config.DATABASE_URL and database is None:
+        global _pool
+        if _pool is None:
+            from .postgres import Pool
+            _pool = Pool(config.DATABASE_URL)
+        return _pool.connect()
     path = str(database or config.DATABASE)
     if path != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -30,10 +39,13 @@ def connect(database: str | Path | None = None) -> sqlite3.Connection:
 
 def migrate(database: str | Path | None = None) -> None:
     conn = connect(database)
+    postgres = not isinstance(conn, sqlite3.Connection)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
         directory = Path(__file__).resolve().parents[1] / "migrations"
-        for migration in sorted(directory.glob("*.sql")):
+        scripts = sorted(directory.glob("*.sql")) + (sorted((directory / "postgres").glob("*.sql")) if postgres else [])
+        done = {row[0] for row in conn.execute("SELECT name FROM schema_migrations").fetchall()}
+        for migration in (script for script in scripts if script.name not in done):
             # Recheck while holding the write lock. Two processes starting
             # together must not both attempt the same schema migration.
             with atomic(conn):
@@ -43,7 +55,10 @@ def migrate(database: str | Path | None = None) -> None:
                 for line in migration.read_text(encoding="utf-8").splitlines(keepends=True):
                     buffer += line
                     if sqlite3.complete_statement(buffer):
-                        conn.execute(buffer)
+                        if postgres:
+                            _run_on_postgres(conn, buffer, shared=migration.parent == directory)
+                        else:
+                            conn.execute(buffer)
                         buffer = ""
                 if buffer.strip():
                     raise ValueError(f"Incomplete SQL statement in migration {migration.name}")
@@ -51,6 +66,13 @@ def migrate(database: str | Path | None = None) -> None:
                              (migration.name, now_iso()))
     finally:
         conn.close()
+
+
+def _run_on_postgres(conn, statement: str, shared: bool) -> None:
+    from .postgres import translate_schema
+    statement = translate_schema(statement) if shared else statement
+    if statement:
+        conn.raw(statement)
 
 
 @contextmanager

@@ -137,9 +137,29 @@ Printer status/discovery reflect the OS spooler, not guaranteed physical output.
 - Protect the operator-held secrets, DB/files, access/error logs, proxy temp directory and complete backup sets. Never share a customer's secret tracking URL or actual document for troubleshooting.
 - Use `/api/health` and host/process/disk monitoring, not customer tracking links. A healthy response only confirms the application/database responded. Follow the [operations runbook](docs/operations.md) for release, backups, restore, monitoring, and incident response.
 
+## Trial site on Vercel and Supabase
+
+`vercel.json` runs the same `Dockerfile` on Vercel, in Mumbai. Vercel keeps no disk, so when
+`SMX_DATABASE_URL` is set everything lives in PostgreSQL: records, private files and attempt limits.
+Without it the app uses SQLite and local files, as before.
+
+- The only setting Vercel needs is `SMX_DATABASE_URL`, for Production only. Use Supabase's transaction pooler
+  address (port 6543) with the `blue_quire_app` login and `sslmode=require`. Keep it out of this repository.
+- The site starts in `trial` mode: HTTPS, host and cookie checks are on, search engines are told not to list it,
+  the policy page is a draft and online card payment is off. Set `SMX_ENV=production` only after the
+  [legal review](docs/legal-launch-review.md).
+- Tables are in the private `blue_quire` schema, which Supabase's public API does not serve.
+- Vercel limits a request or response to about 4.5 MB. Browsers and the Print Agent send and fetch larger files in pieces.
+- Vercel calls `/api/maintenance` daily to delete files that are due. Each shop may hold 150 MB unless
+  `SMX_MAX_SHOP_STORAGE_BYTES` says otherwise.
+- `manage.py` backups cover SQLite only. Use Supabase backups or `pg_dump` here.
+
+Run the tests on a throwaway local PostgreSQL with
+`SMX_TEST_POSTGRES=postgresql://postgres@127.0.0.1:5432/postgres python tests/run_on_postgres.py`.
+
 ## Current deployment boundaries
 
-The product has no tested horizontally scalable PostgreSQL/database adapter, HA failover, independent marketplace settlement scheme, built-in malware detection or verified real-printer/payment deployment. More advanced pricing tiers, scanning, logo upload, business-hours rules, automatic SMS/WhatsApp/email delivery (staff can open a ready-written WhatsApp message), automatic subscription charges and managed infrastructure integrations require actual implementation and validation rather than placeholder promises.
+PostgreSQL support is tested for a trial, not under real load. The product has no HA failover, independent marketplace settlement scheme, built-in malware detection or verified real-printer/payment deployment. More advanced pricing tiers, scanning, logo upload, business-hours rules, automatic SMS/WhatsApp/email delivery (staff can open a ready-written WhatsApp message), automatic subscription charges and managed infrastructure integrations require actual implementation and validation rather than placeholder promises.
 
 A real launch requires an authorized legal/policy review, actual merchant configuration for any online payment, correct TLS and hosting, tested encrypted backups/restore, device/print validation, access controls and realistic load/abuse testing in the target environment.
 

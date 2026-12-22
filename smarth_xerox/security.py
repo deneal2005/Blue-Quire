@@ -125,6 +125,47 @@ class RateLimiter:
             self.buckets.pop((scope, key), None)
 
 
+class SharedRateLimiter(RateLimiter):
+    """Also count the slower, sensitive limits in PostgreSQL, so that running
+    several copies of the server does not multiply the allowed attempts."""
+
+    def __init__(self, connect):
+        super().__init__()
+        self._connect = connect
+
+    def reserve(self, limits: list[tuple[str, str, int, int]]) -> int:
+        retry = super().reserve(limits)
+        shared = [] if retry else [item for item in limits if item[3] >= 300]
+        if not shared:
+            return retry
+        conn = self._connect()
+        try:
+            conn.raw("BEGIN")
+            for scope, key, limit, window in sorted(shared):
+                row = conn.execute(
+                    "INSERT INTO rate_limits(bucket, attempts, ends_at) VALUES (?, 1, now() + ? * interval '1 second') "
+                    "ON CONFLICT (bucket) DO UPDATE SET "
+                    "attempts = CASE WHEN rate_limits.ends_at <= now() THEN 1 ELSE rate_limits.attempts + 1 END, "
+                    "ends_at = CASE WHEN rate_limits.ends_at <= now() THEN excluded.ends_at ELSE rate_limits.ends_at END "
+                    "RETURNING attempts, ceil(extract(epoch FROM ends_at - now()))",
+                    (digest(f"{scope}:{key}"), window)).fetchone()
+                if row[0] > limit:
+                    conn.rollback()
+                    return max(int(row[1]), 1)
+            conn.commit()
+            return 0
+        finally:
+            conn.close()
+
+    def clear(self, scope: str, key: str) -> None:
+        super().clear(scope, key)
+        conn = self._connect()
+        try:
+            conn.execute("DELETE FROM rate_limits WHERE bucket = ?", (digest(f"{scope}:{key}"),))
+        finally:
+            conn.close()
+
+
 def issue_session(conn, user_id: str) -> tuple[str, str, str]:
     session_token, csrf_token = random_token(), random_token(24)
     expiry = (datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)).isoformat(timespec="seconds")

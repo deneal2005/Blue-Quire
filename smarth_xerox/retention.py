@@ -80,7 +80,12 @@ def cleanup_expired(conn=None) -> dict[str, int]:
                 orphan_cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).timestamp()
                 orphans = 0
                 directory = _shop_directory(shop_id)
-                if directory.is_dir():
+                if config.DATABASE_URL:
+                    orphans = conn.execute(
+                        "DELETE FROM document_files WHERE shop_id = ? AND created_at < to_timestamp(?) AND NOT EXISTS "
+                        "(SELECT 1 FROM documents d WHERE d.shop_id = document_files.shop_id AND d.storage_name = document_files.name)",
+                        (shop_id, orphan_cutoff)).rowcount
+                elif directory.is_dir():
                     for candidate in directory.iterdir():
                         if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_mtime >= orphan_cutoff:
                             continue
@@ -94,6 +99,8 @@ def cleanup_expired(conn=None) -> dict[str, int]:
                     log_action(conn, shop_id, None, "documents.retention_cleanup", "documents", None,
                                {"expired_drafts": len(drafts), "expired_order_files": len(expired),
                                 "retention_days": retention_days, "orphan_files": orphans})
+        if config.DATABASE_URL:
+            conn.execute("DELETE FROM rate_limits WHERE ends_at < now()")
         return {"expired_drafts": removed_drafts, "expired_order_files": removed_order_files}
     finally:
         if own_connection:

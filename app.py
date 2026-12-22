@@ -17,7 +17,7 @@ from smarth_xerox.http_app import Application, Response, json_response
 from smarth_xerox.retention import cleanup_expired
 
 STATIC = Path(__file__).resolve().parent / "static"
-UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/[a-f0-9-]{36}/replace)?/?")
+UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/parts|/[a-f0-9-]{36}/replace)?/?")
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -53,6 +53,9 @@ def _ip(value):
 def request_client_ip(peer: str, headers) -> str:
     """Trust only explicitly configured proxy peers; walk the chain right to left."""
     try:
+        if config.VERCEL:
+            # Vercel sets this itself and replaces any value a visitor sends.
+            return str(_ip(headers.get("X-Vercel-Forwarded-For", "").split(",")[0].strip()))
         current = _ip(peer)
         networks = config.trusted_proxy_networks()
         def trusted(address):
@@ -164,7 +167,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise RequestRejected(400, "unexpected_body", "This request method does not accept a body.")
         limit = config.MAX_REQUEST_BYTES
         upload = method == "POST" and bool(UPLOAD_PATH.fullmatch(path))
-        if upload:
+        if upload and path.rstrip("/").endswith("/parts"):
+            limit = config.TRANSFER_CHUNK_BYTES
+        elif upload:
             limit = min(limit, 32 * 1024 ** 2)
         else:
             limit = min(limit, 1024 * 1024)
@@ -202,7 +207,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         # Plain loopback health checks remain usable in production. All user-facing
         # routes use the public canonical host, even when incoming TLS terminates at a proxy.
         health = path == "/api/health" and self.command in ("GET", "HEAD")
-        if config.ENV.lower() == "production" and not health:
+        if config.is_public() and not health:
             if host_origin != config.origin_tuple(config.PUBLIC_BASE_URL):
                 raise RequestRejected(421, "invalid_host", "Use the configured public Blue Quire address.")
         return path
@@ -297,6 +302,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.send_header("X-Request-ID", self.request_id)
             self.send_header("Cache-Control", response.headers.get("Cache-Control", "no-store"))
+            if config.ENV.lower() == "trial":
+                self.send_header("X-Robots-Tag", "noindex")
             if config.SECURE_COOKIES:
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
             for key, value in response.headers.items():
@@ -329,7 +336,8 @@ def main() -> None:
     from smarth_xerox.legal import validate_legal_launch
     validate_legal_launch()
     application = Application()
-    cleanup_expired()
+    if not config.VERCEL:  # There, a daily visit to /api/maintenance does this.
+        cleanup_expired()
     stop_cleanup = threading.Event()
 
     def cleanup_loop() -> None:

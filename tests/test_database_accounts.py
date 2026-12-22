@@ -22,9 +22,11 @@ class DatabaseAccountTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_migrations_are_idempotent_and_shop_setup_is_one_time(self):
+        applied = [row[0] for row in self.conn.execute("SELECT name FROM schema_migrations ORDER BY name").fetchall()]
         migrate(self.database)
-        expected = len(list(Path(__file__).resolve().parents[1].joinpath("migrations").glob("*.sql")))
-        self.assertEqual(self.conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], expected)
+        self.assertEqual([row[0] for row in self.conn.execute("SELECT name FROM schema_migrations ORDER BY name").fetchall()], applied)
+        shared = {path.name for path in Path(__file__).resolve().parents[1].joinpath("migrations").glob("*.sql")}
+        self.assertLessEqual(shared, set(applied))
         with self.assertRaisesRegex(ValueError, "already configured"):
             with self.conn:
                 setup_shop(self.conn, "Second", "second", "other@example.test", "another long password")
