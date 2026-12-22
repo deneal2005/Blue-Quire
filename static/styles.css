@@ -359,7 +359,7 @@ a { color: var(--ink); }
 .admin-app { min-height: 100vh; }
 .admin-sidebar { overflow-y: auto; position: fixed; z-index: 20; inset: 0 auto 0 0; display: flex; width: 248px; flex-direction: column; padding: var(--space-4); background: var(--ink); color: var(--surface); }
 .admin-sidebar .wordmark { padding: 0 var(--space-2) var(--space-5); color: var(--surface); }
-.admin-sidebar .wordmark-mark { background: var(--surface); color: var(--ink); }
+.admin-sidebar .wordmark-mark { background: transparent; }
 .sidebar-shop,
 .sidebar-shop-select { display: grid; gap: var(--space-1); margin: 0 0 var(--space-5); padding: var(--space-3); border: 1px solid var(--sidebar-hover); border-radius: var(--radius-control); color: var(--sidebar-text); font-size: 13px; }
 .sidebar-shop strong { color: var(--surface); font-weight: 500; }
@@ -693,9 +693,13 @@ tbody tr[data-open-order]:focus-visible { background: var(--surface-soft); }
 /* Shop workspace */
 .admin-sidebar { width: 260px; padding: 24px 16px; background: #122548; }
 .admin-sidebar .wordmark { padding: 0 10px 28px; font-size: 18px; }
+.admin-sidebar .wordmark-mark { width: 40px; height: 40px; flex-basis: 40px; }
 .sidebar-shop, .sidebar-shop-select { background: rgb(255 255 255 / .05); border-color: rgb(255 255 255 / .12); padding: 14px; }
 .sidebar-shop strong { font-size: 14px; }
 .sidebar-shop span { color: #b8c9e7; }
+.sidebar-shop .sidebar-shop-label { color: #9eb3d5; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.sidebar-shop .sidebar-shop-status { display: inline-flex; align-items: center; gap: 7px; }
+.sidebar-shop .sidebar-shop-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #6bd3a4; }
 .side-nav { gap: 20px; }
 .nav-group { display: grid; gap: 3px; }
 .nav-group-label { margin: 0 0 6px; padding: 0 12px; color: #9eb3d5; font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
@@ -790,3 +794,14 @@ tbody tr[data-open-order]:focus-visible { background: var(--surface-soft); }
 .admin-login-points span { display: inline-flex; align-items: center; gap: 6px; padding: 8px 10px; border: 1px solid #a8bdf0; border-radius: 8px; background: rgb(255 255 255 / .5); font-size: 12px; font-weight: 600; }
 .admin-login-points .icon { width: 16px; height: 16px; }
 @media (max-width: 760px) { .admin-login-page { display: block; padding-inline: 12px; } .admin-login-page .admin-login { margin: 8vh auto 0; } .admin-login-intro { display: none; } }
+@media (prefers-reduced-motion: no-preference) {
+  .admin-app .admin-topbar, .admin-app .admin-content { animation: admin-enter 220ms var(--ease-ui) both; }
+  .admin-app .admin-content { animation-delay: 35ms; }
+  .admin-sidebar .wordmark-mark, .side-nav button, .admin-mobilebar button, .admin-app .btn, .admin-app .surface, .admin-app .modal { transition: transform 180ms var(--ease-ui), box-shadow 180ms var(--ease-ui), background-color 180ms var(--ease-ui), border-color 180ms var(--ease-ui); }
+  .admin-app .btn:not(:disabled):hover { transform: translateY(-1px); }
+  .admin-app .btn:not(:disabled):active { transform: translateY(0); }
+  .admin-app .stat-card:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgb(27 47 93 / .08); }
+  .admin-sidebar .wordmark:hover .wordmark-mark { transform: rotate(-4deg); }
+  .admin-mobilebar button.active { transition-duration: 180ms; }
+  @keyframes admin-enter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+}

@@ -721,7 +721,7 @@ function renderOwnerShell() {
   const platformNav = isPlatformAdmin ? [["platform", "Platform"]] : [];
   const nav = [...platformNav, ...(owner.shop ? OWNER_NAV : [])];
   const shopSelect = isPlatformAdmin && owner.shops.length ? `<label class="sidebar-shop-select"><span>Manage a shop</span><select data-shop-select><option value="">Platform view</option>${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? ", suspended" : ""}</option>`).join("")}</select></label>` :
-    `<div class="sidebar-shop"><strong>${esc(owner.shop?.name || "No shop yet")}</strong><span>${esc(owner.shop ? `/${owner.shop.slug}` : "Create your first shop")}</span></div>`;
+    `<div class="sidebar-shop"><span class="sidebar-shop-label">Current shop</span><strong>${esc(owner.shop?.name || "No shop yet")}</strong><span class="sidebar-shop-status">${owner.shop ? owner.shop.status === "suspended" ? "Suspended" : "Shop workspace" : "Create your first shop"}</span></div>`;
   const navSections = nav.reduce((groups, item) => {
     const id = item[0];
     const group = id === "platform" ? "Platform" : ["overview", "orders", "queue", "payments"].includes(id) ? "Workspace" : "Manage";
@@ -747,7 +747,7 @@ function renderOwnerShell() {
   root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar"><div class="wordmark">${brandMark()}<span>Smart Xerox</span></div>${shopSelect}
       <nav class="side-nav" aria-label="Shop navigation">${navButtons}</nav>
       <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">Customer order page</a><button type="button" data-owner-logout>Sign out</button></div></aside>
-    <main class="admin-main"><header class="admin-topbar"><div class="admin-heading"><p class="admin-eyebrow">${esc(owner.shop?.name || "Platform workspace")}</p><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
+    <main class="admin-main"><header class="admin-topbar"><div class="admin-heading"><p class="admin-eyebrow">${owner.shop ? "Shop workspace" : "Platform workspace"}</p><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
       ${owner.shop ? `<a class="btn secondary small storefront-link" aria-label="View customer order page" href="/?shop=${encodeURIComponent(owner.shop.slug)}" target="_blank" rel="noopener">${icon("shop")}View order page</a>` : ""}
       <button class="btn secondary small" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Notifications</span> <span data-unread-count></span></button>
       ${owner.shop ? `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>` : `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>`}</div></header>
