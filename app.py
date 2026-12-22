@@ -104,7 +104,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "Copera"
+    server_version = "BlueQuire"
     sys_version = ""
     # The bundled server closes each connection; use a robust reverse proxy at
     # the network perimeter for TLS, request deadlines and connection buffering.
@@ -193,7 +193,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         health = path == "/api/health" and self.command in ("GET", "HEAD")
         if config.ENV.lower() == "production" and not health:
             if host_origin != config.origin_tuple(config.PUBLIC_BASE_URL):
-                raise RequestRejected(421, "invalid_host", "Use the configured public Copera address.")
+                raise RequestRejected(421, "invalid_host", "Use the configured public Blue Quire address.")
         return path
 
     def _serve(self, method: str) -> None:
@@ -339,7 +339,7 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, stop_server)
     signal.signal(signal.SIGTERM, stop_server)
-    print(f"Copera listening on http://{config.HOST}:{config.PORT}", flush=True)
+    print(f"Blue Quire listening on http://{config.HOST}:{config.PORT}", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:

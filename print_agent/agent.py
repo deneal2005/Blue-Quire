@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired Smart Xerox printer worker. Run on the shop computer beside its printer."""
+"""Paired Blue Quire printer worker. Run on the shop computer beside its printer."""
 
 from __future__ import annotations
 
@@ -115,7 +115,7 @@ def api_request(config_value: dict, method: str, path: str, payload: dict | None
             detail = "Request rejected by the server."
         raise RuntimeError(detail[:300]) from exc
     except (urllib.error.URLError, TimeoutError) as exc:
-        raise ConnectionError("Could not reach the Smart Xerox server.") from exc
+        raise ConnectionError("Could not reach the Blue Quire server.") from exc
     if content_type == "application/json":
         return json.loads(body or b"{}"), b""
     return None, body
@@ -457,7 +457,7 @@ def _run_agent(config_value: dict) -> None:
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
     logger.addHandler(logging.StreamHandler())
-    logger.info("Smart Xerox Print Agent %s starting for shop %s.", AGENT_VERSION, config_value["shop_id"][:8])
+    logger.info("Blue Quire Print Agent %s starting for shop %s.", AGENT_VERSION, config_value["shop_id"][:8])
     pending_active = flush_reports(config_value, logger)
     backoff = 2
     while True:
@@ -491,7 +491,7 @@ def _run_agent(config_value: dict) -> None:
 
 
 def make_test_pdf() -> bytes:
-    stream = b"BT /F1 20 Tf 72 720 Td (Smart Xerox Print Agent test page) Tj ET"
+    stream = b"BT /F1 20 Tf 72 720 Td (Blue Quire Print Agent test page) Tj ET"
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -538,7 +538,7 @@ def local_test_print(config_value: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Smart Xerox local printer agent")
+    parser = argparse.ArgumentParser(description="Blue Quire local printer agent")
     sub = parser.add_subparsers(dest="command", required=True)
     pair_parser = sub.add_parser("pair", help="pair this computer with a shop")
     pair_parser.add_argument("--url", required=True, help="shop system URL")

@@ -1,8 +1,8 @@
-# Copera deployment guide
+# Blue Quire deployment guide
 
 ## Operating model and launch gates
 
-Copera is designed here for an **owner-operated, single-host pilot**: one Python application process, one SQLite database on a local persistent filesystem, one private document directory and a TLS reverse proxy. Each shop's optional Print Agent stays on its own printer-connected workstation. There is no managed database cluster, automatic failover, multi-instance support or guaranteed capacity/SLA. Do not use an ephemeral serverless filesystem, network-mounted SQLite file, shared database volume across replicas, or production customer uploads on a demonstration environment.
+Blue Quire is designed here for an **owner-operated, single-host pilot**: one Python application process, one SQLite database on a local persistent filesystem, one private document directory and a TLS reverse proxy. Each shop's optional Print Agent stays on its own printer-connected workstation. There is no managed database cluster, automatic failover, multi-instance support or guaranteed capacity/SLA. Do not use an ephemeral serverless filesystem, network-mounted SQLite file, shared database volume across replicas, or production customer uploads on a demonstration environment.
 
 A reliable first launch looks like this:
 
@@ -139,7 +139,7 @@ Before every release:
 - Build and test the candidate (including UI, API and health smoke), deploy only with the operator's authorization and record the released image ID, commit, migrations and verification.
 - Preserve the previous image and encrypted backup. If a rollback is required, stop the service, reconcile transactions and print outcomes after the backup, and restore database and file state from the same backup set into a separate volume. Never overwrite or delete the existing data volume as part of an ordinary rollback.
 
-Copera has no zero-downtime multi-instance migration scheme. Treat data upgrades as controlled maintenance windows and follow the [operations runbook](operations.md).
+Blue Quire has no zero-downtime multi-instance migration scheme. Treat data upgrades as controlled maintenance windows and follow the [operations runbook](operations.md).
 
 ### Print layout rendering
 

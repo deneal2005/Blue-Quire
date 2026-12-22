@@ -23,6 +23,20 @@ const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
 assert.match(app, /startApplication\(\);\s*$/);
 vm.runInContext(app.replace(/startApplication\(\);\s*$/, ""), context);
 const evaluate = (source) => vm.runInContext(source, context);
+// Brand surfaces share the new product name and one canonical icon. Preserve
+// the legacy session key tested below so saved customer tickets survive the rebrand.
+assert.match(evaluate('wordmark("Shop workspace")'), /Blue Quire/);
+assert.match(evaluate('wordmark("Shop workspace")'), /\/static\/icon\.svg/);
+for (const name of ['index.html','legal.html']) {
+  const html=fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
+  assert.match(html, /Blue Quire/);
+  assert.doesNotMatch(html, /Copera|Smart Xerox/);
+}
+const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../static/manifest.webmanifest'),'utf8'));
+assert.equal(manifest.short_name,'Blue Quire');
+assert.equal(manifest.icons[0].src,'/static/icon.svg');
+assert.doesNotMatch(app, /Copera|Smart Xerox/);
+
 
 assert.equal(evaluate("esc(" + JSON.stringify('<script>"&') + ")"), "&lt;script&gt;&quot;&amp;");
 assert.equal(evaluate("customerActionDisabled()"), true);

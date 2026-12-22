@@ -1,4 +1,4 @@
-# Capability Map: Smart Xerox Management System
+# Capability Map: Blue Quire
 
 | Module | Responsibility | Depends on |
 |---|---|---|

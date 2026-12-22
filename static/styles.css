@@ -678,7 +678,7 @@ tbody tr[data-open-order]:focus-visible { background: var(--surface-soft); }
   *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }
 
-/* Copera design system — restrained print-inspired surfaces and clear state. */
+/* Blue Quire design system — restrained print-inspired surfaces and clear state. */
 :root {
   --radius-control: 11px;
   --radius-card: 19px;

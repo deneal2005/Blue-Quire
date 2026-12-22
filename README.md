@@ -1,8 +1,10 @@
-# Copera
+# Blue Quire
+
+Formerly Copera. Existing installation identifiers (the Python package, Compose service/volume, database, session keys, and backup format) are intentionally preserved so the rebrand does not invalidate existing orders, printer pairing, or recoverable data. Blue Quire is the product name, not a claim of a registered legal entity or domain.
 
 **Upload, order and collect prints without waiting at the counter.**
 
-Copera is a QR-first print ordering and shop operations platform. Customers upload documents and place orders without creating an account. Owners and staff manage review, pricing, payment, refunds, print approval and the physical collection workflow in a responsive dashboard. A separate, optional Print Agent can send approved work to the shop's local printer.
+Blue Quire is a QR-first print ordering and shop operations platform. Customers upload documents and place orders without creating an account. Owners and staff manage review, pricing, payment, refunds, print approval and the physical collection workflow in a responsive dashboard. A separate, optional Print Agent can send approved work to the shop's local printer.
 
 This repository supports a controlled, single-instance self-hosted pilot. It does not by itself prove that a particular deployment is production-ready, legally compliant, or capable of processing a given volume of live orders. Follow the [deployment guide](docs/deployment.md), [operations and launch checklist](docs/operations.md), and [legal launch review](docs/legal-launch-review.md).
 

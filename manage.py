@@ -208,7 +208,7 @@ def _check_document_references(database: Path, fingerprints: dict[str, dict]) ->
 def backup_bundle(output: Path, *, service_stopped: bool) -> dict:
     """Copy a coordinated DB + filesystem snapshot from a quiesced application."""
     if not service_stopped:
-        raise ValueError("Stop all Copera instances and writers first, then use --service-stopped.")
+        raise ValueError("Stop all Blue Quire instances and writers first, then use --service-stopped.")
     destination = _safe_output(output)
     if config.STORAGE.resolve().is_relative_to(destination.resolve()):
         raise ValueError("The backup destination must not contain the source storage directory.")
@@ -318,9 +318,9 @@ def reset_user_password(conn: sqlite3.Connection, email: str, password: str) -> 
 
 def _offline_recovery(service_stopped: bool) -> None:
     if not service_stopped:
-        raise ValueError("Stop all Copera instances and writers first, then use --service-stopped.")
+        raise ValueError("Stop all Blue Quire instances and writers first, then use --service-stopped.")
     if not _regular_file(config.DATABASE):
-        raise ValueError("The configured Copera database does not exist.")
+        raise ValueError("The configured Blue Quire database does not exist.")
     if not sys.stdin.isatty():
         raise ValueError("Use an interactive terminal for recovery; never put credentials on the command line.")
     email = input("Exact account email: ").strip()
@@ -355,7 +355,7 @@ def _account_command(command: str) -> None:
 
 def main() -> None:
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description="Copera maintenance commands")
+    parser = argparse.ArgumentParser(description="Blue Quire maintenance commands")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("setup", help="create the first shop and owner account")
     subparsers.add_parser("create-super-admin", help="create a platform administrator")

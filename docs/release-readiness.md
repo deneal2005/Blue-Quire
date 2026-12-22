@@ -1,12 +1,12 @@
-# Copera production-readiness candidate
+# Blue Quire production-readiness candidate
 
-This branch prepares Copera for a controlled real-world pilot. It is not a claim of certification, legal compliance, a successful production deployment, or production load capacity. The default branch is not modified by this production candidate; newer source features are selectively integrated while preserving the upgraded design.
+This branch prepares Blue Quire for a controlled real-world pilot. It is not a claim of certification, legal compliance, a successful production deployment, or production load capacity. The default branch is not modified by this production candidate; newer source features are selectively integrated while preserving the upgraded design.
 
 ## What is improved
 
 | Area | Candidate implementation |
 | --- | --- |
-| Customer and operator experience | Responsive Copera identity; improved order, quote, payment and private tracking flow; role-aware counter dashboard with grouped navigation, prioritized work lanes, mobile ticket register, queue filtering, readable order details, and clear loading/error/empty states. |
+| Customer and operator experience | Responsive Blue Quire identity; improved order, quote, payment and private tracking flow; role-aware counter dashboard with grouped navigation, prioritized work lanes, mobile ticket register, queue filtering, readable order details, and clear loading/error/empty states. |
 | Price and order integrity | Server-priced quotes; reject changed quote terms rather than silently creating a different order; atomic idempotency and duplicate-order safeguards; confirmed payment distinct from a pending attempt. |
 | Payment safety | Signed callbacks/webhooks; provider amount and currency checks; bounded, replay-aware attempt/refund handling; production single-merchant shop guard for global Razorpay credentials; counter-only default. |
 | Authentication and tenancy | Session and CSRF checks; tenant and permission enforcement; rate/abuse limits; safer password and session lifecycle, request framing, trusted proxy controls, headers and logging. |
@@ -38,4 +38,4 @@ Run `python3 -m unittest discover -s tests -v` and `node --check static/app.js`.
 
 ## Verification boundaries
 
-The cloud task uses synthetic isolated test data, not customer files, live payments or real printers. The first integrated print-layout commit passed the GitHub Actions [Docker, isolated tests, backup/restore, runtime and HTTP checks](https://github.com/deneal2005/Copera/actions/runs/51004744997). Local headless Chromium and Docker were unavailable; the hosted CI browser smoke now exercises the real customer upload, layout preview, checkout and admin navigation on a synthetic loopback shop. Verify the matching final commit’s workflow result before release rather than assuming it from an earlier run. Real printer/driver behavior, payment gateway sandbox, human policy approval and stronger untrusted-renderer isolation remain explicit release gates.
+The cloud task uses synthetic isolated test data, not customer files, live payments or real printers. The first integrated print-layout commit passed the GitHub Actions [Docker, isolated tests, backup/restore, runtime and HTTP checks](https://github.com/deneal2005/Blue Quire/actions/runs/51004744997). Local headless Chromium and Docker were unavailable; the hosted CI browser smoke now exercises the real customer upload, layout preview, checkout and admin navigation on a synthetic loopback shop. Verify the matching final commit’s workflow result before release rather than assuming it from an earlier run. Real printer/driver behavior, payment gateway sandbox, human policy approval and stronger untrusted-renderer isolation remain explicit release gates.

@@ -152,7 +152,7 @@ function printerArt() {
 }
 
 function wordmark(subtitle = "", extraClass = "") {
-  return `<div class="wordmark ${extraClass}">${brandMark()}<div class="wordmark-text"><strong>Copera</strong>${subtitle ? `<small>${esc(subtitle)}</small>` : ""}</div></div>`;
+  return `<div class="wordmark ${extraClass}">${brandMark()}<div class="wordmark-text"><strong>Blue Quire</strong>${subtitle ? `<small>${esc(subtitle)}</small>` : ""}</div></div>`;
 }
 
 function renderNotice(text, kind = "") {
@@ -179,7 +179,7 @@ function renderCustomerShell(content, stage = state.customerStage) {
     configure: "Choose paper, pages per side, color and copies. Preview the exact layout before checkout.",
     checkout: "Check your files and total before placing your order.",
   };
-  document.title = `${title || "Print ticket"} · ${state.shop.name} | Copera`;
+  document.title = `${title || "Print ticket"} · ${state.shop.name} | Blue Quire`;
   root.innerHTML = `<main class="customer-page ${["upload", "configure", "checkout"].includes(stage) ? "with-mobile-order" : ""}"><div class="customer-wrap">${customerHeader()}
     ${title ? `<section class="customer-hero ${stage === "upload" ? "" : "compact"}">
       <div class="hero-copy"><span class="hero-label">${stage === "upload" ? "ONLINE PRINT ORDERS" : stage === "configure" ? "DOCUMENT OPTIONS" : "ORDER CHECKOUT"}</span><h1>${title}</h1><p>${instructions[stage]}</p></div>
@@ -225,7 +225,7 @@ function mobileOrderBar(stage) {
 }
 
 function renderShopPicker(shops) {
-  document.title = "Choose a print shop | Copera";
+  document.title = "Choose a print shop | Blue Quire";
   root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Local printing")}<a class="track-link" href="/track">${icon("track")} Track order</a></header><section class="surface picker-card"><span class="eyebrow">PRINT ORDER</span><h1>Where would you like to print?</h1><p>Select the shop shown on your QR code or shared order link.</p><div class="shop-grid">${shops.map((shop) => `<button class="shop-option" data-shop-select="${esc(shop.slug)}"><span class="shop-option-icon">${icon("shop")}</span><span><strong>${esc(shop.name)}</strong><small>Open order page</small></span>${icon("arrow")}</button>`).join("")}</div></section></div></main>`;
   root.querySelectorAll("[data-shop-select]").forEach((button) => button.addEventListener("click", () => {
     location.href = `/?shop=${encodeURIComponent(button.dataset.shopSelect)}`;
@@ -259,7 +259,7 @@ async function startCustomer() {
     renderCustomerOrder();
   } catch (error) {
     if (state.redirectingToTicket || (state.shopSlug && await restoreDraft({ recoveryOnly: true }))) return;
-    document.title = "Shop unavailable | Copera";
+    document.title = "Shop unavailable | Blue Quire";
     root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Local printing")}<a class="track-link" href="/track">${icon("track")} Track order</a></header><section class="surface picker-card"><span class="empty-icon">${icon("shop")}</span><h1>Shop unavailable</h1><p>Check the QR code or ask the shop for its current order link.</p>${renderNotice(error.message, "error")}${recentTicket() ? `<a class="btn accent" href="${esc(recentTicket())}">Open latest ticket</a> ` : ""}<a class="btn" href="/">Choose a shop</a></section></div></main>`;
   }
 }
@@ -903,7 +903,7 @@ async function renderTrackingPage(note = "") {
   const ticket = params.get("ticket") || "";
   let token;
   try { token = decodeURIComponent(location.hash.slice(1)); } catch { token = ""; }
-  document.title = "Track your order | Copera";
+  document.title = "Track your order | Blue Quire";
   if (!slug || !ticket || !token) {
     root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Order tracking")}<a class="track-link" href="/">New order</a></header><section class="surface ticket-card"><span class="empty-icon">${icon("track")}</span><span class="eyebrow">TRACK YOUR ORDER</span><h1>Open your private tracking link</h1><p>Paste the link from your print ticket to see the latest status and collection details.</p><form class="settings-form" data-track-form><div class="field"><label for="ticket-link">Tracking link</label><input id="ticket-link" type="url" required autocomplete="off" placeholder="Paste your tracking link here"></div><button class="btn accent full" type="submit" data-open-track>Open tracking</button></form><p class="micro">Your ticket includes a private access token. Ask the shop for help if you no longer have your link.</p></section></div></main>`;
     document.querySelector("[data-track-form]")?.addEventListener("submit", (event) => {
@@ -1015,7 +1015,7 @@ function ownerNotice(text, kind = "") {
 }
 
 function renderOwnerLogin(message = "", success = false, email = "") {
-  document.title = "Shop sign in | Copera";
+  document.title = "Shop sign in | Blue Quire";
   state.owner = null;
   state.csrf = "";
   root.innerHTML = `<main class="customer-page login-page"><div class="login-layout"><div class="login-intro"><div class="login-brand">${wordmark("Shop workspace")}</div><span class="hero-label">THE PRINT WORKSPACE</span><h1>Keep every print order in focus.</h1><p>Manage customer requests, payments and your print queue from one organised workspace.</p>
@@ -1103,7 +1103,7 @@ function renderOwnerShell() {
     platform: ["Platform", "Manage registered shops and platform activity."],
   };
   const [title, subtitle] = titles[state.ownerView] || ["Your workspace", "Your shop administrator controls which tools you can access."];
-  document.title = `${title} | Copera`;
+  document.title = `${title} | Blue Quire`;
   state.viewEpoch++;
   const initials = (owner.user.name || owner.user.email || "S").slice(0, 1).toUpperCase();
   root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar">${wordmark("Shop workspace")}${shopSelect}

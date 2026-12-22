@@ -2,7 +2,7 @@
 
 // Actual Chromium CDP smoke test. No npm/browser download is needed on the
 // hosted CI runner, which provides Chrome. The browser only visits a throwaway
-// loopback Copera shop populated with synthetic data, never a real payment/print.
+// loopback Blue Quire shop populated with synthetic data, never a real payment/print.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -89,6 +89,7 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   await cdp("Emulation.setDeviceMetricsOverride",{width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await cdp("Page.navigate",{url:base+"/?shop=browser-ci"});
   await until("document.querySelector('#file-picker') && !document.querySelector('#file-picker').disabled","customer upload");
+  await until("document.title.includes('Blue Quire') && document.querySelector('.wordmark-text strong')?.textContent==='Blue Quire' && document.querySelector('.wordmark-mark')?.naturalWidth>0","customer brand and icon");
   const {root}=await cdp("DOM.getDocument");
   const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:"#file-picker"});
   await cdp("DOM.setFileInputFiles",{nodeId,files:[file]});
@@ -123,7 +124,7 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   await click("[data-place-order]");
   await until("state.placedOrder?.ticket && state.placedOrder.payment_status==='pending'","synthetic counter order only");
   await cdp("Page.navigate",{url:base+"/admin?shop=browser-ci"});
-  await until("document.querySelector('#login-email')","owner sign-in");
+  await until("document.querySelector('#login-email') && document.title.includes('Blue Quire') && document.body.innerText.includes('Blue Quire')","branded owner sign-in");
   await evaluate("document.querySelector('#login-email').value='browser-owner@example.test';document.querySelector('#login-password').value='browser-ci-synthetic-passphrase-123';document.querySelector('[data-owner-login]').requestSubmit()");
   await until("state.owner?.shop?.slug==='browser-ci' && document.body.innerText.includes('Browser CI Print Studio')","authenticated shop workspace");
   await until("document.querySelector('.counter-board') && document.querySelector('.shift-brief') && document.querySelector('.work-lane')","shop counter brief and work lanes");
@@ -143,6 +144,9 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   await until("document.querySelector('[data-job-group=history]')?.getAttribute('aria-pressed')==='true'","queue history selection");
   await cdp("Emulation.setDeviceMetricsOverride",{width:320,height:700,deviceScaleFactor:2,mobile:true});
   await until("document.documentElement.scrollWidth<=window.innerWidth+2","320px admin no horizontal overflow");
+  assert(await evaluate("document.title.includes('Blue Quire') && document.body.innerText.includes('Blue Quire')"),"branded admin workspace");
+  await cdp("Page.navigate",{url:base+"/legal"});
+  await until("document.title.includes('Blue Quire') && document.body.innerText.includes('Blue Quire')","branded legal and trust centre");
   assert.deepEqual(exceptions,[],"uncaught browser exceptions");
   console.log("Actual Chrome smoke passed: upload → 4-up → duplex quote → live preview → mobile checkout → authenticated mobile admin.");
 })().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>{

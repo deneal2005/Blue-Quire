@@ -1,4 +1,4 @@
-# Copera operations & launch runbook
+# Blue Quire operations & launch runbook
 
 ## Launch checklist
 

@@ -1,4 +1,4 @@
-name: Copera verification
+name: Blue Quire verification
 
 on:
   pull_request:

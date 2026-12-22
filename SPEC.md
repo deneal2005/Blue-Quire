@@ -1,4 +1,4 @@
-# Spec: Smart Xerox Management System — V1
+# Spec: Blue Quire — V1
 
 ## Objective
 
