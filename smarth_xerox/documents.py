@@ -8,10 +8,11 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
-from .db import atomic_operation, now_iso
+from .db import atomic_operation, connect, now_iso
 
 PDF_PAGE = re.compile(rb"/Type\s*/Page\b")
 PDF_COUNT = re.compile(rb"/Type\s*/Pages\b.{0,300}?/Count\s+(\d+)\b", re.DOTALL)
@@ -200,6 +201,50 @@ def _shop_directory(shop_id: str) -> Path:
     return directory
 
 
+class DatabaseFile:
+    """One private file kept in PostgreSQL, with the few Path methods the app uses."""
+
+    def __init__(self, shop_id: str, name: str):
+        self.shop_id, self.name = shop_id, name
+
+    def _run(self, sql: str, *values):
+        conn = connect()
+        try:
+            cursor = conn.execute(sql, (*values, self.shop_id, self.name))
+            return cursor.fetchone() if cursor.description else None
+        finally:
+            conn.close()
+
+    def is_file(self) -> bool:
+        return self._run("SELECT 1 FROM document_files WHERE shop_id = ? AND name = ?") is not None
+
+    exists = is_file
+
+    def read_bytes(self) -> bytes:
+        row = self._run("SELECT content FROM document_files WHERE shop_id = ? AND name = ?")
+        if row is None:
+            raise FileNotFoundError("Document not found.")
+        return bytes(row[0])
+
+    def write_bytes(self, data: bytes) -> None:
+        self._run("INSERT INTO document_files(content, shop_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", data)
+
+    def unlink(self, missing_ok: bool = False) -> None:
+        self._run("DELETE FROM document_files WHERE shop_id = ? AND name = ?")
+
+
+@contextmanager
+def on_disk(path):
+    """A real file for the PDF tools, whichever place the document is kept in."""
+    if not isinstance(path, DatabaseFile):
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="copera-file-") as tmp:
+        target = Path(tmp) / path.name
+        target.write_bytes(path.read_bytes())
+        yield target
+
+
 def store_document(shop_id: str, original_name: str, data: bytes) -> tuple[str, int]:
     suffix = Path(original_name).suffix.lower()
     if suffix in (".doc", ".docx"):
@@ -208,6 +253,9 @@ def store_document(shop_id: str, original_name: str, data: bytes) -> tuple[str, 
         raise ValueError("Invalid private document format.")
     opaque_name = f"{uuid.uuid4().hex}{suffix}"
     directory = _shop_directory(shop_id)
+    if config.DATABASE_URL:
+        DatabaseFile(shop_id, opaque_name).write_bytes(data)
+        return opaque_name, len(data)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if directory.is_symlink():
         raise ValueError("Invalid storage destination.")
@@ -230,6 +278,11 @@ def document_path(shop_id: str, storage_name: str) -> Path:
     if not re.fullmatch(r"[a-f0-9]{32}\.(?:pdf|jpg|jpeg|png)", storage_name):
         raise ValueError("Invalid private document reference.")
     directory = _shop_directory(shop_id)
+    if config.DATABASE_URL:
+        stored = DatabaseFile(shop_id, storage_name)
+        if not stored.is_file():
+            raise FileNotFoundError("Document not found.")
+        return stored
     path = directory / storage_name
     if path.is_symlink() or path.resolve().parent != directory or not path.is_file():
         raise FileNotFoundError("Document not found.")

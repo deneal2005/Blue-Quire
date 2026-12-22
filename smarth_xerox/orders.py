@@ -134,7 +134,7 @@ def _ticket(conn, shop_id: str) -> str:
     year = datetime.now(timezone.utc).year
     row = conn.execute(
         "INSERT INTO ticket_counters(shop_id, year, next_number) VALUES (?, ?, 2) "
-        "ON CONFLICT(shop_id, year) DO UPDATE SET next_number=next_number+1 RETURNING next_number - 1 AS number",
+        "ON CONFLICT(shop_id, year) DO UPDATE SET next_number=ticket_counters.next_number+1 RETURNING next_number - 1 AS number",
         (shop_id, year),
     ).fetchone()
     return f"XRX-{year}-{row['number']:05d}"
@@ -182,7 +182,7 @@ def create_order(conn, shop: dict, draft: dict, draft_token: str, customer_name:
     # A quote revision represents the real shop settings read inside the
     # transaction, not a stale pre-checkout copy. Legacy direct dev callers
     # may still supply test-specific settings.
-    if quote_revision is not None or config.ENV.lower() == "production":
+    if quote_revision is not None or config.is_public():
         shop_config = shop_settings(conn, shop["id"])
     profile = shop_config["profile"]
     if not profile.get("service_available", True):
@@ -195,7 +195,7 @@ def create_order(conn, shop: dict, draft: dict, draft_token: str, customer_name:
     for document in documents:
         _validate_settings(document["settings"], document["page_count"], shop_config)
     quote = _quote_with_revision(shop_config, documents)
-    if quote_revision is not None or config.ENV.lower() == "production":
+    if quote_revision is not None or config.is_public():
         if quote_revision != quote["quote_revision"]:
             raise QuoteChangedError("Your quote changed or expired. Refresh your quote and review it before placing the order.")
         if not quote["needs_review"] or accepted_total_paise is not None:

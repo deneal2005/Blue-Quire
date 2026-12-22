@@ -23,9 +23,14 @@ def load_dotenv(path: Path = ROOT / ".env") -> None:
 
 load_dotenv()
 
-HOST = os.getenv("SMX_HOST", "127.0.0.1")
-PORT = int(os.getenv("SMX_PORT", "8080"))
-ENV = os.getenv("SMX_ENV", "development")
+# Vercel runs copies of the container on demand: no lasting disk, HTTPS in front,
+# and it chooses the port. "trial" keeps every production safeguard but serves
+# the draft policy page, marks the site as a trial and never takes online payments.
+VERCEL = any(name == "VERCEL" or name.startswith("VERCEL_") for name in os.environ)
+HOST = "0.0.0.0" if VERCEL else os.getenv("SMX_HOST", "127.0.0.1")
+PORT = int((os.getenv("PORT") if VERCEL else "") or os.getenv("SMX_PORT", "8080"))
+ENV = os.getenv("SMX_ENV") or ("trial" if VERCEL else "development")
+DATABASE_URL = os.getenv("SMX_DATABASE_URL", "").strip()
 DATABASE = Path(os.getenv("SMX_DATABASE", "data/xerox.sqlite3"))
 if not DATABASE.is_absolute():
     DATABASE = ROOT / DATABASE
@@ -33,14 +38,18 @@ STORAGE = Path(os.getenv("SMX_STORAGE", "data/private-documents"))
 if not STORAGE.is_absolute():
     STORAGE = ROOT / STORAGE
 MAX_REQUEST_BYTES = int(os.getenv("SMX_MAX_REQUEST_BYTES", str(32 * 1024 * 1024)))
-PUBLIC_BASE_URL = os.getenv("SMX_PUBLIC_BASE_URL", f"http://127.0.0.1:{PORT}").rstrip("/")
-SECURE_COOKIES = os.getenv("SMX_SECURE_COOKIES", "false").lower() == "true"
+_VERCEL_HOST = os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "") if VERCEL else ""
+PUBLIC_BASE_URL = (os.getenv("SMX_PUBLIC_BASE_URL")
+                   or (f"https://{_VERCEL_HOST}" if _VERCEL_HOST else f"http://127.0.0.1:{PORT}")).rstrip("/")
+SECURE_COOKIES = os.getenv("SMX_SECURE_COOKIES", "true" if VERCEL else "false").lower() == "true"
+# Vercel refuses larger requests and responses, so big files travel in pieces.
+TRANSFER_CHUNK_BYTES = 4_000_000
 # Forwarded client IPs are ignored unless the immediate peer is explicitly trusted.
 TRUSTED_PROXY_CIDRS = os.getenv("SMX_TRUSTED_PROXY_CIDRS", "")
 MAX_HTTP_WORKERS = int(os.getenv("SMX_MAX_HTTP_WORKERS", "32"))
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("SMX_REQUEST_TIMEOUT_SECONDS", "20"))
 MAX_ACTIVE_DRAFTS_PER_SHOP = int(os.getenv("SMX_MAX_ACTIVE_DRAFTS_PER_SHOP", "200"))
-MAX_SHOP_STORAGE_BYTES = int(os.getenv("SMX_MAX_SHOP_STORAGE_BYTES", str(2 * 1024 ** 3)))
+MAX_SHOP_STORAGE_BYTES = int(os.getenv("SMX_MAX_SHOP_STORAGE_BYTES", str(150 * 1024 ** 2 if DATABASE_URL else 2 * 1024 ** 3)))
 MAX_DRAFT_BYTES = int(os.getenv("SMX_MAX_DRAFT_BYTES", str(100 * 1024 ** 2)))
 ABANDONED_ORDER_DAYS = int(os.getenv("SMX_ABANDONED_ORDER_DAYS", "30"))
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
@@ -84,8 +93,13 @@ def trusted_proxy_networks() -> tuple:
     return tuple(networks)
 
 
+def is_public() -> bool:
+    """A site on the internet, where every safeguard applies."""
+    return ENV.lower() in ("production", "trial")
+
+
 def online_checkout_allowed(shop_slug: str) -> bool:
-    if not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
+    if ENV.lower() == "trial" or not RAZORPAY_KEY_ID or not RAZORPAY_KEY_SECRET:
         return False
     if ENV.lower() != "production":
         return True
@@ -95,8 +109,10 @@ def online_checkout_allowed(shop_slug: str) -> bool:
 
 def validate_runtime() -> None:
     """Fail closed for an explicitly designated production installation."""
-    if ENV.lower() not in ("development", "production", "test"):
-        raise ValueError("SMX_ENV must be development, test, or production.")
+    if ENV.lower() not in ("development", "production", "test", "trial"):
+        raise ValueError("SMX_ENV must be development, test, trial, or production.")
+    if VERCEL and not DATABASE_URL:
+        raise ValueError("SMX_DATABASE_URL is required on Vercel, because files on its disk are lost.")
     if not 1 <= PORT <= 65535:
         raise ValueError("SMX_PORT must be between 1 and 65535.")
     if not 1 <= MAX_HTTP_WORKERS <= 128:
@@ -114,7 +130,7 @@ def validate_runtime() -> None:
     origin = origin_tuple(PUBLIC_BASE_URL)
     if origin is None:
         raise ValueError("SMX_PUBLIC_BASE_URL must be an HTTP(S) origin without credentials, query, or path.")
-    if ENV.lower() == "production":
+    if is_public():
         import importlib.util
         import shutil
         if not all(shutil.which(tool) for tool in ("pdfinfo", "pdftoppm", "gs")) or not all(

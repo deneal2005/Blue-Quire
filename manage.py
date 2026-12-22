@@ -374,6 +374,8 @@ def main() -> None:
     restore_parser.add_argument("--input", required=True, type=Path, help="existing backup bundle")
     restore_parser.add_argument("--output", required=True, type=Path, help="new data directory (never overwritten)")
     args = parser.parse_args()
+    if config.DATABASE_URL and args.command not in ("setup", "create-super-admin"):
+        parser.error("This command is for a local SQLite installation. Back up PostgreSQL with its own tools.")
     try:
         if args.command in ("setup", "create-super-admin"):
             _account_command(args.command)

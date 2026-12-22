@@ -38,6 +38,21 @@ jobs:
             --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /tmp:size=256m,mode=1777,nosuid,nodev,noexec \
             copera:ci-test
+      - name: Run the same tests on PostgreSQL, which the hosted site uses
+        run: |
+          docker network create --internal copera-ci-db
+          docker run -d --name copera-ci-postgres --network copera-ci-db -e POSTGRES_HOST_AUTH_METHOD=trust \
+            --tmpfs /var/lib/postgresql/data:size=1g postgres:17-alpine
+          trap 'docker rm -f copera-ci-postgres || true; docker network rm copera-ci-db || true' EXIT
+          for attempt in $(seq 1 30); do
+            if docker exec copera-ci-postgres pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker run --rm --network container:copera-ci-postgres --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:size=256m,mode=1777,nosuid,nodev,noexec \
+            -e SMX_TEST_POSTGRES=postgresql://postgres@127.0.0.1:5432/postgres \
+            copera:ci-test python tests/run_on_postgres.py
       - name: Verify complete backup and safe restore against synthetic data
         run: |
           docker run --rm -i --network none --read-only \

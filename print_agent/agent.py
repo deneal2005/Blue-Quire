@@ -26,6 +26,7 @@ from pathlib import Path
 AGENT_VERSION = "1.0.0"
 PAGE_LIST = re.compile(r"^(?:\d+(?:-\d+)?)(?:,\d+(?:-\d+)?)*$")
 MAX_DOCUMENT_BYTES = 100 * 1024 * 1024
+DOWNLOAD_PIECE_BYTES = 4_000_000
 
 
 def config_directory() -> Path:
@@ -90,13 +91,28 @@ def _require_safe_server(url: str) -> str:
     return url.rstrip("/")
 
 
-def api_request(config_value: dict, method: str, path: str, payload: dict | None = None,
-                max_bytes: int = 1024 * 1024) -> tuple[dict | None, bytes]:
+def download_document(config_value: dict, job_id: str) -> bytes:
+    """Fetch a file in pieces, because the server's host may limit one response."""
+    path, data, total = f"/api/agent/jobs/{job_id}/document", b"", None
+    while total is None or len(data) < total:
+        progress: dict = {}
+        _, piece = api_request(config_value, "GET", path, max_bytes=MAX_DOCUMENT_BYTES, start=len(data), progress=progress)
+        data += piece
+        total = progress.get("total", len(data))
+        if not piece or len(data) > MAX_DOCUMENT_BYTES:
+            raise RuntimeError("The document could not be downloaded completely.")
+    return data
+
+
+def api_request(config_value: dict, method: str, path: str, payload: dict | None = None, max_bytes: int = 1024 * 1024,
+                start: int | None = None, progress: dict | None = None) -> tuple[dict | None, bytes]:
     if not path.startswith("/api/agent/") or "?" in path or "#" in path or ".." in path:
         raise ValueError("Invalid Print Agent API path.")
     url = _require_safe_server(config_value["server_url"]) + path
     headers = {"Authorization": f"Bearer {config_value['token']}", "Accept": "application/json"}
     data = None
+    if start is not None:
+        headers["Range"] = f"bytes={start}-{start + DOWNLOAD_PIECE_BYTES - 1}"
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload, separators=(",", ":")).encode()
@@ -107,6 +123,9 @@ def api_request(config_value: dict, method: str, path: str, payload: dict | None
             if len(body) > max_bytes:
                 raise RuntimeError("Server response exceeded the configured size limit.")
             content_type = response.headers.get_content_type()
+            span = re.fullmatch(r"bytes [0-9]+-[0-9]+/([0-9]{1,10})", response.headers.get("Content-Range", ""))
+            if progress is not None and response.status == 206 and span:
+                progress["total"] = int(span[1])
     except urllib.error.HTTPError as exc:
         raw = exc.read(65536)
         try:
@@ -373,7 +392,7 @@ def process_job(config_value: dict, job: dict, logger: logging.Logger) -> str | 
     content_type, data = None, b""
     try:
         # The job ID is a server-generated UUID; the download path is constrained to this agent API.
-        _, data = api_request(config_value, "GET", f"/api/agent/jobs/{job_id}/document", max_bytes=MAX_DOCUMENT_BYTES)
+        data = download_document(config_value, job_id)
         _page_count_hint(data)
         suffix = ".pdf" if data.startswith(b"%PDF-") else ".jpg" if data.startswith(b"\xff\xd8\xff") else ".png"
         with tempfile.TemporaryDirectory(prefix="smx-print-") as directory:

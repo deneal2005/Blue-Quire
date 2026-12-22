@@ -73,9 +73,9 @@ def pair_agent(conn: sqlite3.Connection, code: str, name: str) -> dict:
         raise ValueError("This pairing code is expired or has already been used.")
     _active_shop(conn, row["shop_id"])
     token, agent_id = random_token(48), str(uuid.uuid4())
-    conn.execute("UPDATE pairing_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL",
-                 (now_iso(), digest(code)))
-    if conn.execute("SELECT changes()").fetchone()[0] != 1:
+    used = conn.execute("UPDATE pairing_codes SET consumed_at = ? WHERE code_hash = ? AND consumed_at IS NULL",
+                        (now_iso(), digest(code)))
+    if used.rowcount != 1:
         raise ValueError("This pairing code has already been used.")
     conn.execute(
         "INSERT INTO print_agents(id, shop_id, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)",

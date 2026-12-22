@@ -163,7 +163,8 @@ def render_document(path, settings, expected_pages, preview_side=None):
     if not _SLOTS.acquire(blocking=False):
         raise ValueError('Print layout preparation is busy. Try again shortly.')
     try:
-        with tempfile.TemporaryDirectory(prefix='copera-layout-') as tmp:
+        from .documents import on_disk
+        with on_disk(path) as path, tempfile.TemporaryDirectory(prefix='copera-layout-') as tmp:
             root = Path(tmp)
             payload = json.dumps({'settings': settings, 'expected_pages': expected_pages, 'preview_side': preview_side})
             env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'LANG', 'LC_ALL') if k in os.environ}

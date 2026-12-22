@@ -324,6 +324,61 @@ function recentTicket() {
   return "";
 }
 
+// The host may limit one request to about 4.5 MB, so larger files travel in pieces.
+const CHUNK_BYTES = 4000000;
+// Sends one request with progress. `track.xhr` always holds the live request, so Cancel works.
+function sendUpload(url, body, headers, track, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = track.xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.timeout = 120000;
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = event => { if (event.lengthComputable) onProgress?.(event.loaded); };
+    xhr.onload = () => {
+      let response;
+      try { response = JSON.parse(xhr.responseText); } catch { response = {}; }
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(response);
+      const error = new Error(response?.error?.message || "Upload failed.");
+      error.code = response?.error?.code; error.status = xhr.status;
+      reject(error);
+    };
+    xhr.onerror = () => reject(new Error("Upload interrupted. Check your connection and try again."));
+    xhr.onabort = () => reject(new Error("Upload cancelled."));
+    xhr.ontimeout = () => reject(new Error("Upload timed out. We need to check which files reached the shop before trying again."));
+    xhr.send(body);
+  });
+}
+async function uploadDocument(file, path, track = {}, onProgress = () => {}) {
+  const base = `/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`, headers = { "X-Order-Draft": state.draftToken };
+  if (file.size <= CHUNK_BYTES) {
+    const form = new FormData();
+    form.append("files", file, file.name);
+    return sendUpload(base + path, form, headers, track, sent => onProgress(Math.min(1, sent / file.size)));
+  }
+  const upload = crypto.randomUUID(), parts = Math.ceil(file.size / CHUNK_BYTES);
+  for (let part = 0; part < parts; part += 1) {
+    const start = part * CHUNK_BYTES;
+    await sendUpload(`${base}/parts?upload=${upload}&part=${part}`, file.slice(start, start + CHUNK_BYTES), { ...headers, "Content-Type": "application/octet-stream" },
+      track, sent => onProgress(Math.min(1, (start + sent) / file.size)));
+  }
+  return sendUpload(base + path, JSON.stringify({ upload_id: upload, parts, name: file.name }), { ...headers, "Content-Type": "application/json" }, track);
+}
+// Reads a private file, asking for the rest when the first answer is only a piece of it.
+async function fetchFile(url, options, fallback) {
+  const pieces = [];
+  let size = 0, total = 1, type = "";
+  while (size < total) {
+    const response = await fetch(url, { ...options, headers: { ...options.headers, Range: `bytes=${size}-${size + CHUNK_BYTES - 1}` } });
+    if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || fallback); }
+    const piece = await response.blob();
+    type = response.headers.get("content-type") || piece.type;
+    total = response.status === 206 ? Number(response.headers.get("content-range")?.split("/")[1]) : piece.size;
+    if (!piece.size || !Number.isSafeInteger(total)) throw new Error(fallback);
+    pieces.push(piece); size += piece.size;
+  }
+  return new Blob(pieces, { type });
+}
+
 async function ensureDraft() {
   if (state.draftToken) return;
   const response = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/drafts`, {
@@ -409,41 +464,17 @@ function uploadFiles(files) {
   state.uploadXhr = new XMLHttpRequest();
   void ensureDraft().then(async () => {
     for (const [index, file] of chosen.entries()) {
-      const xhr = state.uploadXhr = new XMLHttpRequest();
-      const result = await new Promise((resolve, reject) => {
-    const form = new FormData();
-    form.append("files", file, file.name);
-    const uploadZone = document.querySelector(".upload-zone");
-    if (uploadZone) {
-      uploadZone.setAttribute("aria-busy", "true");
-      uploadZone.innerHTML = `<span class="upload-icon upload-working">${icon("upload")}</span><h3>Uploading ${index + 1} of ${chosen.length}</h3><p>${esc(file.name)} · Keep this page open while it is checked.</p><progress class="upload-progress" max="100" aria-label="Upload progress"></progress><p class="micro" data-upload-meter role="status">Uploading…</p><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
-    }
-    xhr.open("POST", `/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`);
-    xhr.timeout = 120000;
-    xhr.setRequestHeader("X-Order-Draft", state.draftToken);
-    xhr.upload.onprogress = (event) => {
-      const progress = document.querySelector(".upload-progress");
-      if (progress && event.lengthComputable && event.total > 0) {
-        progress.value = Math.round((event.loaded / event.total) * 100);
-        const meter = document.querySelector("[data-upload-meter]");
-        if (meter) meter.textContent = progress.value === 100 ? "Checking documents…" : `${progress.value}% uploaded`;
+      const uploadZone = document.querySelector(".upload-zone");
+      if (uploadZone) {
+        uploadZone.setAttribute("aria-busy", "true");
+        uploadZone.innerHTML = `<span class="upload-icon upload-working">${icon("upload")}</span><h3>Uploading ${index + 1} of ${chosen.length}</h3><p>${esc(file.name)} · Keep this page open while it is checked.</p><progress class="upload-progress" max="100" aria-label="Upload progress"></progress><p class="micro" data-upload-meter role="status">Uploading…</p><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
       }
-    };
-    xhr.onload = () => {
-      let response;
-      try { response = JSON.parse(xhr.responseText); } catch { response = {}; }
-      if (xhr.status < 200 || xhr.status >= 300) {
-        const error = new Error(response?.error?.message || "Upload failed.");
-        error.code = response?.error?.code; error.status = xhr.status;
-        reject(error);
-      }
-      else resolve(response);
-    };
-    xhr.onerror = () => { state.uploadXhr = null; reject(new Error("Upload interrupted. Check your connection and try again.")); };
-    xhr.onabort = () => { state.uploadXhr = null; reject(new Error("Upload cancelled.")); };
-    xhr.ontimeout = () => { state.uploadXhr = null; reject(new Error("Upload timed out. We need to check which files reached the shop before trying again.")); };
-    document.querySelector("[data-cancel-upload]")?.addEventListener("click", () => xhr.abort());
-    xhr.send(form);
+      const track = { get xhr() { return state.uploadXhr; }, set xhr(value) { state.uploadXhr = value; } };
+      document.querySelector("[data-cancel-upload]")?.addEventListener("click", () => track.xhr?.abort());
+      const result = await uploadDocument(file, "", track, share => {
+        const progress = document.querySelector(".upload-progress"), meter = document.querySelector("[data-upload-meter]");
+        if (progress) progress.value = Math.round(share * 100);
+        if (meter) meter.textContent = share >= 1 ? "Checking documents…" : `${Math.round(share * 100)}% uploaded`;
       });
       state.documents.push(...result.documents.map(doc => ({...doc, localPreviewUrl: URL.createObjectURL(file)})));
     }
@@ -553,7 +584,7 @@ function renderCustomerOrder() {
   const blocked = !state.shop.available || !state.shop.pricing_ready || state.restoreError || state.customerBusy;
   const hasFiles = state.documents.length > 0;
   const upload = `<section class="surface panel"><div class="panel-head"><div><h2 data-document-heading>${icon("file")}${hasFiles ? "Your print settings" : "Your documents"}</h2><p>${hasFiles ? "Check each file’s layout and price before you review your order." : "Choose the documents you want the shop to print."}</p></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} / ${state.shop.max_files} files</span>` : ""}</div>
-    ${state.shop.available ? "" : state.shop.approved === false ? renderNotice("This shop is getting ready and cannot take orders yet. Please check back soon.") : renderNotice("The shop has temporarily paused new orders. Please try again later.", "error")}
+    ${state.shop.trial ? renderNotice("This is a trial website. Please upload test files only, not private documents.") : ""}${state.shop.available ? "" : state.shop.approved === false ? renderNotice("This shop is getting ready and cannot take orders yet. Please check back soon.") : renderNotice("The shop has temporarily paused new orders. Please try again later.", "error")}
     ${state.shop.pricing_ready ? "" : renderNotice("This shop has not finished configuring print prices yet. Please ask at the counter.", "error")}
     ${state.restoreError ? `<div class="notice error" role="alert"><div>${esc(state.restoreError)}<div class="detail-actions"><button class="btn secondary small" type="button" data-retry-restore>Retry recovery</button></div></div></div>` : ""}
     ${hasFiles ? `<div class="file-list document-list">${state.documents.map(renderDocumentCard).join("")}</div>` : ""}
@@ -679,12 +710,7 @@ function chooseReplacement(id) {
     if (main) { main.inert = true; main.setAttribute("aria-busy", "true"); }
     document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; });
     try {
-      const form = new FormData(); form.append("files", file, file.name);
-      const response = await fetch(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/replace`, {
-        method: "POST", headers: {"X-Order-Draft": state.draftToken}, body: form,
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error?.message || "Replacement failed.");
+      const result = await uploadDocument(file, `/${encodeURIComponent(id)}/replace`);
       const old = state.documents.find(doc => doc.id === id);
       if (old?.localPreviewUrl) URL.revokeObjectURL(old.localPreviewUrl);
       state.documents = state.documents.map(doc => doc.id === id ? {...result.document, localPreviewUrl: URL.createObjectURL(file)} : doc);
@@ -1755,11 +1781,9 @@ async function resolvePrintJob(jobId, result, required = false) {
 async function openAdminDocument(orderId, documentId, preview, original = false) {
   const ctx = viewContext("preview");
   try {
-    const response = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(documentId)}/${original ? "original" : "print"}`, {
+    const blob = await fetchFile(`/api/admin/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(documentId)}/${original ? "original" : "print"}`, {
       credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store",
-    });
-    if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || "Document could not be opened."); }
-    const blob = await response.blob();
+    }, "Document could not be opened.");
     if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
     const url = URL.createObjectURL(blob);
     if (!preview) {
