@@ -23,6 +23,14 @@ const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
 assert.match(app, /startApplication\(\);\s*$/);
 vm.runInContext(app.replace(/startApplication\(\);\s*$/, ""), context);
 const evaluate = (source) => vm.runInContext(source, context);
+// Navigation animations only run on meaningful changes. A repricing or poll
+// never replays a view transition; backward movement is distinct.
+assert.equal(evaluate('stageTransition("", "upload")'),"enter");
+assert.equal(evaluate('stageTransition("upload", "configure")'),"forward");
+assert.equal(evaluate('stageTransition("configure", "configure")'),"");
+assert.equal(evaluate('stageTransition("checkout", "configure")'),"back");
+assert.equal(evaluate('stageTransition("checkout", "ticket")'),"forward");
+
 // Brand surfaces share the new product name and one canonical icon. Preserve
 // the legacy session key tested below so saved customer tickets survive the rebrand.
 assert.match(evaluate('wordmark("Shop workspace")'), /Blue Quire/);

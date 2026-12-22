@@ -47,6 +47,27 @@ const pretty = (value) => {
 };
 const sizeLabel = (bytes) => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 
+// Animate meaningful navigation only, never polling, repricing, or repainting
+// an unchanged view. Motion is an enhancement; the DOM and state update first.
+const CUSTOMER_STAGES = ["upload", "configure", "checkout", "ticket"];
+function stageTransition(previous, next) {
+  if (previous === next) return "";
+  if (!CUSTOMER_STAGES.includes(previous)) return "enter";
+  return CUSTOMER_STAGES.indexOf(next) < CUSTOMER_STAGES.indexOf(previous) ? "back" : "forward";
+}
+function reduceMotion() {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+function revealHeading(element) {
+  if (!element || state.modal) return;
+  element.tabIndex = -1;
+  element.focus({preventScroll:true});
+  element.scrollIntoView({block:"start",behavior:reduceMotion() ? "auto" : "smooth"});
+}
+function displayQuoteKey() {
+  return state.quote?.needs_review ? "review" : state.quote ? String(state.quote.total_paise) : "";
+}
+
 function toast(message, kind = "") {
   let region = document.querySelector(".toast-region");
   if (!region) {
@@ -61,7 +82,12 @@ function toast(message, kind = "") {
   if (kind === "error") item.setAttribute("role", "alert");
   item.textContent = message;
   region.append(item);
-  setTimeout(() => item.remove(), 4200);
+  // Give error messages longer to read; fade out without shifting the page.
+  setTimeout(() => {
+    if (!item.isConnected) return;
+    if (reduceMotion()) item.remove();
+    else { item.classList.add("toast-exit"); setTimeout(() => item.remove(), 180); }
+  }, kind === "error" ? 6500 : 4200);
 }
 
 async function api(path, options = {}) {
@@ -180,12 +206,22 @@ function renderCustomerShell(content, stage = state.customerStage) {
     checkout: "Check your files and total before placing your order.",
   };
   document.title = `${title || "Print ticket"} · ${state.shop.name} | Blue Quire`;
-  root.innerHTML = `<main class="customer-page ${["upload", "configure", "checkout"].includes(stage) ? "with-mobile-order" : ""}"><div class="customer-wrap">${customerHeader()}
+  const previousStage = root.dataset.customerStage || "";
+  const previousQuote = root.dataset.quoteDisplay;
+  const transition = stageTransition(previousStage, stage);
+  root.dataset.customerStage = stage;
+  root.dataset.quoteDisplay = displayQuoteKey();
+  root.innerHTML = `<main data-customer-stage="${stage}" class="customer-page ${["upload", "configure", "checkout"].includes(stage) ? "with-mobile-order" : ""}"><div class="customer-wrap">${customerHeader()}
     ${title ? `<section class="customer-hero ${stage === "upload" ? "" : "compact"}">
       <div class="hero-copy"><span class="hero-label">${stage === "upload" ? "ONLINE PRINT ORDERS" : stage === "configure" ? "DOCUMENT OPTIONS" : "ORDER CHECKOUT"}</span><h1>${title}</h1><p>${instructions[stage]}</p></div>
       ${stage === "upload" ? printerArt() : ""}
     </section>` : ""}
     ${location.pathname === "/track" ? "" : renderSteps(stage)}${content}</div>${["upload", "configure", "checkout"].includes(stage) ? mobileOrderBar(stage) : ""}</main>`;
+  const page = root.querySelector("[data-customer-stage]");
+  if (transition) page.dataset.transition = transition;
+  if (previousStage === stage && previousQuote !== undefined && previousQuote !== displayQuoteKey() && state.quote) {
+    page.querySelectorAll(".summary-total, .mobile-total").forEach(element => element.classList.add("quote-updated"));
+  }
 }
 
 function customerAside(checkoutAction = "") {
@@ -342,6 +378,7 @@ async function restoreDraft({ recoveryOnly = false } = {}) {
 
 function uploadFiles(files) {
   const chosen = Array.from(files || []);
+  const firstUpload = !state.documents.length;
   if (!chosen.length || state.redirectingToTicket || state.uploadXhr || state.customerBusy || state.restoreError) return;
   if (!state.shop?.available || !state.shop?.pricing_ready) {
     toast("This shop is not accepting online print orders right now.", "error");
@@ -412,6 +449,9 @@ function uploadFiles(files) {
     await refreshQuote();
     state.uploadXhr = null;
     renderCustomerOrder();
+    if (firstUpload && state.documents.length && !state.redirectingToTicket) {
+      revealHeading(document.querySelector("[data-document-heading]"));
+    }
   }).catch((error) => {
     state.uploadXhr = null;
     if (error.code === "draft_expired" || error.code === "draft_not_found") clearDraft();
@@ -478,19 +518,20 @@ function renderCustomerOrder() {
   state.customerStage = state.documents.length ? "configure" : "upload";
   const last = recentTicket();
   const blocked = !state.shop.available || !state.shop.pricing_ready || state.restoreError || state.customerBusy;
-  const upload = `<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Your documents</h2><p>Choose the documents you want the shop to print.</p></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} / ${state.shop.max_files} files</span>` : ""}</div>
+  const hasFiles = state.documents.length > 0;
+  const upload = `<section class="surface panel"><div class="panel-head"><div><h2 data-document-heading>${icon("file")}${hasFiles ? "Your print settings" : "Your documents"}</h2><p>${hasFiles ? "Check each file’s layout and price before you review your order." : "Choose the documents you want the shop to print."}</p></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} / ${state.shop.max_files} files</span>` : ""}</div>
     ${state.shop.available ? "" : renderNotice("The shop has temporarily paused new orders. Please try again later.", "error")}
     ${state.shop.pricing_ready ? "" : renderNotice("This shop has not finished configuring print prices yet. Please ask at the counter.", "error")}
     ${state.restoreError ? `<div class="notice error" role="alert"><div>${esc(state.restoreError)}<div class="detail-actions"><button class="btn secondary small" type="button" data-retry-restore>Retry recovery</button></div></div></div>` : ""}
-    <div class="upload-zone ${blocked ? "unavailable" : ""}" role="group" aria-label="Upload print documents">
+    ${hasFiles ? `<div class="file-list document-list">${state.documents.map(renderDocumentCard).join("")}</div>` : ""}
+    <div class="upload-zone ${hasFiles ? "upload-zone-compact" : ""} ${blocked ? "unavailable" : ""}" role="group" aria-label="Upload print documents">
       <span class="upload-icon">${icon("upload")}</span>
       <h3>${state.documents.length ? "Add more files" : '<span class="drop-label">Drag and drop files here</span><span class="tap-label">Choose files to print</span>'}</h3>
       <p>${state.shop.formats.map(format => esc(format.toUpperCase())).join(", ")} · Up to ${sizeLabel(state.shop.max_file_bytes)} per file</p>
-      <button class="btn accent" type="button" data-browse ${blocked ? "disabled" : ""}>${icon("upload")} Browse files</button>
+      <button class="btn ${hasFiles ? "secondary" : "accent"}" type="button" data-browse ${blocked ? "disabled" : ""}>${icon("upload")} ${hasFiles ? "Add files" : "Browse files"}</button>
       <input id="file-picker" hidden type="file" accept="${state.shop.formats.map(format => `.${esc(format)}`).join(",")}" multiple ${blocked ? "disabled" : ""}>
       <span class="micro upload-limit">Up to ${esc(state.shop.max_files)} documents per order</span>
     </div>
-    ${state.documents.length ? `<div class="file-list spaced">${state.documents.map(renderDocumentCard).join("")}</div>` : ""}
     ${state.quoteError && state.documents.length ? `<div class="notice error" role="alert"><div>${esc(state.quoteError)} <div class="detail-actions"><button class="btn secondary small" type="button" data-retry-quote>Retry price calculation</button></div></div></div>` : ""}
     <div class="privacy micro">${icon("shield")}<span>Only upload files you are permitted to share. Authorised shop staff may access them to process and print. Avoid unnecessary sensitive information. <a href="/legal#privacy">Privacy</a> · <a href="/legal#acceptable-use">Acceptable use</a></span></div>
   </section>`;
@@ -525,8 +566,7 @@ function bindCustomerUpload() {
   document.querySelectorAll("[data-go-checkout]").forEach(button => button.addEventListener("click", () => {
     if (customerActionDisabled()) return;
     state.customerStage = "checkout";
-    void renderCheckout();
-    window.scrollTo(0, 0);
+    void renderCheckout().then(() => revealHeading(document.querySelector('[data-customer-stage="checkout"] h1')));
   }));
   document.querySelector("[data-retry-restore]")?.addEventListener("click", async (event) => {
     event.currentTarget.disabled = true; if (!await restoreDraft()) renderCustomerOrder();
@@ -547,7 +587,7 @@ async function saveDocumentSetting(id, key, value) {
   state.customerBusy = true;
   main.inert = true;
   main.setAttribute("aria-busy", "true");
-  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; button.textContent = "Updating price…"; });
+  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; button.textContent = "Updating price…"; button.classList.add("action-pending"); });
   try {
     const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/settings`, {
       method: "PATCH", headers: { "X-Order-Draft": state.draftToken }, body: { settings },
@@ -632,13 +672,13 @@ async function openUploadedPreview(id) {
     ["color", "Color", [["bw","Black & white"],["color","Color"]]],
     ["orientation", "Orientation", [["auto","Auto"],["portrait","Portrait"],["landscape","Landscape"]]],
   ];
-  let url = null, controller, page = 1, total = 1;
+  let url = null, pendingUrl = null, controller, page = 1, total = 1;
   const currentValue = (key) => getDoc()?.settings?.[key] ?? (key === "pages_per_sheet" ? 1 : key === "color" ? "bw" : "auto");
   showModal(`Print preview · ${doc.original_name}`, `<p class="micro" data-preview-summary aria-live="polite"></p>
     <div class="preview-tools">${controls.map(([key,label,options]) => `<label>${label} <select data-preview-setting="${key}">${options.map(([value,text]) => `<option value="${value}" ${String(currentValue(key)) === String(value) ? "selected" : ""}>${text}</option>`).join("")}</select></label>`).join("")}</div>
     <div class="preview-tools"><button class="btn secondary small" type="button" data-prev>Previous</button><span role="status" data-preview-position></span><button class="btn secondary small" type="button" data-next>Next</button><label>Zoom <select data-zoom aria-label="Preview zoom"><option value="100">Fit</option><option value="125">125%</option><option value="150">150%</option><option value="200">200%</option></select></label></div>
-    <div class="preview-stage" aria-busy="true"><p role="status">Preparing your print layout…</p></div>
-    <p class="micro" data-preview-count></p>`, () => { controller?.abort(); if (url) URL.revokeObjectURL(url); });
+    <div class="preview-frame"><div class="preview-stage" aria-busy="true"></div><div class="preview-status" data-preview-status role="status" aria-live="polite"><span class="loading-spinner" aria-hidden="true"></span><span data-preview-message>Preparing your print layout…</span></div></div>
+    <p class="micro" data-preview-count></p>`, () => { controller?.abort(); if (url) URL.revokeObjectURL(url); if (pendingUrl) { URL.revokeObjectURL(pendingUrl); pendingUrl = null; } });
   const modal = state.modal;
   modal.querySelector('.modal').classList.add('preview-modal');
   const stage = modal.querySelector('.preview-stage'), prev = modal.querySelector('[data-prev]'), next = modal.querySelector('[data-next]');
@@ -652,13 +692,16 @@ async function openUploadedPreview(id) {
   }
   function setBusy(busy, message = "Preparing your print layout…") {
     stage.setAttribute("aria-busy", String(busy));
-    if (busy) stage.innerHTML = `<p role="status">${esc(message)}</p>`;
+    modal.querySelector("[data-preview-status]").hidden = !busy;
+    if (busy) modal.querySelector("[data-preview-message]").textContent = message;
+    modal.querySelector("[data-zoom]").disabled = busy;
     selects.forEach(select => { select.disabled = busy; });
     prev.disabled = busy || page <= 1;
     next.disabled = busy || page >= total;
   }
   const render = async () => {
     controller?.abort(); controller = new AbortController();
+    const requestController = controller;
     setBusy(true);
     try {
       const response = await fetch(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/preview?page=${page}`, {
@@ -668,17 +711,28 @@ async function openUploadedPreview(id) {
       const count = Number(response.headers.get("X-Preview-Pages"));
       if (!Number.isInteger(count) || count < page || response.headers.get("Content-Type")?.split(";")[0] !== "image/png") throw new Error("Invalid print preview response.");
       const blob = await response.blob();
-      if (!modal.isConnected) return;
+      if (!modal.isConnected || controller !== requestController) return;
+      pendingUrl = URL.createObjectURL(blob);
+      const image = document.createElement("img");
+      image.alt = `Printed side ${page} of ${count}`;
+      image.decoding = "async";
+      image.src = pendingUrl;
+      // Decode before replacing the visible page so the preview does not flash.
+      if (typeof image.decode === "function") await image.decode();
+      if (!modal.isConnected || controller !== requestController) return;
+      image.style.width = `${modal.querySelector('[data-zoom]').value}%`;
+      stage.replaceChildren(image);
+      stage.classList.toggle("preview-fit", modal.querySelector("[data-zoom]").value === "100");
+      stage.scrollTop = 0; stage.scrollLeft = 0;
       if (url) URL.revokeObjectURL(url);
-      url = URL.createObjectURL(blob); total = count;
-      stage.innerHTML = `<img alt="Printed side ${page} of ${total}" src="${url}">`;
-      stage.querySelector("img").style.width = `${modal.querySelector('[data-zoom]').value}%`;
+      url = pendingUrl; pendingUrl = null; total = count;
     } catch(error) {
-      if (error.name === "AbortError" || !modal.isConnected) return;
+      if (pendingUrl) { URL.revokeObjectURL(pendingUrl); pendingUrl = null; }
+      if (error.name === "AbortError" || !modal.isConnected || controller !== requestController) return;
       stage.innerHTML = `<div role="alert">${esc(error.message)} <button class="btn secondary small" type="button" data-retry-preview>Retry</button></div>`;
       stage.querySelector("[data-retry-preview]").onclick = render;
     } finally {
-      if (!modal.isConnected) return;
+      if (!modal.isConnected || controller !== requestController) return;
       modal.querySelector("[data-preview-position]").textContent = `Side ${page} of ${total}`;
       setBusy(false);
     }
@@ -698,7 +752,12 @@ async function openUploadedPreview(id) {
   });
   prev.onclick = () => { if (page>1) {page--;void render();} };
   next.onclick = () => { if (page<total) {page++;void render();} };
-  modal.querySelector("[data-zoom]").onchange = event => { const img = stage.querySelector("img"); if (img) img.style.width = `${event.target.value}%`; };
+  modal.querySelector("[data-zoom]").onchange = event => {
+    const img = stage.querySelector("img");
+    stage.classList.toggle("preview-fit", event.target.value === "100");
+    if (img) img.style.width = `${event.target.value}%`;
+    if (event.target.value === "100") { stage.scrollTop = 0; stage.scrollLeft = 0; }
+  };
   syncSummary();
   await render();
 }
@@ -726,7 +785,7 @@ async function renderCheckout(reviewNotice = "") {
   document.getElementById("customer-name")?.addEventListener("input", (event) => { state.checkout.name = event.target.value; });
   document.getElementById("customer-phone")?.addEventListener("input", (event) => { state.checkout.phone = event.target.value; });
   document.querySelectorAll("[name=payment-method]").forEach(input => input.addEventListener("change", () => { if (input.checked) state.checkout.method = input.value; }));
-  document.querySelector("[data-back-upload]")?.addEventListener("click", () => { if (!state.placingOrder) { state.customerStage = "configure"; renderCustomerOrder(); } });
+  document.querySelector("[data-back-upload]")?.addEventListener("click", () => { if (!state.placingOrder) { state.customerStage = "configure"; renderCustomerOrder(); revealHeading(document.querySelector("[data-document-heading]")); } });
   document.querySelectorAll("[data-place-order]").forEach(button => button.addEventListener("click", () => void placeOrder()));
 }
 
@@ -735,7 +794,7 @@ async function placeOrder() {
   if (!buttons.length || customerActionDisabled("checkout")) return;
   state.placingOrder = true;
   const labels = buttons.map(button => button.textContent);
-  buttons.forEach(button => { button.disabled = true; button.textContent = "Placing order…"; });
+  buttons.forEach(button => { button.disabled = true; button.textContent = "Placing order…"; button.classList.add("action-pending"); });
   const paymentMethod = state.quote?.needs_review ? "review" : document.querySelector("[name=payment-method]:checked")?.value;
   const customerMain = document.querySelector(".customer-main");
   if (customerMain) { customerMain.inert = true; customerMain.setAttribute("aria-busy", "true"); }
@@ -767,7 +826,7 @@ async function placeOrder() {
       return;
     }
     toast(error.message, "error");
-    buttons.forEach((button, index) => { button.disabled = false; button.textContent = labels[index]; });
+    buttons.forEach((button, index) => { button.disabled = false; button.textContent = labels[index]; button.classList.remove("action-pending"); });
     if (customerMain) { customerMain.inert = false; customerMain.removeAttribute("aria-busy"); }
   } finally {
     if (!state.redirectingToTicket) state.placingOrder = false;
@@ -1152,7 +1211,12 @@ function ownerContent(html) {
   const content = document.getElementById("owner-content");
   if (!content) return;
   if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
+  const motionKey = `${state.ownerView}:${state.selectedOrder || ""}:${state.ownerView === "settings" ? state.settingsTab : ""}`;
+  const changed = content.dataset.motionKey !== motionKey;
+  content.dataset.motionKey = motionKey;
   content.innerHTML = html;
+  content.classList.remove("workspace-enter");
+  if (changed) content.classList.add("workspace-enter");
   const requirements = {
     "orders.view": "[data-go-orders], [data-open-order], [data-ticket-open], [data-order-lane]",
     "orders.download": "[data-doc-preview], [data-doc-download], [data-doc-original]",
@@ -1311,6 +1375,8 @@ function setOwnerView(view) {
   state.ownerView = view;
   state.selectedOrder = null;
   renderOwnerShell();
+  // Deliberate nav changes jump to the new heading; background polling never does.
+  revealHeading(document.querySelector(".admin-heading h1"));
   void loadOwnerView();
 }
 
@@ -2076,7 +2142,7 @@ function showModal(title, content, cleanup = null) {
   document.body.classList.add("modal-open");
   document.querySelectorAll(".site-footer, .skip-link").forEach(element => { element.inert = true; });
   backdrop.querySelectorAll("[data-modal-close]").forEach(button => button.addEventListener("click", closeModal));
-  (backdrop.querySelector("input:not([type=hidden]), select, textarea") || backdrop.querySelector("[data-modal-close]"))?.focus();
+  (backdrop.querySelector("input:not([type=hidden]), select, textarea") || backdrop.querySelector("[data-modal-close]"))?.focus({preventScroll:true});
 }
 
 function closeModal() {
@@ -2087,7 +2153,7 @@ function closeModal() {
   document.body.classList.remove("modal-open");
   document.querySelectorAll(".site-footer, .skip-link").forEach(element => { element.inert = false; });
   state.modalCleanup?.(); state.modalCleanup = null;
-  if (state.previousFocus?.isConnected) state.previousFocus.focus();
+  if (state.previousFocus?.isConnected) state.previousFocus.focus({preventScroll:true});
   state.previousFocus = null;
 }
 
