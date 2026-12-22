@@ -79,7 +79,11 @@ async function until(expression,name,ms=30000) {
   throw new Error(`Timed out: ${name}. Page: ${body}. Browser: ${errors}`);
 }
 const click=selector=>evaluate(`(()=>{const all=[...document.querySelectorAll(${JSON.stringify(selector)})];(all.find(el=>el.getClientRects().length)||all[0]).click()})()`);
-const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});el.value=${JSON.stringify(value)};el.dispatchEvent(new Event("change",{bubbles:true}));return true})()`);
+async function select(selector,value) {
+  const target=JSON.stringify(selector);
+  await until(`document.querySelector(${target}) && !document.querySelector(${target}).disabled && !document.querySelector(${target}).closest('[inert]')`,`enabled control ${selector}`);
+  return evaluate(`(()=>{const el=document.querySelector(${target});if(el.disabled||el.closest('[inert]')) throw new Error('Control is not ready');el.value=${JSON.stringify(value)};el.dispatchEvent(new Event("change",{bubbles:true}));return true})()`);
+}
 
 (async()=>{
   const {targetId}=await cdp("Target.createTarget",{url:"about:blank"},null);
@@ -104,7 +108,7 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   await select('[data-doc-setting="sides"]',"double");
   await until("state.quote?.items?.[0]?.physical_sheets===2 && state.quote.total_paise===250 && !state.customerBusy","duplex sheet count and rupee quote");
   await click("[data-preview-upload]");
-  await until("document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 4'","real composed PNG preview");
+  await until("document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 4' && document.querySelector('.preview-stage')?.getAttribute('aria-busy')==='false' && document.querySelector('[data-preview-status]')?.hidden","real composed PNG preview");
   assert(await evaluate("document.querySelector('.preview-stage').classList.contains('preview-fit') && document.querySelector('[data-preview-status]').hidden"),"fit mode and loading state");
   // Delay only the next genuine preview fetch so we can verify the old image
   // remains mounted and covered by an explicit loading state, without racing.
@@ -117,16 +121,16 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   assert.equal(await evaluate("document.querySelector('.preview-stage img').style.width"),"150%");
   assert(await evaluate("!document.querySelector('.preview-stage').classList.contains('preview-fit')"),"zoom leaves fit mode");
   await select('[data-preview-setting="pages_per_sheet"]',"2");
-  await until("state.quote.items[0].physical_sheets===4 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 8' && document.querySelector('.preview-stage img')?.naturalWidth>0","live modal layout recomposes and reprices");
+  await until("state.quote.items[0].physical_sheets===4 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 8' && document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('.preview-stage')?.getAttribute('aria-busy')==='false' && document.querySelector('[data-preview-status]')?.hidden","live modal layout recomposes and reprices");
   assert.equal(await evaluate("document.querySelector('[data-zoom]').value"),"150");
   await select('[data-preview-setting="pages_per_sheet"]',"4");
-  await until("state.quote.items[0].physical_sheets===2 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 4' && document.querySelector('.preview-stage img')?.naturalWidth>0","live modal 4-up restored");
+  await until("state.quote.items[0].physical_sheets===2 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 4' && document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('.preview-stage')?.getAttribute('aria-busy')==='false' && document.querySelector('[data-preview-status]')?.hidden","live modal 4-up restored");
   await select('[data-preview-setting="orientation"]',"portrait");
-  await until("document.querySelector('.preview-stage img')?.naturalHeight>document.querySelector('.preview-stage img')?.naturalWidth","portrait preview changes actual composed image");
+  await until("document.querySelector('.preview-stage img')?.naturalHeight>document.querySelector('.preview-stage img')?.naturalWidth && document.querySelector('.preview-stage')?.getAttribute('aria-busy')==='false' && document.querySelector('[data-preview-status]')?.hidden","portrait preview changes actual composed image");
   await select('[data-preview-setting="color"]',"color");
-  await until("state.quote.total_paise===1000 && document.querySelector('.preview-stage img')?.naturalWidth>0","live color quote and rendering");
+  await until("state.quote.total_paise===1000 && document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('.preview-stage')?.getAttribute('aria-busy')==='false' && document.querySelector('[data-preview-status]')?.hidden","live color quote and rendering");
   await select('[data-preview-setting="color"]',"bw");
-  await until("state.quote.total_paise===250 && document.querySelector('.preview-stage img')?.naturalWidth>0","live grayscale returns original quote");
+  await until("state.quote.total_paise===250 && document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('.preview-stage')?.getAttribute('aria-busy')==='false' && document.querySelector('[data-preview-status]')?.hidden","live grayscale returns original quote");
   await cdp("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:2,mobile:true});
   await select('[data-zoom]',"100");
   await until("document.querySelector('.preview-stage.preview-fit img')?.naturalWidth>0 && document.querySelector('.preview-modal').getBoundingClientRect().width<=window.innerWidth+1","mobile preview fits screen");

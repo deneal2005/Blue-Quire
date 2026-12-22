@@ -672,7 +672,7 @@ async function openUploadedPreview(id) {
     ["color", "Color", [["bw","Black & white"],["color","Color"]]],
     ["orientation", "Orientation", [["auto","Auto"],["portrait","Portrait"],["landscape","Landscape"]]],
   ];
-  let url = null, pendingUrl = null, controller, page = 1, total = 1;
+  let url = null, pendingUrl = null, controller, page = 1, total = 1, previewBusy = false;
   const currentValue = (key) => getDoc()?.settings?.[key] ?? (key === "pages_per_sheet" ? 1 : key === "color" ? "bw" : "auto");
   showModal(`Print preview · ${doc.original_name}`, `<p class="micro" data-preview-summary aria-live="polite"></p>
     <div class="preview-tools">${controls.map(([key,label,options]) => `<label>${label} <select data-preview-setting="${key}">${options.map(([value,text]) => `<option value="${value}" ${String(currentValue(key)) === String(value) ? "selected" : ""}>${text}</option>`).join("")}</select></label>`).join("")}</div>
@@ -691,6 +691,7 @@ async function openUploadedPreview(id) {
     selects.forEach(select => { select.value = String(currentValue(select.dataset.previewSetting)); });
   }
   function setBusy(busy, message = "Preparing your print layout…") {
+    previewBusy = busy;
     stage.setAttribute("aria-busy", String(busy));
     modal.querySelector("[data-preview-status]").hidden = !busy;
     if (busy) modal.querySelector("[data-preview-message]").textContent = message;
@@ -739,6 +740,9 @@ async function openUploadedPreview(id) {
   };
   selects.forEach(select => select.onchange = async () => {
     const key = select.dataset.previewSetting;
+    // Native controls are disabled while rendering. Guard synthetic events or
+    // rapid accessibility input as well, keeping exactly one render in flight.
+    if (previewBusy) { select.value = String(currentValue(key)); return; }
     const value = key === "pages_per_sheet" ? Number(select.value) : select.value;
     setBusy(true, "Updating print layout and price…");
     await saveDocumentSetting(id, key, value);
@@ -750,9 +754,10 @@ async function openUploadedPreview(id) {
     await render();
     if (modal.isConnected) select.focus({preventScroll:true});
   });
-  prev.onclick = () => { if (page>1) {page--;void render();} };
-  next.onclick = () => { if (page<total) {page++;void render();} };
+  prev.onclick = () => { if (!previewBusy && page>1) {page--;void render();} };
+  next.onclick = () => { if (!previewBusy && page<total) {page++;void render();} };
   modal.querySelector("[data-zoom]").onchange = event => {
+    if (previewBusy) return;
     const img = stage.querySelector("img");
     stage.classList.toggle("preview-fit", event.target.value === "100");
     if (img) img.style.width = `${event.target.value}%`;
