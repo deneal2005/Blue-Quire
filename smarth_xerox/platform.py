@@ -21,6 +21,7 @@ def shop_rollups(conn):
            max(created_at) last_order_at FROM orders GROUP BY shop_id
         ), p AS (
           SELECT shop_id, sum(CASE WHEN status IN ('paid','captured') THEN amount_paise ELSE 0 END) gross_paise,
+           sum(CASE WHEN status IN ('paid','captured') AND paid_at IS NULL THEN amount_paise ELSE 0 END) undated_collected_paise,
            sum(CASE WHEN status IN ('paid','captured') AND paid_at >= :start AND paid_at < :end THEN amount_paise ELSE 0 END) today_collected_paise,
            sum(CASE WHEN status IN ('creation_unknown','amount_mismatch','duplicate_captured') THEN 1 ELSE 0 END) payment_exceptions
           FROM payments GROUP BY shop_id
@@ -40,11 +41,11 @@ def shop_rollups(conn):
         SELECT s.id,s.slug,s.name,s.status,s.created_at,
           coalesce(o.order_count,0) order_count,coalesce(o.today_orders,0) today_orders,
           coalesce(o.open_orders,0) open_orders,coalesce(o.failed_orders,0) failed_orders,o.last_order_at,
-          coalesce(p.gross_paise,0) gross_paise,coalesce(p.today_collected_paise,0) today_collected_paise,
+          coalesce(p.gross_paise,0) gross_paise,coalesce(p.today_collected_paise,0) today_collected_paise,coalesce(p.undated_collected_paise,0) undated_collected_paise,
           coalesce(r.refunded_paise,0) refunded_paise,coalesce(p.gross_paise,0)-coalesce(r.refunded_paise,0) net_paise,
           coalesce(p.payment_exceptions,0) payment_exceptions,coalesce(j.pending_jobs,0) pending_jobs,
           coalesce(j.exception_jobs,0) exception_jobs,coalesce(a.agent_count,0) agent_count,
-          coalesce(a.agents_online,0) agents_online,a.last_agent_seen,coalesce(m.member_count,0) member_count
+          CASE WHEN s.status = 'active' THEN coalesce(a.agents_online,0) ELSE 0 END agents_online,a.last_agent_seen,coalesce(m.member_count,0) member_count
         FROM shops s LEFT JOIN o ON o.shop_id=s.id LEFT JOIN p ON p.shop_id=s.id
         LEFT JOIN r ON r.shop_id=s.id LEFT JOIN j ON j.shop_id=s.id LEFT JOIN a ON a.shop_id=s.id
         LEFT JOIN m ON m.shop_id=s.id ORDER BY s.created_at DESC,s.id
@@ -53,7 +54,7 @@ def shop_rollups(conn):
 
 def analytics(conn):
     shops = shop_rollups(conn)
-    fields = ("order_count","today_orders","open_orders","failed_orders","gross_paise","today_collected_paise",
+    fields = ("order_count","today_orders","open_orders","failed_orders","gross_paise","today_collected_paise","undated_collected_paise",
               "refunded_paise","net_paise","payment_exceptions","pending_jobs","exception_jobs","agent_count","agents_online","member_count")
     total = {key: sum(row[key] for row in shops) for key in fields}
     total.update(shops=len(shops), active_shops=sum(row["status"]=="active" for row in shops),

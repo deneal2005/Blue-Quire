@@ -111,6 +111,18 @@ class CoreIntegrityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             selected_page_count("1-99999999999999999", None)
 
+    def test_pdf_parser_has_scrubbed_environment(self):
+        from types import SimpleNamespace
+        from smarth_xerox.documents import _page_count
+        def fake_run(args, **kwargs):
+            self.assertNotIn("RAZORPAY_KEY_SECRET", kwargs["env"])
+            self.assertNotIn("SMX_DATABASE", kwargs["env"])
+            self.assertTrue(kwargs["env"]["HOME"].endswith(Path(args[1]).parent.name))
+            kwargs["stdout"].write(b"Pages: 16\nEncrypted: no\n")
+            return SimpleNamespace(returncode=0)
+        with patch.dict(os.environ, {"RAZORPAY_KEY_SECRET": "synthetic-test-secret", "SMX_DATABASE": "synthetic-db"}), patch("smarth_xerox.documents.shutil.which",return_value="/usr/bin/pdfinfo"), patch("smarth_xerox.documents.subprocess.run",side_effect=fake_run):
+            self.assertEqual(_page_count(PDF,"pdf"),16)
+
     def test_storage_blocks_cross_tenant_and_oversized_drafts(self):
         draft, token, docs = self.draft()
         with self.assertRaises(ValueError):

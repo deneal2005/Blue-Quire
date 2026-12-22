@@ -18,5 +18,5 @@ Cross-cutting requirements: application-enforced `shop_id` scope on every privat
 - Discount support is a shop-wide percentage. Customer categories, time windows, bulk tiers, range-specific prices, paper types, and scanning are not implemented.
 - Shop profile supports contact details, instructions, availability, and estimated wait time. Logo upload, business hours, and holiday schedules are not implemented.
 - Notifications are in-app; SMS, email, and WhatsApp delivery are not configured.
-- Super-admin shop management and aggregate analytics are implemented. Subscription billing, platform settings, and a system-health console are not.
+- Super-admin console implements cross-shop analytics, order and agent monitoring, onboarding, suspension, and audit activity. Subscription billing, platform settings, and external infrastructure observability are not.
 - SQLite is single-instance only. Malware scanning and physical printer validation depend on deployment infrastructure and hardware.

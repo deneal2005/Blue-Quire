@@ -1337,3 +1337,8 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
 @media(prefers-reduced-motion:reduce){.platform-bar,.platform-metric{transition:none;}}
 
 .platform-table td.platform-reason{white-space:normal;min-width:100px;max-width:240px;overflow-wrap:anywhere;}
+/* Keep wide directory tables inside their own scroll regions at every width. */
+.platform-main .admin-content { grid-template-columns: minmax(0,1fr); min-width:0; }
+.platform-main .table-wrap { min-width:0; max-width:100%; }
+.platform-main .platform-panel { min-width:0; max-width:100%; }
+.platform-main .platform-mobile-nav { min-width:0; max-width:100%; }

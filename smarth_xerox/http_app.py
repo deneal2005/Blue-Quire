@@ -881,7 +881,7 @@ class Application:
             values.extend([f"%{search}%"] * 4)
         try:
             limit = max(1, min(100, int(query.get("limit", ["30"])[0])))
-            offset = max(0, int(query.get("offset", ["0"])[0]))
+            offset = max(0, min(2**63 - 1, int(query.get("offset", ["0"])[0])))
         except ValueError as exc:
             raise HttpError(400, "invalid_pagination", "Page size and offset must be whole numbers.") from exc
         where = " AND ".join(clauses)
@@ -995,7 +995,7 @@ class Application:
             return json_response(200, {"order": self._order_details(conn, shop["id"], segments[1])})
         if (len(segments) == 5 and segments[0] == "orders" and segments[2] == "documents"
                 and segments[4] in ("download", "original", "print") and method == "GET"):
-            _, shop, _ = self._admin_context(conn, headers, "orders.download")
+            user, shop, _ = self._admin_context(conn, headers, "orders.download")
             doc = conn.execute("SELECT * FROM documents WHERE shop_id = ? AND order_id = ? AND id = ?",
                                (shop["id"], segments[1], segments[3])).fetchone()
             if not doc:
@@ -1008,8 +1008,15 @@ class Application:
             except (OSError, ValueError) as error:
                 raise HttpError(410, "document_unavailable", "This private document is no longer available.") from error
             if segments[4] == "print" and "pages_per_sheet" in json.loads(doc["settings_json"]):
-                return self._prepared_document(path, doc)
-            return self._document_response(content, doc)
+                response = self._prepared_document(path, doc)
+            else:
+                response = self._document_response(content, doc)
+            # Log successful document access without file names, data or tokens.
+            from .accounts import log_action
+            with atomic(conn):
+                log_action(conn, shop["id"], user["id"], "document.accessed", "document", doc["id"],
+                           {"representation": segments[4]})
+            return response
         if len(segments) == 2 and segments[0] == "orders" and method == "PATCH":
             user, shop, _ = self._admin_context(conn, headers, "orders.manage")
             self._csrf(user, headers)
@@ -1598,8 +1605,8 @@ class Application:
             self._csrf(user, headers)
             status = "suspended" if segments[2] == "suspend" else "active"
             reason = self._json(body).get("reason", "")
-            if not isinstance(reason, str) or len(reason.strip()) > 300:
-                raise ValueError("Reason must contain at most 300 characters.")
+            if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 300:
+                raise ValueError("Provide a reason between 1 and 300 characters.")
             with atomic(conn):
                 changed = conn.execute("UPDATE shops SET status = ? WHERE id = ?", (status, segments[1])).rowcount
                 if not changed:

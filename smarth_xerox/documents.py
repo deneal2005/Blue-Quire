@@ -43,12 +43,18 @@ def _page_count(data: bytes, extension: str) -> int | None:
             path = Path(tmp) / "document.pdf"
             path.write_bytes(data)
             try:
-                result = subprocess.run([parser, str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        timeout=10, check=False)
+                # An untrusted parser must never inherit payment or server credentials.
+                env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL") if key in os.environ}
+                env.update({"HOME": tmp, "TMPDIR": tmp})
+                with (Path(tmp) / "info.txt").open("w+b") as output:
+                    result = subprocess.run([parser, str(path)], stdout=output, stderr=subprocess.DEVNULL,
+                                            timeout=10, check=False, env=env)
+                    output.seek(0)
+                    info = output.read(65536)
                 if result.returncode == 0:
-                    if re.search(rb"^Encrypted:\s*yes\b", result.stdout[:65536], re.MULTILINE):
+                    if re.search(rb"^Encrypted:\s*yes\b", info, re.MULTILINE):
                         return None
-                    match = re.search(rb"^Pages:\s+(\d{1,8})\s*$", result.stdout[:65536], re.MULTILINE)
+                    match = re.search(rb"^Pages:\s+(\d{1,8})\s*$", info, re.MULTILINE)
                     if match and int(match.group(1)) > 0:
                         return int(match.group(1))
             except (OSError, subprocess.TimeoutExpired):

@@ -76,7 +76,8 @@ async function until(expression,name,ms=30000) {
     await pause(200);
   }
   const body=await evaluate("document.body?.innerText?.slice(0,1500)").catch(()=>"(unavailable)");
-  throw new Error(`Timed out: ${name}. Page: ${body}. Browser: ${errors}`);
+  const layout=await evaluate("JSON.stringify({viewport:innerWidth,doc:document.documentElement.scrollWidth,wide:[...document.querySelectorAll('main, .admin-content, .platform-panel, .table-wrap, .platform-mobile-nav')].map(el=>({cls:el.className,client:el.clientWidth,scroll:el.scrollWidth,right:Math.round(el.getBoundingClientRect().right)}))})").catch(()=>"unknown");
+  throw new Error(`Timed out: ${name}. Page: ${body}. Layout: ${layout}. Browser: ${errors}`);
 }
 const click=selector=>evaluate(`(()=>{const all=[...document.querySelectorAll(${JSON.stringify(selector)})];(all.find(el=>el.getClientRects().length)||all[0]).click()})()`);
 async function select(selector,value) {

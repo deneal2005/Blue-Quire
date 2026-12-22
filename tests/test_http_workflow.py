@@ -118,6 +118,11 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(len(PdfReader(io.BytesIO(prepared)).pages), 4)
         self.assertEqual(self.call("GET", admin_route + "/original", headers=self.admin_headers())[1], pdf)
         self.assertEqual(self.call("GET", admin_route + "/print", headers={**self.admin_headers(), "X-Shop-Slug": "south-copy"})[0], 403)
+        with connect() as conn:
+            accesses = conn.execute("SELECT shop_id, actor_id, details_json FROM audit_log WHERE action='document.accessed' AND entity_id=?", (doc_id,)).fetchall()
+            self.assertEqual(len(accesses), 2)
+            self.assertTrue(all(r["shop_id"] == self.shop_id and r["actor_id"] == self.owner_id for r in accesses))
+            self.assertEqual({json.loads(r["details_json"])["representation"] for r in accesses}, {"original", "print"})
 
     def test_optional_binding_is_per_copy_and_requires_finishing_confirmation(self):
         import io
@@ -332,10 +337,11 @@ class HttpWorkflowTests(unittest.TestCase):
         self.assertEqual(status, 201, created)
         shop_id = created["shop"]["id"]
         self.assertEqual(self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {"reason":"test"})[0], 403)
+        self.assertEqual(self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {}, headers)[0], 422)
         status, suspended = self.call("POST", f"/api/super-admin/shops/{shop_id}/suspend", {"reason":"Test onboarding pause"}, headers)
         self.assertEqual(status, 200, suspended)
         self.assertEqual(suspended["shop"]["status"], "suspended")
-        status, active = self.call("POST", f"/api/super-admin/shops/{shop_id}/activate", {}, headers)
+        status, active = self.call("POST", f"/api/super-admin/shops/{shop_id}/activate", {"reason":"QA reopened shop"}, headers)
         self.assertEqual(status, 200, active)
         self.assertEqual(active["shop"]["status"], "active")
         status, analytics = self.call("GET", "/api/super-admin/analytics")
