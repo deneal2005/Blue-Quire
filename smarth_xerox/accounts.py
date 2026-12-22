@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 
 from .db import now_iso
-from .security import password_hash, verify_password
+from .security import DUMMY_PASSWORD_HASH, password_hash, verify_password
 
 DEFAULT_SETTINGS = {
     "profile": {
@@ -38,6 +38,39 @@ PERMISSION_NAMES = (
 )
 
 
+def normalized_email(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid email address.")
+    clean = value.strip().lower()
+    if (not 3 <= len(clean) <= 254
+            or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", clean)
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in clean)):
+        raise ValueError("Enter a valid email address.")
+    # An unpaired Unicode surrogate is rejected before touching SQLite or logging.
+    clean.encode("utf-8")
+    return clean
+
+
+def _shop_identity(name, slug, email, owner_name, address, phone) -> tuple[str, ...]:
+    if not isinstance(slug, str):
+        raise ValueError("Shop URL must use lowercase letters, numbers, and hyphens.")
+    clean_slug = slug.strip().lower()
+    if len(clean_slug) > 60 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", clean_slug):
+        raise ValueError("Shop URL must use lowercase letters, numbers, and hyphens.")
+    clean_email = normalized_email(email)
+    values = []
+    for text, label, maximum, required in (
+        (name, "Shop name", 120, True), (owner_name, "Owner name", 120, False),
+        (address, "Address", 500, False), (phone, "Phone", 32, False),
+    ):
+        if not isinstance(text, str) or len(text.strip()) > maximum or (required and not text.strip()):
+            raise ValueError(f"{label} must contain at most {maximum} characters.")
+        cleaned = text.strip()
+        cleaned.encode("utf-8")
+        values.append(cleaned)
+    return values[0], clean_slug, clean_email, values[1], values[2], values[3]
+
+
 def log_action(conn: sqlite3.Connection, shop_id: str | None, actor_id: str | None,
                action: str, entity_type: str, entity_id: str | None = None, details: dict | None = None) -> None:
     conn.execute(
@@ -61,14 +94,8 @@ def setup_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, passw
                owner_name: str = "Shop owner", address: str = "", phone: str = "") -> tuple[str, str]:
     if conn.execute("SELECT 1 FROM shops LIMIT 1").fetchone():
         raise ValueError("A shop is already configured. Use the owner dashboard to manage it.")
-    clean_slug = slug.strip().lower()
-    if len(clean_slug) > 60 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", clean_slug):
-        raise ValueError("Shop URL must use lowercase letters, numbers, and hyphens.")
-    clean_email = email.strip().lower()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", clean_email):
-        raise ValueError("Enter a valid owner email address.")
-    if not name.strip() or len(name.strip()) > 120:
-        raise ValueError("Shop name must contain 1 to 120 characters.")
+    name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
+        name, slug, email, owner_name, address, phone)
     shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
     hashed_password = password_hash(password)
     profile = {**DEFAULT_SETTINGS["profile"], "address": address.strip(), "phone": phone.strip(), "email": clean_email}
@@ -90,14 +117,8 @@ def setup_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, passw
 
 def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, password: str,
                 owner_name: str, address: str = "", phone: str = "") -> tuple[str, str]:
-    clean_slug = slug.strip().lower()
-    if len(clean_slug) > 60 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", clean_slug):
-        raise ValueError("Shop URL must use lowercase letters, numbers, and hyphens.")
-    clean_email = email.strip().lower()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", clean_email):
-        raise ValueError("Enter a valid owner email address.")
-    if not name.strip() or len(name.strip()) > 120:
-        raise ValueError("Shop name must contain 1 to 120 characters.")
+    name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
+        name, slug, email, owner_name, address, phone)
     shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
     profile = {**DEFAULT_SETTINGS["profile"], "address": address.strip(), "phone": phone.strip(), "email": clean_email}
     conn.execute("INSERT INTO shops(id, slug, name, created_at) VALUES (?, ?, ?, ?)",
@@ -115,9 +136,9 @@ def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, pass
 
 
 def create_super_admin(conn: sqlite3.Connection, email: str, name: str, password: str) -> str:
-    clean_email = email.strip().lower()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", clean_email):
-        raise ValueError("Enter a valid admin email address.")
+    clean_email = normalized_email(email)
+    if not isinstance(name, str) or len(name.strip()) > 120:
+        raise ValueError("Admin name must contain at most 120 characters.")
     user_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO users(id, email, name, password_hash, global_role, created_at) VALUES (?, ?, ?, ?, 'super_admin', ?)",
@@ -128,8 +149,14 @@ def create_super_admin(conn: sqlite3.Connection, email: str, name: str, password
 
 
 def authenticate(conn: sqlite3.Connection, email: str, password: str) -> dict | None:
-    user = conn.execute("SELECT * FROM users WHERE email = ? COLLATE NOCASE", (email.strip(),)).fetchone()
-    if not user or user["disabled"] or not verify_password(password, user["password_hash"]):
+    try:
+        clean_email = normalized_email(email)
+    except (ValueError, UnicodeError):
+        clean_email = ""
+    user = conn.execute("SELECT * FROM users WHERE email = ? COLLATE NOCASE", (clean_email,)).fetchone()
+    password_verifier = (user["password_hash"] if user and not user["disabled"] else DUMMY_PASSWORD_HASH)
+    valid = verify_password(password, password_verifier)
+    if not user or user["disabled"] or not valid:
         return None
     return dict(user)
 
@@ -141,7 +168,12 @@ def membership(conn: sqlite3.Connection, user_id: str, shop_id: str) -> dict | N
     ).fetchone()
     if not row or not row["is_active"]:
         return None
-    return {"role": row["role"], "permissions": json.loads(row["permissions_json"] or "{}"), "is_active": bool(row["is_active"])}
+    try:
+        permissions = json.loads(row["permissions_json"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        permissions = {}
+    return {"role": row["role"], "permissions": permissions if isinstance(permissions, dict) else {},
+            "is_active": bool(row["is_active"])}
 
 
 def shop_settings(conn: sqlite3.Connection, shop_id: str) -> dict:

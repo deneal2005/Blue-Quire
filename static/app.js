@@ -23,13 +23,22 @@ const state = {
   settingsTab: "profile",
   settingError: "",
   notifications: [],
+  checkout: { name: "", phone: "", method: "" },
+  customerBusy: false,
+  redirectingToTicket: false,
+  placingOrder: false,
+  payPending: false,
+  paymentUnknown: false,
+  viewEpoch: 0,
+  viewLoads: {},
+  adminMutation: false,
 };
 
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[char]));
 const money = (paise) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format((Number(paise) || 0) / 100);
-const dateTime = (value) => value ? new Date(value).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—";
+const dateTime = (value) => value && !Number.isNaN(Date.parse(value)) ? new Date(value).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" }) : "—";
 const pretty = (value) => {
   const text = String(value || "—").replaceAll("_", " ").replaceAll(".", " ").toLowerCase();
   return text.charAt(0).toUpperCase() + text.slice(1).replace(/\bbw\b/g, "B&W");
@@ -47,6 +56,7 @@ function toast(message, kind = "") {
   }
   const item = document.createElement("div");
   item.className = `toast ${kind}`;
+  if (kind === "error") item.setAttribute("role", "alert");
   item.textContent = message;
   region.append(item);
   setTimeout(() => item.remove(), 4200);
@@ -68,7 +78,12 @@ async function api(path, options = {}) {
   });
   const isJson = response.headers.get("content-type")?.includes("application/json");
   const result = isJson ? await response.json() : await response.text();
-  if (!response.ok) throw new Error(result?.error?.message || `Request failed (${response.status}).`);
+  if (!response.ok) {
+    const error = new Error(result?.error?.message || `Request failed (${response.status}).`);
+    error.status = response.status;
+    error.code = result?.error?.code;
+    throw error;
+  }
   return result;
 }
 
@@ -89,6 +104,12 @@ const paths = {
   agent: "M6 8V3h12v5M6 17H2V8h20v9h-4M6 14h12v7H6z",
   staff: "M3 21v-2a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v2M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4a4 4 0 0 1 0 7m1 4q4 0 4 6",
   bell: "M4 17h16l-2-4V9a6 6 0 0 0-12 0v4zM10 21h4",
+  check: "m5 12 5 5L20 7",
+  copy: "M8 8h13v13H8zM16 3H3v13",
+  help: "M12 22a10 10 0 1 1 0-20 10 10 0 0 1 0 20M9 9a3 3 0 0 1 6 0c0 2-3 2-3 4m0 4h.01",
+  platform: "M3 21h18M5 21V9l7-6 7 6v12M9 12h6m-6 4h6",
+  refresh: "M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M19 16a8 8 0 0 1-13 3l-2-3",
+  lock: "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3",
 };
 
 function icon(name) {
@@ -100,36 +121,40 @@ function brandMark() {
 }
 
 function printerArt() {
-  return `<svg class="printer-art" aria-hidden="true" viewBox="0 0 470 200" fill="none" stroke="#162c69" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
-    <ellipse cx="252" cy="164" rx="147" ry="12" fill="#bdceff" stroke="none"/>
-    <path d="M3 146C110 146 108 54 68 80S100 155 169 88M322 137C380 150 420 120 411 83" stroke="#5b7bdc" stroke-width="1.7" stroke-dasharray="5 7"/>
-    <g transform="translate(376 24) rotate(8)" stroke-width="2">
-      <path d="M0 26 66 0 46 55 27 36 17 45 16 32Z" fill="white"/>
-      <path d="M16 32 66 0 27 36 17 45Z" fill="#83a9ff"/>
+  return `<svg class="printer-art" aria-hidden="true" viewBox="0 0 420 260" fill="none">
+    <circle cx="263" cy="126" r="116" fill="#225c4f"/>
+    <circle cx="263" cy="126" r="95" stroke="#62ae96" stroke-opacity=".5" stroke-width="1" stroke-dasharray="3 6"/>
+    <g class="hero-sheet" transform="rotate(-9 211 85)">
+      <rect x="157" y="16" width="107" height="132" rx="8" fill="#092f27" opacity=".3" transform="translate(6 8)"/>
+      <path d="M159 20h78l27 28v99H159a9 9 0 0 1-9-9V29a9 9 0 0 1 9-9Z" fill="#fff"/>
+      <path d="M237 20v19a9 9 0 0 0 9 9h18" fill="#d7efe6"/>
+      <path d="M173 57h59M173 69h75M173 81h52" stroke="#8db9a8" stroke-width="5" stroke-linecap="round"/>
+      <rect x="173" y="95" width="29" height="23" rx="4" fill="#9ee5c9"/>
+      <path d="M211 103h30m-30 9h20" stroke="#639583" stroke-width="3" stroke-linecap="round"/>
     </g>
-    <path fill="#ffbe45" d="M126 28q1 15 15 16-14 1-15 16-2-15-16-16 14-1 16-16ZM371 122q1 12 13 13-12 1-13 13-1-12-13-13 12-1 13-13Z"/>
-    <path d="m96 119 8 8m0-8-8 8m249-92 6 6m0-6-6 6" stroke="#3965e9"/>
-    <g transform="rotate(-4 248 105)">
-      <rect x="163" y="58" width="178" height="90" rx="13" fill="#243f97"/>
-      <path d="M189 80 180 14h113l10 66" fill="#fff"/>
-      <path d="m197 30 40 0m-39 10h75m-73 10h62" stroke="#87aafa" stroke-width="4"/>
-      <path d="m147 87 19-23q3-5 11-5h151q13 0 13 14v69q0 9-11 12l-22 7H158Z" fill="#335be0"/>
-      <path d="m148 87 18-23q3-5 11-5h151q7 0 10 5l-25 23Z" fill="#87afff"/>
-      <path d="M182 68h116"/>
-      <rect x="143" y="80" width="176" height="81" rx="12" fill="#507eff"/>
-      <path d="M145 112h172M325 109l11-5m-11 12 11-5m-11 12 11-5"/>
-      <rect x="161" y="121" width="139" height="28" rx="5" fill="#182d69"/>
-      <rect x="157" y="91" width="39" height="10" rx="3" fill="#cbe5ff"/>
-      <circle cx="298" cy="96" r="6" fill="#ffc458"/><circle cx="278" cy="96" r="4" fill="white"/>
-      <path d="M175 131h112q-5 36-29 55H143q27-21 32-55Z" fill="white"/>
-      <path d="M189 143h74m-78 9h56m-62 9h72m-80 9h48" stroke="#98b5ff" stroke-width="4"/>
-      <path d="m259 158 12-15h-17l-12 15Z" fill="#ffba4b" stroke="none"/>
+    <g class="hero-device">
+      <rect x="119" y="98" width="218" height="105" rx="17" fill="#082e26" opacity=".35" transform="translate(3 8)"/>
+      <rect x="121" y="96" width="214" height="104" rx="17" fill="#d9e9e3"/>
+      <rect x="127" y="102" width="202" height="40" rx="11" fill="#f4f7f5"/>
+      <path d="M145 126h28" stroke="#719d8e" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="310" cy="121" r="5" fill="#087f6b"/>
+      <path d="M142 151h172v19H142z" fill="#143d35"/>
+      <path d="M164 158h129v78a9 9 0 0 1-9 9H155a7 7 0 0 1-7-8l16-79Z" fill="#fff"/>
+      <path d="M174 177h86m-88 12h67m-69 12h85m-87 12h43" stroke="#a2c6b7" stroke-width="4" stroke-linecap="round"/>
+      <rect x="253" y="211" width="25" height="20" rx="3" fill="#d7f5e8"/>
+      <path d="m259 221 5 5 9-10" stroke="#087f6b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
+    <g transform="translate(315 38) rotate(9)"><rect width="68" height="68" rx="13" fill="#a5eaca"/><path d="M16 16h14v14H16zm22 0h14v14H38zM16 38h14v14H16zM39 39h6v6h-6zm10 8h4v6h-4zm-11 4h7" stroke="#143d35" stroke-width="4" stroke-linecap="round"/></g>
+    <g opacity=".85" stroke="#9ee5c9" stroke-width="2" stroke-linecap="round"><path d="M98 41v14m-7-7h14M373 131v12m-6-6h12"/><path d="M82 177c1 6 5 10 11 11-6 1-10 5-11 11-1-6-5-10-11-11 6-1 10-5 11-11Z" fill="#9ee5c9" stroke="none"/></g>
   </svg>`;
 }
 
+function wordmark(subtitle = "", extraClass = "") {
+  return `<div class="wordmark ${extraClass}">${brandMark()}<div class="wordmark-text"><strong>Copera</strong>${subtitle ? `<small>${esc(subtitle)}</small>` : ""}</div></div>`;
+}
+
 function renderNotice(text, kind = "") {
-  return text ? `<div class="notice ${kind}" role="status">${esc(text)}</div>` : "";
+  return text ? `<div class="notice ${kind}" role="${kind === "error" ? "alert" : "status"}"><span>${esc(text)}</span></div>` : "";
 }
 
 function renderSteps(active) {
@@ -141,24 +166,24 @@ function renderSteps(active) {
 
 function customerHeader() {
   const shop = state.shop;
-  return `<div class="customer-topbar"><div class="wordmark">${brandMark()}<span>${esc(shop?.name || "Print shop")}</span></div><div class="shop-tools"><span class="shop-status ${shop?.available ? "" : "closed"}">${shop?.available ? "Accepting orders" : "Orders paused"}</span><a class="track-link" href="/track">${icon("track")} Track order</a></div></div>`;
+  return `<header class="customer-topbar">${wordmark(shop?.name || "Local printing")}<div class="shop-tools">${typeof shop?.available === "boolean" ? `<span class="shop-status ${shop.available ? "" : "closed"}">${shop.available ? "Accepting orders" : "Orders paused"}</span>` : ""}<a class="track-link" href="/track">${icon("track")} Track order</a></div></header>`;
 }
 
 function renderCustomerShell(content, stage = state.customerStage) {
-  const titles = { upload: "Start a print order", configure: "Print settings", checkout: "Review your order" };
+  const titles = { upload: "Send files. Collect prints.", configure: "Set up your prints", checkout: "Review your order" };
   const title = titles[stage];
   const instructions = {
-    upload: "Upload your files, choose print settings and pick up at the counter.",
+    upload: "Choose your documents and print options, then collect your order from the shop. No customer account required.",
     configure: "Choose paper, color and copies for each file.",
     checkout: "Check your files and total before placing your order.",
   };
-  document.title = `${title || "Print ticket"} · ${state.shop.name}`;
-  root.innerHTML = `<main class="customer-page"><div class="customer-wrap">${customerHeader()}
+  document.title = `${title || "Print ticket"} · ${state.shop.name} | Copera`;
+  root.innerHTML = `<main class="customer-page ${["upload", "configure", "checkout"].includes(stage) ? "with-mobile-order" : ""}"><div class="customer-wrap">${customerHeader()}
     ${title ? `<section class="customer-hero ${stage === "upload" ? "" : "compact"}">
-      <div><h1>${title}</h1><p>${esc(state.shop.profile?.instructions || instructions[stage])}</p></div>
+      <div class="hero-copy"><span class="hero-label">${stage === "upload" ? "ONLINE PRINT ORDERS" : stage === "configure" ? "DOCUMENT OPTIONS" : "ORDER CHECKOUT"}</span><h1>${title}</h1><p>${instructions[stage]}</p></div>
       ${stage === "upload" ? printerArt() : ""}
     </section>` : ""}
-    ${location.pathname === "/track" ? "" : renderSteps(stage)}${content}</div></main>`;
+    ${location.pathname === "/track" ? "" : renderSteps(stage)}${content}</div>${["upload", "configure", "checkout"].includes(stage) ? mobileOrderBar(stage) : ""}</main>`;
 }
 
 function customerAside(checkoutAction = "") {
@@ -170,22 +195,36 @@ function customerAside(checkoutAction = "") {
     ${breakdown.minimum_adjustment_paise ? `<div class="summary-line"><span>Minimum order adjustment</span><strong>${money(breakdown.minimum_adjustment_paise)}</strong></div>` : ""}
     ${breakdown.discount_paise ? `<div class="summary-line"><span>Shop discount</span><strong>−${money(breakdown.discount_paise)}</strong></div>` : ""}
     ${breakdown.service_fee_paise ? `<div class="summary-line"><span>Service fee</span><strong>${money(breakdown.service_fee_paise)}</strong></div>` : ""}
-    <div class="summary-line"><span>Tax</span><strong>${money(breakdown.tax_paise)}</strong></div><div class="summary-total"><span>Total</span><span>${money(breakdown.total_paise)}</span></div>`
+    <div class="summary-line"><span>Tax</span><strong>${money(breakdown.tax_paise)}</strong></div><div class="summary-total"><span>Order total</span><span>${money(breakdown.total_paise)}</span></div>`
     : `<div class="summary-line"><span>Documents</span><strong>${state.documents.length}</strong></div>
       <div class="summary-total"><span>Estimated total</span><span>—</span></div>
       <p class="micro">${state.documents.length ? "Price unavailable" : "Upload a file to see your price."}</p>`;
-  const action = checkoutAction || `<button class="btn accent full" type="button" data-go-checkout ${!state.documents.length || !breakdown || !shop.available ? "disabled" : ""}>Review order ${icon("arrow")}</button>`;
+  const action = checkoutAction || `<button class="btn accent full desktop-order-action" type="button" data-go-checkout ${customerActionDisabled() ? "disabled" : ""}>Review order ${icon("arrow")}</button>`;
   return `<aside class="customer-aside"><section class="surface sticky-summary"><h2 class="summary-title">${icon("receipt")}Order summary</h2>${total}${action}</section>
-    <section class="surface panel"><h2 class="summary-title">${icon("shop")}Shop details</h2>
+    <section class="surface panel shop-details"><h2 class="summary-title">${icon("shop")}Collection point</h2><strong class="collection-name">${esc(shop.name || "Print shop")}</strong>
       ${profile.address ? `<div class="info-line">${icon("pin")}${esc(profile.address)}</div>` : ""}
       ${profile.phone ? `<div class="info-line"><a href="tel:${esc(profile.phone)}">${esc(profile.phone)}</a></div>` : ""}
       ${profile.estimated_minutes ? `<div class="info-line">${icon("clock")}About ${esc(profile.estimated_minutes)} minutes</div>` : ""}
-      <div class="info-line">${icon("agent")}Paper sizes: ${shop.paper_sizes.map(esc).join(", ") || "Ask at the counter"}</div>
+      <div class="info-line">${icon("agent")}Paper sizes: ${(shop.paper_sizes || []).map(esc).join(", ") || "Ask at the counter"}</div>
+      ${profile.instructions ? `<p class="shop-instructions">${esc(profile.instructions)}</p>` : ""}
+      <a class="small-link" href="/legal#support">${icon("help")} Need help with an order?</a>
     </section></aside>`;
 }
 
+function customerActionDisabled(stage = state.customerStage) {
+  if (state.redirectingToTicket || state.customerBusy || state.placingOrder || state.uploadXhr || state.restoreError || !state.documents.length ||
+      !state.quote || !state.shop?.available || !state.shop?.pricing_ready) return true;
+  return stage === "checkout" && !state.quote.needs_review && !state.shop.cash_allowed && !state.shop.online_payment_available;
+}
+
+function mobileOrderBar(stage) {
+  const checkout = stage === "checkout";
+  return `<div class="mobile-order-bar"><div class="mobile-total"><span>${state.quote?.needs_review ? "Final price after shop review" : state.documents.length ? "Order total" : "No files selected"}</span><strong>${state.quote?.needs_review ? "To confirm" : state.quote ? money(state.quote.total_paise) : "—"}</strong></div><button class="btn accent" type="button" ${checkout ? "data-place-order" : "data-go-checkout"} ${customerActionDisabled(stage) ? "disabled" : ""}>${checkout ? state.quote?.needs_review ? "Request review" : "Place order" : "Review order"}${checkout ? "" : icon("arrow")}</button></div>`;
+}
+
 function renderShopPicker(shops) {
-  root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark()}<span>Choose a print shop</span></div></div><section class="surface panel"><div class="panel-head"><div><h1>Where would you like to print?</h1><p>Select the shop shown on the QR code or shared order link.</p></div></div><div class="file-list">${shops.map((shop) => `<button class="btn secondary full" data-shop-select="${esc(shop.slug)}">${esc(shop.name)}</button>`).join("")}</div></section></div></main>`;
+  document.title = "Choose a print shop | Copera";
+  root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Local printing")}<a class="track-link" href="/track">${icon("track")} Track order</a></header><section class="surface picker-card"><span class="eyebrow">PRINT ORDER</span><h1>Where would you like to print?</h1><p>Select the shop shown on your QR code or shared order link.</p><div class="shop-grid">${shops.map((shop) => `<button class="shop-option" data-shop-select="${esc(shop.slug)}"><span class="shop-option-icon">${icon("shop")}</span><span><strong>${esc(shop.name)}</strong><small>Open order page</small></span>${icon("arrow")}</button>`).join("")}</div></section></div></main>`;
   root.querySelectorAll("[data-shop-select]").forEach((button) => button.addEventListener("click", () => {
     location.href = `/?shop=${encodeURIComponent(button.dataset.shopSelect)}`;
   }));
@@ -195,6 +234,7 @@ async function loadCustomerShop() {
   const params = new URLSearchParams(location.search);
   const slug = params.get("shop") || "";
   if (slug) {
+    state.shopSlug = slug; // Keep the requested slug even if new ordering is unavailable.
     const result = await api(`/api/public/shops/${encodeURIComponent(slug)}`);
     state.shop = result.shop;
     state.shopSlug = result.shop.slug;
@@ -213,11 +253,35 @@ async function startCustomer() {
   try {
     await loadCustomerShop();
     if (!state.shop) return; // A shop picker has already been rendered.
-    await restoreDraft();
+    if (await restoreDraft()) return;
     renderCustomerOrder();
   } catch (error) {
-    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><section class="surface panel"><h1>Shop unavailable</h1>${renderNotice(error.message, "error")}<a class="btn secondary" href="/">Try again</a></section></div></main>`;
+    if (state.redirectingToTicket || (state.shopSlug && await restoreDraft({ recoveryOnly: true }))) return;
+    document.title = "Shop unavailable | Copera";
+    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Local printing")}<a class="track-link" href="/track">${icon("track")} Track order</a></header><section class="surface picker-card"><span class="empty-icon">${icon("shop")}</span><h1>Shop unavailable</h1><p>Check the QR code or ask the shop for its current order link.</p>${renderNotice(error.message, "error")}${recentTicket() ? `<a class="btn accent" href="${esc(recentTicket())}">Open latest ticket</a> ` : ""}<a class="btn" href="/">Choose a shop</a></section></div></main>`;
   }
+}
+
+// Session storage is only a convenience. Orders and upload drafts remain
+// server-authoritative, and a blocked browser storage policy must not break them.
+function sessionRead(key) { try { return sessionStorage.getItem(key); } catch { return null; } }
+function sessionWrite(key, value) { try { sessionStorage.setItem(key, value); } catch {} }
+function sessionRemove(key) { try { sessionStorage.removeItem(key); } catch {} }
+function clearDraft() {
+  sessionRemove(`smx-draft:${state.shopSlug}`);
+  state.documents.forEach((doc) => { if (doc.localPreviewUrl) URL.revokeObjectURL(doc.localPreviewUrl); });
+  state.draftToken = ""; state.draftId = ""; state.documents = []; state.quote = null;
+}
+
+function trackingHref(shop, ticket, token) {
+  return `/track?shop=${encodeURIComponent(shop)}&ticket=${encodeURIComponent(ticket)}#${encodeURIComponent(token)}`;
+}
+function recentTicket() {
+  try {
+    const entry = JSON.parse(sessionRead(`copera-ticket:${state.shopSlug}`) || "null");
+    if (entry && typeof entry.token === "string" && typeof entry.ticket === "string" && entry.token && entry.ticket) return trackingHref(state.shopSlug, entry.ticket, entry.token);
+  } catch {}
+  return "";
 }
 
 async function ensureDraft() {
@@ -227,29 +291,68 @@ async function ensureDraft() {
   });
   state.draftToken = response.token;
   state.draftId = response.draft.id;
-  sessionStorage.setItem(`smx-draft:${state.shopSlug}`, JSON.stringify({ token: state.draftToken, id: state.draftId }));
+  sessionWrite(`smx-draft:${state.shopSlug}`, JSON.stringify({ token: state.draftToken, id: state.draftId }));
 }
 
-async function restoreDraft() {
+function redirectRecoveredOrder(order, originalToken) {
+  if (!order || typeof order.ticket !== "string" || !order.ticket ||
+      typeof originalToken !== "string" || !originalToken || !state.shopSlug) return false;
+  const target = trackingHref(state.shopSlug, order.ticket, originalToken);
+  state.redirectingToTicket = true;
+  state.customerBusy = true;
+  state.placedOrder = order;
+  state.trackingToken = originalToken;
+  sessionWrite(`copera-ticket:${state.shopSlug}`, JSON.stringify({ ticket: order.ticket, token: originalToken }));
+  clearDraft();
+  root.inert = true;
+  // The server has already created the order. Only navigate to its private
+  // tracking page; do not place an order or start an online payment again.
+  location.replace(target);
+  return true;
+}
+
+async function restoreDraft({ recoveryOnly = false } = {}) {
+  if (state.redirectingToTicket) return true;
+  if (!recoveryOnly) state.restoreError = "";
   try {
-    const value = JSON.parse(sessionStorage.getItem(`smx-draft:${state.shopSlug}`) || "null");
-    if (value?.token && value?.id) {
+    const value = JSON.parse(sessionRead(`smx-draft:${state.shopSlug}`) || "null") ||
+      { token: state.draftToken, id: state.draftId };
+    if (typeof value.token === "string" && value.token && typeof value.id === "string" && value.id) {
       state.draftToken = value.token; state.draftId = value.id;
       const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`, {
-        headers: { "X-Order-Draft": state.draftToken },
+        headers: { "X-Order-Draft": value.token },
       });
-      state.documents = result.documents || [];
-      await refreshQuote();
+      if (result.recovered_order && redirectRecoveredOrder(result.recovered_order, value.token)) return true;
+      if (!recoveryOnly) {
+        const previews = new Map(state.documents.map(doc => [doc.id, doc.localPreviewUrl]));
+        state.documents = (result.documents || []).map(doc => previews.get(doc.id) ? { ...doc, localPreviewUrl: previews.get(doc.id) } : doc);
+        await refreshQuote();
+      }
     }
-  } catch {
-    sessionStorage.removeItem(`smx-draft:${state.shopSlug}`);
-    state.draftToken = ""; state.draftId = ""; state.documents = []; state.quote = null;
+  } catch (error) {
+    if (!state.redirectingToTicket) {
+      if (!recoveryOnly && (error.code === "draft_not_found" || error.code === "draft_expired" || error instanceof SyntaxError)) clearDraft();
+      else if (!recoveryOnly) state.restoreError = "Your earlier upload could not be restored. Retry before adding files so you do not create duplicate documents.";
+    }
   }
+  return state.redirectingToTicket;
 }
 
 function uploadFiles(files) {
   const chosen = Array.from(files || []);
-  if (!chosen.length || state.uploadXhr) return;
+  if (!chosen.length || state.redirectingToTicket || state.uploadXhr || state.customerBusy || state.restoreError) return;
+  if (!state.shop?.available || !state.shop?.pricing_ready) {
+    toast("This shop is not accepting online print orders right now.", "error");
+    return;
+  }
+  if (chosen.some(file => !state.shop.formats.some(format => file.name.toLowerCase().endsWith(`.${format.toLowerCase()}`)))) {
+    toast(`Choose supported files: ${state.shop.formats.map(format => format.toUpperCase()).join(", ")}.`, "error");
+    return;
+  }
+  if (chosen.some(file => !file.size)) {
+    toast("One or more selected files are empty. Choose a document that contains pages.", "error");
+    return;
+  }
   if (chosen.some((file) => file.size > state.shop.max_file_bytes)) {
     toast(`Each file must be at most ${sizeLabel(state.shop.max_file_bytes)}.`, "error");
     return;
@@ -258,10 +361,9 @@ function uploadFiles(files) {
     toast(`This shop accepts up to ${state.shop.max_files} documents per order.`, "error");
     return;
   }
-  document.querySelector("[data-go-checkout]").disabled = true;
+  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; });
   const browse = document.querySelector("[data-browse]");
-  browse.disabled = true;
-  browse.textContent = "Preparing upload…";
+  if (browse) { browse.disabled = true; browse.textContent = "Preparing upload…"; }
   document.querySelectorAll(".file-card").forEach(card => { card.inert = true; });
   state.uploadXhr = new XMLHttpRequest();
   void ensureDraft().then(() => new Promise((resolve, reject) => {
@@ -269,21 +371,34 @@ function uploadFiles(files) {
     chosen.forEach((file) => form.append("files", file, file.name));
     const xhr = state.uploadXhr;
     const uploadZone = document.querySelector(".upload-zone");
-    if (uploadZone) uploadZone.innerHTML = `<span class="upload-icon">${icon("upload")}</span><h3>Uploading documents</h3><p>Keep this page open while files are checked.</p><progress class="upload-progress" max="100" value="0" aria-label="Upload progress"></progress><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
+    if (uploadZone) {
+      uploadZone.setAttribute("aria-busy", "true");
+      uploadZone.innerHTML = `<span class="upload-icon upload-working">${icon("upload")}</span><h3>Uploading documents</h3><p>Keep this page open while files are checked.</p><progress class="upload-progress" max="100" aria-label="Upload progress"></progress><p class="micro" data-upload-meter role="status">Uploading…</p><button class="btn secondary small" type="button" data-cancel-upload>Cancel upload</button>`;
+    }
     xhr.open("POST", `/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents`);
+    xhr.timeout = 120000;
     xhr.setRequestHeader("X-Order-Draft", state.draftToken);
     xhr.upload.onprogress = (event) => {
       const progress = document.querySelector(".upload-progress");
-      if (progress && event.lengthComputable) progress.value = Math.round((event.loaded / event.total) * 100);
+      if (progress && event.lengthComputable && event.total > 0) {
+        progress.value = Math.round((event.loaded / event.total) * 100);
+        const meter = document.querySelector("[data-upload-meter]");
+        if (meter) meter.textContent = progress.value === 100 ? "Checking documents…" : `${progress.value}% uploaded`;
+      }
     };
     xhr.onload = () => {
       let response;
       try { response = JSON.parse(xhr.responseText); } catch { response = {}; }
-      if (xhr.status < 200 || xhr.status >= 300) reject(new Error(response?.error?.message || "Upload failed."));
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const error = new Error(response?.error?.message || "Upload failed.");
+        error.code = response?.error?.code; error.status = xhr.status;
+        reject(error);
+      }
       else resolve(response);
     };
     xhr.onerror = () => { state.uploadXhr = null; reject(new Error("Upload interrupted. Check your connection and try again.")); };
     xhr.onabort = () => { state.uploadXhr = null; reject(new Error("Upload cancelled.")); };
+    xhr.ontimeout = () => { state.uploadXhr = null; reject(new Error("Upload timed out. We need to check which files reached the shop before trying again.")); };
     document.querySelector("[data-cancel-upload]")?.addEventListener("click", () => xhr.abort());
     xhr.send(form);
   })).then(async (result) => {
@@ -295,6 +410,16 @@ function uploadFiles(files) {
     renderCustomerOrder();
   }).catch((error) => {
     state.uploadXhr = null;
+    if (error.code === "draft_expired" || error.code === "draft_not_found") clearDraft();
+    else if (!error.status && state.draftToken) {
+      // A cancelled/disconnected upload may have reached the server. Restore it
+      // before allowing another upload so neither a document nor a duplicate is lost.
+      const previous = new Map(state.documents.map(doc => [doc.id, doc.localPreviewUrl]));
+      state.customerBusy = true;
+      void restoreDraft().then(() => {
+        state.documents.forEach(doc => { if (previous.get(doc.id)) doc.localPreviewUrl = previous.get(doc.id); });
+      }).finally(() => { if (!state.redirectingToTicket) { state.customerBusy = false; renderCustomerOrder(); } });
+    }
     if (error.message !== "Upload cancelled.") toast(error.message, "error");
     renderCustomerOrder();
   });
@@ -339,24 +464,29 @@ function renderDocumentCard(doc) {
 }
 
 function renderCustomerOrder() {
-  if (!state.shop) return;
+  if (!state.shop || state.redirectingToTicket) return;
   if (state.placedOrder) return renderCustomerTicket();
   state.customerStage = state.documents.length ? "configure" : "upload";
-  const upload = `<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Your documents</h2></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} file${state.documents.length === 1 ? "" : "s"}</span>` : ""}</div>
+  const last = recentTicket();
+  const blocked = !state.shop.available || !state.shop.pricing_ready || state.restoreError || state.customerBusy;
+  const upload = `<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Your documents</h2><p>Choose the documents you want the shop to print.</p></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} / ${state.shop.max_files} files</span>` : ""}</div>
     ${state.shop.available ? "" : renderNotice("The shop has temporarily paused new orders. Please try again later.", "error")}
     ${state.shop.pricing_ready ? "" : renderNotice("This shop has not finished configuring print prices yet. Please ask at the counter.", "error")}
-    <div class="upload-zone" role="group" aria-label="Upload print documents">
+    ${state.restoreError ? `<div class="notice error" role="alert"><div>${esc(state.restoreError)}<div class="detail-actions"><button class="btn secondary small" type="button" data-retry-restore>Retry recovery</button></div></div></div>` : ""}
+    <div class="upload-zone ${blocked ? "unavailable" : ""}" role="group" aria-label="Upload print documents">
       <span class="upload-icon">${icon("upload")}</span>
       <h3>${state.documents.length ? "Add more files" : '<span class="drop-label">Drag and drop files here</span><span class="tap-label">Choose files to print</span>'}</h3>
       <p>${state.shop.formats.map(format => esc(format.toUpperCase())).join(", ")} · Up to ${sizeLabel(state.shop.max_file_bytes)} per file</p>
-      <button class="btn accent" type="button" data-browse>Browse files</button>
-      <input id="file-picker" hidden type="file" accept="${state.shop.formats.map(format => `.${esc(format)}`).join(",")}" multiple>
+      <button class="btn accent" type="button" data-browse ${blocked ? "disabled" : ""}>${icon("upload")} Browse files</button>
+      <input id="file-picker" hidden type="file" accept="${state.shop.formats.map(format => `.${esc(format)}`).join(",")}" multiple ${blocked ? "disabled" : ""}>
+      <span class="micro upload-limit">Up to ${esc(state.shop.max_files)} documents per order</span>
     </div>
     ${state.documents.length ? `<div class="file-list spaced">${state.documents.map(renderDocumentCard).join("")}</div>` : ""}
-    ${state.quoteError && state.documents.length ? renderNotice(state.quoteError, "error") : ""}
-    <div class="privacy micro">${icon("shield")}Your files stay private to this shop. No account needed.</div>
+    ${state.quoteError && state.documents.length ? `<div class="notice error" role="alert"><div>${esc(state.quoteError)} <div class="detail-actions"><button class="btn secondary small" type="button" data-retry-quote>Retry price calculation</button></div></div></div>` : ""}
+    <div class="privacy micro">${icon("shield")}<span>Only upload files you are permitted to share. Authorised shop staff may access them to process and print. Avoid unnecessary sensitive information. <a href="/legal#privacy">Privacy</a> · <a href="/legal#acceptable-use">Acceptable use</a></span></div>
   </section>`;
-  renderCustomerShell(`<div class="customer-main"><div class="customer-content">${upload}</div>${customerAside()}</div>`);
+  const recent = last && !state.documents.length ? `<div class="recent-ticket"><span class="recent-icon">${icon("track")}</span><div><strong>Already placed an order?</strong><p>Open your latest ticket in this browser session.</p></div><a class="btn secondary small" href="${esc(last)}">Open ticket</a></div>` : "";
+  renderCustomerShell(`<div class="customer-main"><div class="customer-content">${recent}${upload}</div>${customerAside()}</div>`);
   bindCustomerUpload();
 }
 
@@ -365,10 +495,10 @@ function bindCustomerUpload() {
   if (!zone) return;
   const picker = zone.querySelector("#file-picker");
   zone.addEventListener("click", (event) => {
-    if (!state.uploadXhr && event.target !== picker && picker.isConnected) picker.click();
+    if (!state.uploadXhr && !picker.disabled && event.target !== picker && picker.isConnected) picker.click();
   });
   picker.addEventListener("change", () => { uploadFiles(picker.files); picker.value = ""; });
-  zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("dragging"); });
+  zone.addEventListener("dragover", (event) => { event.preventDefault(); if (!picker.disabled) zone.classList.add("dragging"); });
   zone.addEventListener("dragleave", () => zone.classList.remove("dragging"));
   zone.addEventListener("drop", (event) => { event.preventDefault(); zone.classList.remove("dragging"); uploadFiles(event.dataTransfer.files); });
   document.querySelectorAll("[data-doc-setting]").forEach((input) => {
@@ -382,22 +512,31 @@ function bindCustomerUpload() {
   }));
   document.querySelectorAll("[data-remove-doc]").forEach((button) => button.addEventListener("click", () => void removeDocument(button.dataset.removeDoc)));
   document.querySelectorAll("[data-preview-upload]").forEach((button) => button.addEventListener("click", () => openUploadedPreview(button.dataset.previewUpload)));
-  document.querySelector("[data-go-checkout]")?.addEventListener("click", () => {
+  document.querySelectorAll("[data-go-checkout]").forEach(button => button.addEventListener("click", () => {
+    if (customerActionDisabled()) return;
     state.customerStage = "checkout";
     void renderCheckout();
     window.scrollTo(0, 0);
+  }));
+  document.querySelector("[data-retry-restore]")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true; if (!await restoreDraft()) renderCustomerOrder();
+  });
+  document.querySelector("[data-retry-quote]")?.addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true; await refreshQuote(); renderCustomerOrder();
   });
 }
 
 async function saveDocumentSetting(id, key, value) {
+  if (state.customerBusy || state.uploadXhr || state.restoreError) return;
   const doc = state.documents.find((entry) => entry.id === id);
   if (!doc) return;
   const focusId = document.activeElement.id;
   const settings = { ...doc.settings, [key]: value };
   const main = document.querySelector(".customer-main");
+  state.customerBusy = true;
   main.inert = true;
   main.setAttribute("aria-busy", "true");
-  document.querySelector("[data-go-checkout]").textContent = "Updating price…";
+  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; button.textContent = "Updating price…"; });
   try {
     const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/settings`, {
       method: "PATCH", headers: { "X-Order-Draft": state.draftToken }, body: { settings },
@@ -407,14 +546,23 @@ async function saveDocumentSetting(id, key, value) {
     state.quoteError = "";
   } catch (error) {
     state.quoteError = error.message;
+    if (!error.status || error.status >= 500) { state.quote = null; await restoreDraft(); }
     toast(error.message, "error");
   } finally {
-    renderCustomerOrder();
-    document.getElementById(focusId)?.focus({ preventScroll: true });
+    if (!state.redirectingToTicket) {
+      state.customerBusy = false;
+      renderCustomerOrder();
+      document.getElementById(focusId)?.focus({ preventScroll: true });
+    }
   }
 }
 
 async function removeDocument(id) {
+  if (state.customerBusy || state.uploadXhr || state.restoreError) return;
+  state.customerBusy = true;
+  const main = document.querySelector(".customer-main");
+  if (main) main.inert = true;
+  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; });
   try {
     await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}`, {
       method: "DELETE", headers: { "X-Order-Draft": state.draftToken },
@@ -423,8 +571,8 @@ async function removeDocument(id) {
     if (removed?.localPreviewUrl) URL.revokeObjectURL(removed.localPreviewUrl);
     state.documents = state.documents.filter((document) => document.id !== id);
     await refreshQuote();
-    renderCustomerOrder();
   } catch (error) { toast(error.message, "error"); }
+  finally { state.customerBusy = false; renderCustomerOrder(); }
 }
 
 function openUploadedPreview(id) {
@@ -436,65 +584,116 @@ function openUploadedPreview(id) {
   showModal(`Preview ${doc.original_name}`, preview);
 }
 
-async function renderCheckout() {
+async function renderCheckout(reviewNotice = "") {
+  if (state.redirectingToTicket) return;
   const quote = state.quote || await refreshQuote();
   if (!quote) { state.customerStage = "configure"; renderCustomerOrder(); return; }
+  state.customerStage = "checkout";
+  const canCounter = state.shop.cash_allowed, canOnline = state.shop.online_payment_available;
+  if (!(state.checkout.method === "counter" && canCounter) && !(state.checkout.method === "razorpay" && canOnline)) {
+    state.checkout.method = canCounter ? "counter" : canOnline ? "razorpay" : "";
+  }
   const paymentMethods = quote.needs_review ? renderNotice("The shop will check the page count and confirm your final price. No payment is collected yet.") : [
-    state.shop.cash_allowed ? `<label class="payment-choice"><input type="radio" name="payment-method" value="counter" checked><span><strong>Pay at the counter</strong><small>Shop staff will verify payment when you arrive.</small></span></label>` : "",
-    state.shop.online_payment_available ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay" ${state.shop.cash_allowed ? "" : "checked"}><span><strong>Pay online</strong><small>UPI, cards, and other methods enabled for the shop.</small></span></label>` : "",
+    canCounter ? `<label class="payment-choice"><input type="radio" name="payment-method" value="counter" ${state.checkout.method === "counter" ? "checked" : ""}><span><strong>Pay at the counter</strong><small>Shop staff will verify payment when you arrive.</small></span></label>` : "",
+    canOnline ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay" ${state.checkout.method === "razorpay" ? "checked" : ""}><span><strong>Pay online</strong><small>UPI, cards, and other methods enabled for the shop.</small></span></label>` : "",
   ].filter(Boolean).join("");
-  const placeButton = `<button class="btn accent full" type="button" data-place-order ${!quote.needs_review && !paymentMethods ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
-  const content = `<div class="customer-main"><div class="customer-content"><section class="surface panel"><div class="panel-head"><div><h2>Order details</h2></div></div>
+  const placeButton = `<button class="btn accent full desktop-order-action" type="button" data-place-order ${customerActionDisabled("checkout") ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
+  const content = `<div class="customer-main"><div class="customer-content">${renderNotice(reviewNotice)}<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Order details</h2><p>Double-check each file before submitting.</p></div></div>
       <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
-      <div class="ticket-divider"></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="For order updates"></div></div>
-      <div class="field spaced"><span class="field-label">${quote.needs_review ? "Before payment" : "Payment method"}</span>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</div>
-      <div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div>
-    </section></div>${customerAside(placeButton)}</div>`;
+    </section><section class="surface panel"><div class="panel-head"><div><h2>Contact for collection</h2><p>Optional details that can help the shop identify your order.</p></div></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket" value="${esc(state.checkout.name)}"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="Contact number" value="${esc(state.checkout.phone)}"></div></div></section>
+      <section class="surface panel"><div class="panel-head"><div><h2>${icon("payments")}${quote.needs_review ? "Before payment" : "Payment method"}</h2><p>${quote.needs_review ? "Your price must be confirmed first." : "Select the method offered by your shop."}</p></div></div><fieldset class="payment-methods"><legend class="sr-only">Payment method</legend>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</fieldset>
+      <p class="checkout-legal micro">Review the <a href="/legal#terms">terms of service</a> and <a href="/legal#refunds">cancellation and refund policy</a> before placing your order.</p><div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div></section></div>${customerAside(placeButton)}</div>`;
   renderCustomerShell(content, "checkout");
-  document.querySelector("[data-back-upload]")?.addEventListener("click", () => { state.customerStage = "configure"; renderCustomerOrder(); });
-  document.querySelector("[data-place-order]")?.addEventListener("click", () => void placeOrder());
+  document.getElementById("customer-name")?.addEventListener("input", (event) => { state.checkout.name = event.target.value; });
+  document.getElementById("customer-phone")?.addEventListener("input", (event) => { state.checkout.phone = event.target.value; });
+  document.querySelectorAll("[name=payment-method]").forEach(input => input.addEventListener("change", () => { if (input.checked) state.checkout.method = input.value; }));
+  document.querySelector("[data-back-upload]")?.addEventListener("click", () => { if (!state.placingOrder) { state.customerStage = "configure"; renderCustomerOrder(); } });
+  document.querySelectorAll("[data-place-order]").forEach(button => button.addEventListener("click", () => void placeOrder()));
 }
 
 async function placeOrder() {
-  const button = document.querySelector("[data-place-order]");
-  if (!button) return;
-  button.disabled = true;
-  const label = button.textContent;
-  button.textContent = "Placing order…";
+  const buttons = [...document.querySelectorAll("[data-place-order]")];
+  if (!buttons.length || customerActionDisabled("checkout")) return;
+  state.placingOrder = true;
+  const labels = buttons.map(button => button.textContent);
+  buttons.forEach(button => { button.disabled = true; button.textContent = "Placing order…"; });
   const paymentMethod = state.quote?.needs_review ? "review" : document.querySelector("[name=payment-method]:checked")?.value;
+  const customerMain = document.querySelector(".customer-main");
+  if (customerMain) { customerMain.inert = true; customerMain.setAttribute("aria-busy", "true"); }
   try {
     const response = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/orders`, {
       method: "POST", headers: { "X-Order-Draft": state.draftToken, "Idempotency-Key": `order-${state.draftId}` },
-      body: { customer_name: document.getElementById("customer-name")?.value || "", customer_phone: document.getElementById("customer-phone")?.value || "", payment_method: paymentMethod },
+      body: { customer_name: state.checkout.name || "", customer_phone: state.checkout.phone || "", payment_method: paymentMethod, quote_revision: state.quote.quote_revision, accepted_total_paise: state.quote.total_paise },
     });
     state.placedOrder = response.order;
     state.trackingToken = response.tracking_token;
     state.customerStage = "ticket";
+    state.paymentUnknown = false;
+    sessionWrite(`copera-ticket:${state.shopSlug}`, JSON.stringify({ ticket: response.order.ticket, token: response.tracking_token }));
+    state.documents.forEach(doc => { if (doc.localPreviewUrl) URL.revokeObjectURL(doc.localPreviewUrl); });
     window.scrollTo(0, 0);
-    sessionStorage.removeItem(`smx-draft:${state.shopSlug}`);
+    sessionRemove(`smx-draft:${state.shopSlug}`);
     if (paymentMethod === "razorpay") {
       renderCustomerTicket("Preparing secure payment…");
       await launchRazorpay(response.order);
     } else renderCustomerTicket();
   } catch (error) {
+    if ((!error.status || error.status >= 500 || error.code === "draft_expired") && await restoreDraft({ recoveryOnly: true })) return;
+    if (error.code === "quote_changed" || /your quote (changed|total changed)/i.test(error.message)) {
+      state.placingOrder = false;
+      await refreshQuote();
+      if (state.quote) await renderCheckout("Your quote could not be accepted. Review the latest total and options before placing the order again.");
+      else { state.customerStage = "configure"; renderCustomerOrder(); }
+      toast("Order not submitted. Please review the latest quote.", "error");
+      return;
+    }
     toast(error.message, "error");
-    button.disabled = false;
-    button.textContent = label;
+    buttons.forEach((button, index) => { button.disabled = false; button.textContent = labels[index]; });
+    if (customerMain) { customerMain.inert = false; customerMain.removeAttribute("aria-busy"); }
+  } finally {
+    if (!state.redirectingToTicket) state.placingOrder = false;
   }
 }
 
 async function loadRazorpayScript() {
   if (window.Razorpay) return;
-  await new Promise((resolve, reject) => {
+  if (!state.razorpayLoading) state.razorpayLoading = new Promise((resolve, reject) => {
     const script = document.createElement("script");
     script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.onload = resolve;
-    script.onerror = () => reject(new Error("Secure checkout could not load. You can pay at the counter."));
+    script.onload = () => { if (window.Razorpay) resolve(); else { script.remove(); reject(new Error("The payment checkout could not load. Please try again.")); } };
+    script.onerror = () => { script.remove(); reject(new Error("The payment checkout could not load. Your ticket is still available.")); };
     document.head.append(script);
-  });
+  }).catch(error => { state.razorpayLoading = null; throw error; });
+  await state.razorpayLoading;
+}
+
+async function refreshTicketAfterPayment(order, notice, requireRecheck = false) {
+  try {
+    const { order: latest } = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/orders/${encodeURIComponent(order.ticket)}`, { headers: { "X-Tracking-Token": state.trackingToken } });
+    state.placedOrder = { ...state.placedOrder, ...latest };
+    state.paymentUnknown = requireRecheck && latest.payment_status !== "paid";
+  } catch {
+    state.paymentUnknown = true;
+    notice = "The latest payment status could not be checked. Open or refresh the tracking link before trying payment again.";
+  }
+  if (location.pathname === "/track" && !state.paymentUnknown) await renderTrackingPage(notice);
+  else renderCustomerTicket(notice);
 }
 
 async function launchRazorpay(order) {
+  if (state.payPending || state.paymentUnknown || order.payment_status === "paid") return;
+  state.payPending = true;
+  document.querySelectorAll("[data-track-pay], [data-ticket-pay]").forEach(button => { button.disabled = true; });
+  let processing = false;
+  let settled = false;
+  const settle = async (note) => {
+    if (settled || processing) return;
+    settled = true;
+    // Re-read server status even when checkout closes: gateway webhooks can
+    // finish the payment independently of the browser callback.
+    state.payPending = false;
+    await refreshTicketAfterPayment(order, note);
+  };
   try {
     await loadRazorpayScript();
     const response = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/orders/payment`, {
@@ -506,30 +705,42 @@ async function launchRazorpay(order) {
       key: payment.key_id, amount: payment.amount, currency: payment.currency, name: payment.shop_name,
       description: `Print order ${payment.ticket}`, order_id: payment.razorpay_order_id,
       handler: async (result) => {
+        if (settled || processing) return;
+        processing = true;
+        let note = "", requireRecheck = false;
         try {
-          await api("/api/payments/razorpay/verify", {
+          const response = await api("/api/payments/razorpay/verify", {
             method: "POST", headers: { "X-Tracking-Token": state.trackingToken },
             body: { order_id: order.id, shop: state.shopSlug, razorpay_order_id: result.razorpay_order_id,
                     razorpay_payment_id: result.razorpay_payment_id, razorpay_signature: result.razorpay_signature },
           });
-          state.placedOrder.payment_status = "paid";
-          state.placedOrder.status = "confirmed";
-          toast("Payment verified by the server.", "success");
-          renderCustomerTicket();
+          if (response.payment?.payment_status === "paid") {
+            toast("Payment verified by the server.", "success");
+          } else {
+            requireRecheck = true;
+            note = "The shop needs to review this payment. Check your tracking ticket and contact the shop before paying again.";
+          }
         } catch (error) {
           toast(error.message, "error");
-          renderCustomerTicket("Payment was not verified. The order remains unpaid until the server confirms it.");
+          requireRecheck = true;
+          note = "Payment confirmation could not be completed in your browser. Do not pay twice; check the latest tracking status or contact the shop.";
+        } finally {
+          processing = false;
+          settled = true;
+          state.payPending = false;
+          await refreshTicketAfterPayment(order, note, requireRecheck);
         }
       },
-      modal: { ondismiss: () => { renderCustomerTicket("Checkout was closed. Your ticket is saved; payment is still pending."); } },
-      prefill: { name: document.getElementById("customer-name")?.value || "", contact: document.getElementById("customer-phone")?.value || "" },
-      theme: { color: "#183b35" },
+      modal: { ondismiss: () => { void settle("Checkout was closed. Check your ticket for the current payment status."); } },
+      prefill: { name: state.checkout.name || "", contact: state.checkout.phone || "" },
+      theme: { color: "#143d35" },
     });
-    checkout.on("payment.failed", () => renderCustomerTicket("Payment did not complete. Your ticket remains available for retry or counter payment."));
+    checkout.on("payment.failed", () => { toast("Payment did not complete. Follow the checkout instructions or close it to check your ticket.", "error"); });
     checkout.open();
   } catch (error) {
     toast(error.message, "error");
-    renderCustomerTicket(error.message);
+    state.payPending = false;
+    await refreshTicketAfterPayment(order, error.message);
   }
 }
 
@@ -538,22 +749,26 @@ const STATUS_COPY = {
   confirmed: "Your order is confirmed and waiting for the shop.", queued: "Your documents are in the print queue.",
   preparing_documents: "The shop is preparing your documents.", ready_for_printing: "Your order is ready to print.",
   printing: "Your documents are being printed.", partially_completed: "Some documents are printed; the shop is finishing the rest.",
-  ready_for_collection: "Your order is ready for collection.", completed: "Your print order is complete.",
+  ready_for_collection: "Your order is ready for collection.", completed: "Your documents have finished printing. Confirm pickup with your shop.",
   cancelled: "This order was cancelled.", failed: "The shop hit a printing problem and is reviewing the order.",
 };
 
 function renderCustomerTicket(note = "") {
   const order = state.placedOrder;
   if (!order) return;
-  const trackingUrl = `${location.origin}/track?shop=${encodeURIComponent(state.shopSlug)}&ticket=${encodeURIComponent(order.ticket)}#${state.trackingToken}`;
-  const message = STATUS_COPY[order.status] || STATUS_COPY.awaiting_payment;
+  const trackingUrl = `${location.origin}${trackingHref(state.shopSlug, order.ticket, state.trackingToken)}`;
+  const message = STATUS_COPY[order.status] || "The shop is updating your order.";
   const summaryItems = (order.items || []).map((item) => `<div class="summary-line"><span>${esc(item.name)}, ${item.pages ?? "Pages to confirm"}${item.pages == null ? "" : ` pages × ${item.copies}`}</span><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div>`).join("");
-  const content = `<section class="surface ticket-card"><h1 class="ticket-heading">Your print ticket</h1><p class="ticket-number">${esc(order.ticket)}</p><span class="ticket-status">${esc(pretty(order.status))}</span><p>${esc(message)}</p>${renderNotice(note)}
+  const canPay = !state.paymentUnknown && !state.payPending && order.payment_method === "razorpay" && order.status === "awaiting_payment" && order.payment_status !== "paid";
+  const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("receipt")}</span><div><span class="eyebrow">ORDER TICKET</span><h1 class="ticket-heading">Your print ticket</h1></div></div><div class="ticket-code"><span class="micro">Show this ticket at the shop</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p>${esc(message)}</p>${renderNotice(note)}
     <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>
     ${summaryItems}${order.status === "payment_verification" ? `<div class="notice">No payment has been collected. The shop will confirm the page count and final price first.</div>` : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`}<p class="micro">Keep this ticket and show it at ${esc(state.shop.name)}.</p>
-    <div class="ticket-actions"><button class="btn" type="button" data-share-ticket>Share ticket</button><button class="btn secondary" type="button" data-print-ticket>Save / print ticket</button><a class="btn secondary" href="${esc(trackingUrl)}">Open tracking link</a></div>
+    <p class="micro private-link-note">${icon("lock")} Your tracking link is private. Only share it with someone who should see this order.</p>
+    <div class="ticket-actions">${canPay ? `<button class="btn accent" type="button" data-ticket-pay>${icon("payments")} Pay online</button>` : ""}<a class="btn" href="${esc(trackingUrl)}">Track order</a><button class="btn secondary" type="button" data-share-ticket>${icon("copy")} Share ticket</button><button class="btn secondary" type="button" data-print-ticket>Save / print ticket</button></div>
+    <a class="small-link spaced" href="/?shop=${encodeURIComponent(state.shopSlug)}">Start another print order</a>
   </section>`;
   renderCustomerShell(content, "ticket");
+  document.querySelector("[data-ticket-pay]")?.addEventListener("click", () => void launchRazorpay(order));
   document.querySelector("[data-share-ticket]")?.addEventListener("click", async () => {
     try {
       if (navigator.share) await navigator.share({ title: `Print ticket ${order.ticket}`, text: `${state.shop.name}, ${order.ticket}`, url: trackingUrl });
@@ -563,44 +778,64 @@ function renderCustomerTicket(note = "") {
   document.querySelector("[data-print-ticket]")?.addEventListener("click", () => window.print());
 }
 
-async function renderTrackingPage() {
+async function renderTrackingPage(note = "") {
   const params = new URLSearchParams(location.search);
   const slug = params.get("shop") || "";
   const ticket = params.get("ticket") || "";
   let token;
   try { token = decodeURIComponent(location.hash.slice(1)); } catch { token = ""; }
+  document.title = "Track your order | Copera";
   if (!slug || !ticket || !token) {
-    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark()}<span>Track an order</span></div></div><section class="surface ticket-card"><h1>Open your secure tracking link</h1><p>Paste the private link from your print ticket to see the latest status.</p><div class="field"><label for="ticket-link">Tracking link</label><input id="ticket-link" type="url"></div><button class="btn accent spaced" type="button" data-open-track>Open tracking</button> <a class="btn subtle" href="/">New order</a></section></div></main>`;
-    document.querySelector("[data-open-track]")?.addEventListener("click", () => {
+    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Order tracking")}<a class="track-link" href="/">New order</a></header><section class="surface ticket-card"><span class="empty-icon">${icon("track")}</span><span class="eyebrow">TRACK YOUR ORDER</span><h1>Open your private tracking link</h1><p>Paste the link from your print ticket to see the latest status and collection details.</p><form class="settings-form" data-track-form><div class="field"><label for="ticket-link">Tracking link</label><input id="ticket-link" type="url" required autocomplete="off" placeholder="Paste your tracking link here"></div><button class="btn accent full" type="submit" data-open-track>Open tracking</button></form><p class="micro">Your ticket includes a private access token. Ask the shop for help if you no longer have your link.</p></section></div></main>`;
+    document.querySelector("[data-track-form]")?.addEventListener("submit", (event) => {
+      event.preventDefault();
       try { const target = new URL(document.getElementById("ticket-link").value); if (target.origin !== location.origin || target.pathname !== "/track" || !target.searchParams.get("ticket") || !target.searchParams.get("shop") || !target.hash) throw new Error(); location.href = target.href; }
       catch { toast("Paste a valid tracking link for this shop.", "error"); }
     });
     return;
   }
+  if (state.trackBusy || state.payPending) return;
+  state.trackBusy = true;
   try {
     const [track, shop] = await Promise.all([
       api(`/api/public/shops/${encodeURIComponent(slug)}/orders/${encodeURIComponent(ticket)}`, { headers: { "X-Tracking-Token": token } }),
-      api(`/api/public/shops/${encodeURIComponent(slug)}`),
+      api(`/api/public/shops/${encodeURIComponent(slug)}`).catch(() => null),
     ]);
-    state.shop = shop.shop;
+    state.shop = shop?.shop || { name: "Print shop", slug };
     state.shopSlug = slug;
     state.trackingToken = token;
     const order = track.order;
-    const payButton = order.status === "awaiting_payment" && order.payment_method === "razorpay" && order.payment_status !== "paid"
+    state.paymentUnknown = false;
+    const payButton = !!shop?.shop?.online_payment_available && order.status === "awaiting_payment" && order.payment_method === "razorpay" && order.payment_status !== "paid"
       ? `<button class="btn accent" data-track-pay>Pay online</button>` : "";
     const price = order.status === "payment_verification" ? `<div class="notice">The shop has not collected payment. The final total will appear here after page-count review.</div>`
       : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`;
-    const content = `<section class="surface ticket-card"><h1 class="ticket-heading">Order tracking</h1><p class="ticket-number">${esc(order.ticket)}</p><span class="ticket-status">${esc(pretty(order.status))}</span><p>${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${order.customer_notice ? renderNotice(order.customer_notice) : ""}
-      <div class="timeline">${["payment_verification", "awaiting_payment", "confirmed", "queued", "printing", "ready_for_collection", "completed"].map((status) => `<div class="timeline-row ${status === order.status ? "current" : ""}"><span class="timeline-dot"></span><span>${esc(pretty(status))}</span>${status === order.status ? `<small class="micro">Current</small>` : ""}</div>`).join("")}</div>
-      <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>${price}<div class="ticket-actions">${payButton}<a class="btn secondary" href="/?shop=${encodeURIComponent(slug)}">New order</a></div><p class="micro">Last updated ${esc(dateTime(order.updated_at))}. This page refreshes automatically.</p></section>`;
+    const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("track")}</span><div><span class="eyebrow">ORDER TRACKING</span><h1 class="ticket-heading">Track your prints</h1></div></div><div class="ticket-code"><span class="micro">Your ticket number</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p role="status">${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${renderNotice(note)}${order.customer_notice ? renderNotice(order.customer_notice) : ""}${!shop ? renderNotice("The shop ordering page is currently unavailable. Your tracking ticket remains accessible.") : ""}
+      ${trackingTimeline(order.status)}<div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${order.payment_method === "counter" ? " at counter" : ""}</strong></div>${price}<div class="ticket-actions">${payButton}<button type="button" class="btn secondary" data-refresh-ticket>${icon("refresh")} Refresh status</button><a class="btn secondary" href="/?shop=${encodeURIComponent(slug)}">New order</a></div><p class="micro">Last shop update ${esc(dateTime(order.updated_at))} (IST). This page refreshes automatically.</p></section>`;
     renderCustomerShell(content, "ticket");
     document.querySelector("[data-track-pay]")?.addEventListener("click", async () => {
       state.placedOrder = { ...order, items: [] };
       await launchRazorpay(state.placedOrder);
     });
+    document.querySelector("[data-refresh-ticket]")?.addEventListener("click", () => void renderTrackingPage());
   } catch (error) {
-    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><div class="customer-topbar"><div class="wordmark">${brandMark()}<span>Order tracking</span></div></div><section class="surface ticket-card">${renderNotice("This ticket could not be verified. Open the private tracking link that came with your order.", "error")}<p>${esc(error.message)}</p></section></div></main>`;
-  }
+    root.innerHTML = `<main class="customer-page"><div class="customer-wrap"><header class="customer-topbar">${wordmark("Order tracking")}</header><section class="surface ticket-card"><h1>Ticket unavailable</h1>${renderNotice("This ticket could not be verified right now. Check the private link from your order.", "error")}<p>${esc(error.message)}</p><div class="ticket-actions"><button type="button" class="btn secondary" data-refresh-ticket>Try again</button><a class="btn" href="/track">Enter a tracking link</a></div></section></div></main>`;
+    document.querySelector("[data-refresh-ticket]")?.addEventListener("click", () => void renderTrackingPage());
+  } finally { state.trackBusy = false; }
+}
+
+function trackingTimeline(status) {
+  // Derive coarse progress only from the current server state, not imagined
+  // transition timestamps. Cancelled/failed orders don't imply completion.
+  const buckets = [
+    ["Order received", ["payment_verification", "awaiting_payment"]],
+    ["Confirmed", ["confirmed", "queued", "preparing_documents", "ready_for_printing"]],
+    ["Printing", ["printing", "partially_completed"]],
+    ["Printed / ready for pickup", ["ready_for_collection", "completed"]],
+  ];
+  const current = buckets.findIndex(([, values]) => values.includes(status));
+  if (current < 0) return `<div class="tracking-terminal">${statusBadge(status)}<p class="micro">Contact the shop if you need help with this ticket.</p></div>`;
+  return `<ol class="timeline" aria-label="Order progress">${buckets.map(([label], index) => `<li class="timeline-row ${index === current ? "current" : index < current ? "done" : ""}" ${index === current ? 'aria-current="step"' : ""}><span class="timeline-dot" aria-hidden="true">${index < current ? icon("check") : ""}</span><span>${esc(label)}</span>${index === current ? `<small class="micro">Current</small>` : ""}</li>`).join("")}</ol>`;
 }
 
 const OWNER_NAV = [
@@ -612,6 +847,29 @@ const ORDER_STATUSES = ["payment_verification", "awaiting_payment", "confirmed",
   "printing", "partially_completed", "ready_for_collection", "completed", "cancelled", "failed"];
 const STAFF_PERMISSIONS = ["orders.view", "orders.download", "orders.manage", "printing.approve",
   "payments.manage", "reports.view", "prices.manage", "settings.manage", "staff.manage"];
+const VIEW_PERMISSIONS = { overview: ["orders.view"], orders: ["orders.view"], queue: ["orders.view"],
+  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve"], staff: ["staff.manage"] };
+function ownerCan(permission) {
+  return !!(state.owner?.user?.global_role === "super_admin" || (state.owner?.shop?.role === "owner") ||
+    state.owner?.shop?.permissions?.[permission] === true);
+}
+function availableOwnerNav() {
+  const owner = state.owner;
+  if (!owner) return [];
+  return [
+    ...(owner.user.global_role === "super_admin" ? [["platform", "Platform"]] : []),
+    ...(owner.shop ? OWNER_NAV.filter(([view]) => VIEW_PERMISSIONS[view]?.some(ownerCan)) : []),
+  ];
+}
+function viewContext(key) {
+  const id = (state.viewLoads[key] || 0) + 1;
+  state.viewLoads[key] = id;
+  return { key, id, epoch: state.viewEpoch, view: state.ownerView, shop: state.owner?.shop?.slug };
+}
+function viewCurrent(ctx) {
+  return !!state.owner && ctx.epoch === state.viewEpoch && ctx.view === state.ownerView &&
+    ctx.shop === state.owner?.shop?.slug && state.viewLoads[ctx.key] === ctx.id;
+}
 
 function statusBadge(status) {
   return `<span class="status-badge ${esc(status)}">${esc(pretty(status))}</span>`;
@@ -621,27 +879,31 @@ function ownerNotice(text, kind = "") {
   return text ? `<div class="notice ${kind}" role="status">${esc(text)}</div>` : "";
 }
 
-function renderOwnerLogin(message = "") {
+function renderOwnerLogin(message = "", success = false, email = "") {
+  document.title = "Shop sign in | Copera";
   state.owner = null;
-  root.innerHTML = `<main class="customer-page"><section class="surface admin-login">
-    <div class="wordmark">${brandMark()}<span>Smart Xerox <small class="micro">Shop workspace</small></span></div>
-    <h1>Shop sign in</h1><p>Manage orders, payments, and printing from one place.</p>${ownerNotice(message, "error")}
-    <form data-owner-login><div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" required></div>
+  state.csrf = "";
+  root.innerHTML = `<main class="customer-page login-page"><div class="login-layout"><div class="login-intro"><div class="login-brand">${wordmark("Shop workspace")}</div><span class="hero-label">THE PRINT WORKSPACE</span><h1>Keep every print order in focus.</h1><p>Manage customer requests, payments and your print queue from one organised workspace.</p>
+    <ul class="login-benefits"><li>${icon("queue")} See and manage print orders</li><li>${icon("payments")} Review payment records</li><li>${icon("agent")} Coordinate printer jobs</li></ul>${printerArt()}</div><section class="surface admin-login"><div class="login-mobile-brand">${wordmark("Shop workspace")}</div><span class="eyebrow">WELCOME</span>
+    <h1>Sign in to your shop</h1><p>Use the account provided by your shop administrator.</p>${ownerNotice(message, success ? "success" : "error")}
+    <form data-owner-login><div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" value="${esc(email)}" placeholder="you@example.com" required></div>
     <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
-    <button class="btn full" type="submit">Sign in</button></form>
-    <p class="micro"><a href="/">Place a print order</a></p></section></main>`;
+    <button class="btn full accent" type="submit">Sign in ${icon("arrow")}</button></form>
+    <p class="micro">Looking to print? <a href="/">Open the customer order page</a>.</p><p class="micro"><a href="/legal#support">Need account help?</a></p></section></div></main>`;
   document.querySelector("[data-owner-login]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = event.currentTarget.querySelector("button[type=submit]");
     button.disabled = true;
+    button.textContent = "Signing in…";
+    const form = new FormData(event.currentTarget);
     try {
-      const form = new FormData(event.currentTarget);
       const result = await api("/api/auth/login", { method: "POST", body: Object.fromEntries(form) });
       state.csrf = result.csrf_token;
       await startOwner();
     } catch (error) {
       button.disabled = false;
-      renderOwnerLogin(error.message);
+      renderOwnerLogin(error.message, false, form.get("email"));
+      document.getElementById("login-password")?.focus();
     }
   });
 }
@@ -660,20 +922,24 @@ async function startOwner() {
     let selectedShop;
     if (previousOwner?.user?.id === user.id && previousOwner.shop) {
       const slug = previousOwner.shop.slug;
-      selectedShop = shops.find((shop) => shop.slug === slug) || previousOwner.shop;
+      selectedShop = shops.find((shop) => shop.slug === slug) || shops.find(shop => shop.status === "active") || null;
     } else {
       const preferred = new URLSearchParams(location.search).get("shop");
-      selectedShop = shops.find((shop) => shop.slug === preferred) || shops[0] || null;
+      selectedShop = shops.find((shop) => shop.slug === preferred) || shops.find(shop => shop.status === "active") || shops[0] || null;
     }
     state.owner = { ...(previousOwner || {}), user, shops, shop: selectedShop || shops[0] || null };
     if (user.global_role === "super_admin" && !state.owner.shop) state.ownerView = "platform";
     if (state.owner.shop && state.ownerView === "platform") state.ownerView = "overview";
+    if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
     renderOwnerShell();
     await loadOwnerView();
     await refreshNotifications();
   } catch (error) {
-    if (error.message.includes("Sign in")) renderOwnerLogin();
-    else renderOwnerLogin(error.message);
+    if (error.status === 401) renderOwnerLogin();
+    else if (state.owner) {
+      ownerContent(`<section class="surface admin-panel">${ownerNotice(error.message, "error")}<button type="button" class="btn secondary" data-retry-owner>Retry workspace</button></section>`);
+      document.querySelector("[data-retry-owner]")?.addEventListener("click", () => void startOwner());
+    } else renderOwnerLogin(error.message);
   }
 }
 
@@ -681,10 +947,11 @@ function renderOwnerShell() {
   const owner = state.owner;
   if (!owner) return renderOwnerLogin();
   const isPlatformAdmin = owner.user.global_role === "super_admin";
-  const platformNav = isPlatformAdmin ? [["platform", "Platform"]] : [];
-  const nav = [...platformNav, ...(owner.shop ? OWNER_NAV : [])];
-  const shopSelect = isPlatformAdmin && owner.shops.length ? `<label class="sidebar-shop-select"><span>Manage a shop</span><select data-shop-select><option value="">Platform view</option>${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? ", suspended" : ""}</option>`).join("")}</select></label>` :
-    `<div class="sidebar-shop"><strong>${esc(owner.shop?.name || "No shop yet")}</strong><span>${esc(owner.shop ? `/${owner.shop.slug}` : "Create your first shop")}</span></div>`;
+  const nav = availableOwnerNav();
+  const showShopSelect = isPlatformAdmin && owner.shops.length || owner.shops.length > 1;
+  const shopOptions = `${isPlatformAdmin ? '<option value="">Platform view</option>' : ""}${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? ", suspended" : ""}</option>`).join("")}`;
+  const shopSelect = showShopSelect ? `<label class="sidebar-shop-select"><span>WORKSPACE</span><select data-shop-select aria-label="Choose shop workspace">${shopOptions}</select></label>` :
+    `<div class="sidebar-shop"><span>WORKSPACE</span><strong>${esc(owner.shop?.name || "Platform administration")}</strong><small>${esc(owner.shop ? `/${owner.shop.slug}` : "All registered shops")}</small></div>`;
   const navButtons = nav.map(([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`).join("");
   const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", platform: "Platform" };
   const mobileNav = nav.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
@@ -698,52 +965,91 @@ function renderOwnerShell() {
     staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
     platform: ["Platform", "Manage registered shops and platform activity."],
   };
-  const [title, subtitle] = titles[state.ownerView] || titles.overview;
+  const [title, subtitle] = titles[state.ownerView] || ["Your workspace", "Your shop administrator controls which tools you can access."];
+  document.title = `${title} | Copera`;
+  state.viewEpoch++;
   const initials = (owner.user.name || owner.user.email || "S").slice(0, 1).toUpperCase();
-  root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar"><div class="wordmark">${brandMark()}<span>Smart Xerox</span></div>${shopSelect}
+  root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar">${wordmark("Shop workspace")}${shopSelect}<div class="nav-caption">WORKSPACE TOOLS</div>
       <nav class="side-nav" aria-label="Shop navigation">${navButtons}</nav>
-      <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">Customer order page</a><button type="button" data-owner-logout>Sign out</button></div></aside>
-    <main class="admin-main"><header class="admin-topbar"><div class="admin-heading"><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
-      <button class="btn secondary small" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Notifications</span> <span data-unread-count></span></button>
-      ${owner.shop ? `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>` : `<span class="user-chip"><span class="avatar">${esc(initials)}</span><span>${esc(owner.user.name || owner.user.email)}</span></span>`}</div></header>
-      <div class="admin-content" id="owner-content"><div class="loading-block">Loading shop data…</div></div></main>
-    <nav class="admin-mobilebar" aria-label="Mobile navigation">${mobileNav}<button type="button" data-owner-logout>Sign out</button></nav></div>`;
+      <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">${icon("arrow")} Customer order page</a><a class="sidebar-link" href="/legal#support">${icon("help")} Help & support</a><button type="button" data-change-password>${icon("lock")} Change password</button><button type="button" data-owner-logout>Sign out</button></div></aside>
+    <main class="admin-main"><div class="mobile-workspace">${wordmark(owner.shop?.name || "Platform")}${showShopSelect ? `<label class="mobile-shop-select"><span class="sr-only">Choose shop workspace</span><select data-shop-select>${shopOptions}</select></label>` : ""}</div><header class="admin-topbar"><div class="admin-heading"><span class="eyebrow workspace-breadcrumb">${esc(owner.shop?.name || "Platform administration")}</span><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
+      ${ownerCan("orders.view") && owner.shop ? `<button class="btn secondary notification-button" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Updates</span><span data-unread-count></span></button>` : ""}
+      <button type="button" class="user-chip" data-change-password aria-label="Account security and change password"><span class="avatar" aria-hidden="true">${esc(initials)}</span><span class="user-details"><strong>${esc(owner.user.name || owner.user.email)}</strong><small>${esc(isPlatformAdmin ? "Platform admin" : pretty(owner.shop?.role || "Staff"))}</small></span></button></div></header>
+      <div class="admin-content" id="owner-content"><div class="loading-block" role="status"><span class="loading-spinner" aria-hidden="true"></span>Loading shop data…</div></div></main>
+    <nav class="admin-mobilebar" aria-label="Mobile navigation">${mobileNav}<button type="button" data-owner-logout>${icon("lock")}<span>Sign out</span></button></nav></div>`;
   document.querySelectorAll("[data-owner-view]").forEach((button) => button.addEventListener("click", () => {
-    state.ownerView = button.dataset.ownerView;
-    state.selectedOrder = null;
-    renderOwnerShell();
-    void loadOwnerView();
+    setOwnerView(button.dataset.ownerView);
   }));
-  document.querySelector("[data-shop-select]")?.addEventListener("change", (event) => {
+  document.querySelectorAll("[data-shop-select]").forEach(select => select.addEventListener("change", (event) => {
+    clearTimeout(state.orderSearchTimer);
     state.owner.shop = state.owner.shops.find((shop) => shop.slug === event.target.value) || null;
     state.ownerView = state.owner.shop ? "overview" : "platform";
+    if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
     state.selectedOrder = null;
+    state.ownerFilters = { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 };
+    state.pairing = null;
+    state.settings = null;
     renderOwnerShell();
     void loadOwnerView();
-  });
+    void refreshNotifications();
+  }));
   document.querySelectorAll("[data-owner-logout]").forEach(button => button.addEventListener("click", async () => {
-    try { await api("/api/auth/logout", { method: "POST", body: {} }); } catch {}
-    state.owner = null; state.csrf = ""; state.selectedOrder = null;
-    renderOwnerLogin("You have signed out.");
+    button.disabled = true;
+    try {
+      await api("/api/auth/logout", { method: "POST", body: {} });
+      state.owner = null; state.csrf = ""; state.selectedOrder = null;
+      renderOwnerLogin("You have signed out.", true);
+    } catch (error) {
+      if (error.status === 401) { state.selectedOrder = null; renderOwnerLogin("Your session has ended.", true); }
+      else { toast(`Sign out could not be confirmed. ${error.message}`, "error"); button.disabled = false; }
+    }
   }));
   document.querySelector(".admin-mobilebar .active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   document.querySelector("[data-notifications]")?.addEventListener("click", () => void showNotifications());
+  document.querySelectorAll("[data-change-password]").forEach(button => button.addEventListener("click", showChangePassword));
 }
 
 function ownerContent(html) {
   const content = document.getElementById("owner-content");
-  if (content) content.innerHTML = html;
+  if (!content) return;
+  if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
+  content.innerHTML = html;
+  const requirements = {
+    "orders.view": "[data-go-orders], [data-open-order]",
+    "orders.download": "[data-doc-preview], [data-doc-download]",
+    "orders.manage": "[data-page-review], [data-cancel-order], [data-order-status]",
+    "printing.approve": "[data-go-agent], [data-agent-open], [data-create-print], [data-manual-start], [data-manual-done], [data-confirm-job], [data-resolve-job], [data-retry-job], [data-queue-action], [data-priority], [data-fallback], [data-resolve-queue]",
+    "payments.manage": "[data-counter-paid], [data-refund-order], [data-refund-payment]",
+    "settings.manage": "[data-new-pairing], [data-copy-pair], [data-revoke-agent], [data-go-print-settings]",
+  };
+  for (const [permission, selector] of Object.entries(requirements)) {
+    if (!ownerCan(permission)) content.querySelectorAll(selector).forEach(element => {
+      if (element.matches("[data-open-order]") && element.tagName === "BUTTON") {
+        const label = document.createElement("span"); label.className = "table-primary"; label.textContent = element.textContent; element.replaceWith(label);
+      } else element.hidden = true;
+    });
+  }
+  content.querySelectorAll(".table-wrap").forEach(wrapper => {
+    wrapper.tabIndex = 0;
+    wrapper.setAttribute("role", "region");
+    wrapper.setAttribute("aria-label", "Scrollable data table");
+  });
 }
 
 async function loadOwnerView() {
   if (!state.owner) return;
-  if (state.ownerView === "platform") return loadPlatformView();
-  if (!state.owner.shop) {
+  const ctx = viewContext("workspace");
+  if (state.ownerView === "no-access") {
+    ownerContent(`<section class="surface admin-panel">${emptyState("No workspace tools assigned", "Ask your shop administrator to grant the access you need. You can safely sign out or switch to another shop.")}</section>`);
+    return;
+  }
+  if (!state.owner.shop && state.ownerView !== "platform") {
     ownerContent(`<section class="surface empty-state"><h3>No shop is connected</h3><p>Create a shop from the platform view to start receiving print orders.</p><button class="btn" data-platform-open>Open platform</button></section>`);
     document.querySelector("[data-platform-open]")?.addEventListener("click", () => { state.ownerView = "platform"; renderOwnerShell(); void loadOwnerView(); });
     return;
   }
   try {
+    if (state.ownerView === "platform") return await loadPlatformView();
     if (state.ownerView === "overview") return await loadOverview();
     if (state.ownerView === "orders") return await loadOrders();
     if (state.ownerView === "queue") return await loadQueue();
@@ -752,15 +1058,19 @@ async function loadOwnerView() {
     if (state.ownerView === "agent") return await loadAgents();
     if (state.ownerView === "staff") return await loadStaff();
   } catch (error) {
-    ownerContent(`<section class="surface admin-panel">${ownerNotice(error.message, "error")}<button class="btn secondary" data-reload-view>Retry</button></section>`);
+    if (!viewCurrent(ctx)) return;
+    if (error.status === 401) { renderOwnerLogin("Your session has expired. Please sign in again."); return; }
+    ownerContent(`<section class="surface admin-panel"><div class="empty-state"><span class="empty-icon">${icon(error.status === 403 ? "lock" : "refresh")}</span><h3>${error.status === 403 ? "Access restricted" : "Workspace could not load"}</h3>${ownerNotice(error.message, "error")}<button class="btn secondary" data-reload-view>Retry</button></div></section>`);
     document.querySelector("[data-reload-view]")?.addEventListener("click", () => void loadOwnerView());
   }
 }
 
 async function loadOverview() {
+  const ctx = viewContext("overview");
   const [dashboard, orders, agentResult] = await Promise.all([
     api("/api/admin/dashboard"), api("/api/admin/orders?limit=6&offset=0"), api("/api/admin/agents").catch(() => ({ agents: [] })),
   ]);
+  if (!viewCurrent(ctx)) return;
   state.agents = agentResult.agents || [];
   const d = dashboard.dashboard;
   const cards = [
@@ -772,14 +1082,14 @@ async function loadOverview() {
   const cardHtml = cards.map(([label, value, foot]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div><div class="stat-foot">${esc(foot)}</div></article>`).join("");
   const facts = [
     ["Total orders", d.total_orders, "All tickets in this shop"],
-    ["Today's revenue", money(d.today_revenue_paise), "Verified payments received"],
+    ["Today’s gross collections", money(d.today_revenue_paise), "Verified receipts today (IST)"],
     ["Payments pending", money(d.pending_amount_paise), "Orders not yet paid"],
     ["Pages printed", d.printed.pages, `${d.printed.bw_pages} B&W, ${d.printed.color_pages} color`],
     ["Print Agents", d.print_agents_online ? "Online" : "Offline", `${d.print_agents_online} connected device${d.print_agents_online === 1 ? "" : "s"}`],
   ];
   const factHtml = facts.map(([label, value, detail]) => `<div class="overview-fact"><dt>${esc(label)}</dt><dd>${esc(value)}</dd><small>${esc(detail)}</small></div>`).join("");
   const recent = orders.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket</th><th>Customer</th><th>Total</th><th>Payment</th><th>Status</th></tr></thead><tbody>${orders.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in customer")}<div class="table-secondary">${esc(order.customer_phone || "No phone provided")}</div></td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No orders yet", "New QR orders will appear here.");
-  ownerContent(`<div class="stats-grid">${cardHtml}</div><dl class="overview-facts">${factHtml}</dl><section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Recent orders</h2><p>Latest customer tickets across this shop.</p></div><button class="btn secondary small" data-go-orders>All orders</button></div>${recent}</section>
+  ownerContent(`<div class="stats-grid">${cardHtml}</div><dl class="overview-facts">${factHtml}</dl>${d.unknown_paid_time_paise ? ownerNotice("Older receipts totalling " + money(d.unknown_paid_time_paise) + " have no verified payment date and are not included in today’s collections.") : ""}<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Recent orders</h2><p>Latest customer tickets across this shop.</p></div><button class="btn secondary small" data-go-orders>All orders</button></div>${recent}</section>
     ${state.agents.length ? `<section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Printer connections</h2><p>Agent heartbeat and local printer status.</p></div><button class="btn secondary small" data-go-agent>Manage agents</button></div>${state.agents.map(renderAgentCard).join("")}</section>` : `<section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Automatic printing</h2><p>Pair the shop computer to receive approved print jobs.</p></div><button class="btn secondary small" data-go-agent>Set up Print Agent</button></div><p class="micro">Manual printing is available now. Automatic printing requires an agent paired to a local printer.</p></section>`}`);
   bindOrderRows();
   document.querySelector("[data-go-orders]")?.addEventListener("click", () => setOwnerView("orders"));
@@ -787,7 +1097,7 @@ async function loadOverview() {
 }
 
 function emptyState(title, message) {
-  return `<div class="empty-state"><h3>${esc(title)}</h3><p>${esc(message)}</p></div>`;
+  return `<div class="empty-state"><span class="empty-icon">${icon("file")}</span><h3>${esc(title)}</h3><p>${esc(message)}</p></div>`;
 }
 
 function bindOrderRows() {
@@ -805,6 +1115,8 @@ function bindOrderRows() {
 }
 
 function setOwnerView(view) {
+  if (!availableOwnerNav().some(([key]) => key === view)) { toast("Your account does not have access to this tool.", "error"); return; }
+  clearTimeout(state.orderSearchTimer);
   state.ownerView = view;
   state.selectedOrder = null;
   renderOwnerShell();
@@ -812,11 +1124,16 @@ function setOwnerView(view) {
 }
 
 async function loadOrders() {
+  const ctx = viewContext("orders");
   if (state.selectedOrder) return loadOrderDetail(state.selectedOrder);
   const filters = state.ownerFilters;
+  const filterSnapshot = JSON.stringify(filters);
+  const activeSearch = document.activeElement?.matches("[data-filter=search]") ? document.activeElement : null;
+  const caret = activeSearch ? [activeSearch.selectionStart, activeSearch.selectionEnd] : null;
   const params = new URLSearchParams({ limit: "25", offset: String(filters.offset || 0) });
   for (const key of ["search", "status", "payment_status", "from", "to"]) if (filters[key]) params.set(key, filters[key]);
   const result = await api(`/api/admin/orders?${params}`);
+  if (!viewCurrent(ctx) || state.selectedOrder || filterSnapshot !== JSON.stringify(state.ownerFilters)) return;
   const rows = result.orders.length ? `<div class="table-wrap"><table><thead><tr><th>Ticket / created</th><th>Customer</th><th>Documents</th><th>Pages</th><th>Total</th><th>Payment</th><th>Order</th></tr></thead><tbody>${result.orders.map((order) => `<tr data-open-order="${esc(order.id)}"><td><span class="table-primary">${esc(order.ticket)}</span><div class="table-secondary">${esc(dateTime(order.created_at))}</div></td><td>${esc(order.customer_name || "Walk-in")}<div class="table-secondary">${esc(order.customer_phone || "—")}</div></td><td>${order.document_count}</td><td>${order.pages}</td><td>${money(order.total_paise)}</td><td>${statusBadge(order.payment_status)}</td><td>${statusBadge(order.status)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("No matching orders", "Try clearing a filter or wait for a new customer order.");
   ownerContent(`<section class="surface admin-panel"><div class="toolbar"><label class="field search"><span class="sr-only">Search orders</span><input data-filter="search" type="search" value="${esc(filters.search)}" placeholder="Ticket, customer, phone, or file"></label>
     <label class="field"><span class="sr-only">Order status</span><select data-filter="status"><option value="">All order statuses</option>${ORDER_STATUSES.map((status) => `<option value="${status}" ${filters.status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
@@ -825,25 +1142,30 @@ async function loadOrders() {
     <button class="btn secondary small" data-clear-filters>Clear</button></div><p class="micro">${result.total} order${result.total === 1 ? "" : "s"} found, newest first</p>${rows}
     <div class="pagination"><span>Showing ${result.orders.length ? result.offset + 1 : 0}–${result.offset + result.orders.length} of ${result.total}</span><div class="detail-actions"><button class="btn secondary small" data-page="prev" ${result.offset <= 0 ? "disabled" : ""}>Previous</button><button class="btn secondary small" data-page="next" ${result.offset + result.orders.length >= result.total ? "disabled" : ""}>Next</button></div></div></section>`);
   bindOrderRows();
+  if (caret && document.activeElement === document.body) { const input = document.querySelector("[data-filter=search]"); input?.focus(); input?.setSelectionRange(...caret); }
   document.querySelectorAll("[data-filter]").forEach((input) => input.addEventListener(input.type === "search" ? "input" : "change", () => {
     state.ownerFilters[input.dataset.filter] = input.value;
     state.ownerFilters.offset = 0;
     if (input.type === "search") {
       clearTimeout(state.orderSearchTimer);
-      state.orderSearchTimer = setTimeout(() => void loadOrders(), 250);
-    } else void loadOrders();
+      state.orderSearchTimer = setTimeout(() => { if (state.ownerView === "orders") void loadOwnerView(); }, 250);
+    } else void loadOwnerView();
   }));
-  document.querySelector("[data-clear-filters]")?.addEventListener("click", () => { state.ownerFilters = { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 }; void loadOrders(); });
-  document.querySelectorAll("[data-page]").forEach((button) => button.addEventListener("click", () => { state.ownerFilters.offset += button.dataset.page === "next" ? 25 : -25; void loadOrders(); }));
+  document.querySelector("[data-clear-filters]")?.addEventListener("click", () => { state.ownerFilters = { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 }; void loadOwnerView(); });
+  document.querySelectorAll("[data-page]").forEach((button) => button.addEventListener("click", () => { state.ownerFilters.offset += button.dataset.page === "next" ? 25 : -25; void loadOwnerView(); }));
 }
 
 function openOrder(orderId) {
+  clearTimeout(state.orderSearchTimer);
+  if (state.ownerView !== "orders") { state.ownerView = "orders"; renderOwnerShell(); }
   state.selectedOrder = orderId;
-  void loadOrderDetail(orderId);
+  void loadOwnerView();
 }
 
 async function loadOrderDetail(orderId) {
+  const ctx = viewContext("detail");
   const result = await api(`/api/admin/orders/${encodeURIComponent(orderId)}`);
+  if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
   const order = result.order;
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
@@ -869,7 +1191,8 @@ async function loadOrderDetail(orderId) {
     <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
       <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${money(order.total_paise)}</dd><dt>Subtotal / tax</dt><dd>${money(order.subtotal_paise)} / ${money(order.tax_paise)}</dd></dl>
       <div class="detail-actions">${order.payment_method === "counter" && order.payment_status !== "paid" ? `<button class="btn accent" data-counter-paid>Record counter payment received</button>` : ""}
-        ${order.payment_status === "paid" && !order.print_jobs.some((job) => !["completed", "failed", "cancelled"].includes(job.status)) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="${order.print_jobs.some((job) => job.method === "manual")}">Create manual print jobs</button>${state.settings?.printing?.automatic_enabled !== false ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="${order.print_jobs.some((job) => job.method === "automatic")}">Approve automatic jobs</button>` : ""}` : ""}
+        ${order.payment_status === "paid" && !order.print_jobs.some((job) => !["completed", "failed", "cancelled"].includes(job.status)) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Create manual print jobs</button>${state.settings?.printing?.automatic_enabled !== false ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Approve automatic jobs</button>` : ""}` : ""}
+        ${order.payment_status === "paid" && order.print_jobs.some(job => job.status === "completed") && !order.print_jobs.some(job => !["completed", "failed", "cancelled"].includes(job.status)) ? `<button class="btn secondary small" data-create-print="manual" data-confirm-reprint="true">Request intentional reprint</button>` : ""}
         ${canCancel ? `<button class="btn danger small" data-cancel-order>Cancel order</button>` : ""}</div>
       <div class="detail-section"><h2>Uploaded documents</h2>${docs || emptyState("Documents unavailable", "No documents are attached to this order.")}</div>
       </section>${pageReview}<section class="surface detail-section"><h2>Print jobs</h2>${jobs}</section>
@@ -882,7 +1205,7 @@ async function loadOrderDetail(orderId) {
   document.querySelector("[data-counter-paid]")?.addEventListener("click", () => void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", {}, "Counter payment recorded."));
   document.querySelectorAll("[data-doc-preview]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docPreview, true)));
   document.querySelectorAll("[data-doc-download]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docDownload, false)));
-  document.querySelectorAll("[data-create-print]").forEach((button) => button.addEventListener("click", () => void createPrintJobs(orderId, button.dataset.createPrint, button.dataset.confirmReprint === "true")));
+  document.querySelectorAll("[data-create-print]").forEach((button) => button.addEventListener("click", () => void createPrintJobs(orderId, button.dataset.createPrint, button.dataset.confirmReprint === "true", button.dataset.confirmRetry === "true")));
   document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualStart}/state`, "POST", { status: "printing" }, "Print marked as started.")));
   document.querySelectorAll("[data-manual-done]").forEach((button) => button.addEventListener("click", () => {
     if (confirm("Confirm that this document physically came out of the printer?")) void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, "POST", {}, "Physical print confirmed.");
@@ -893,7 +1216,7 @@ async function loadOrderDetail(orderId) {
   document.querySelectorAll("[data-resolve-job]").forEach((button) => button.addEventListener("click", () => void resolvePrintJob(button.dataset.resolveJob, button.dataset.resolveResult)));
   document.querySelectorAll("[data-retry-method]").forEach((button) => button.addEventListener("click", () => {
     if (confirm(`Create a new ${button.dataset.retryMethod} attempt? Check first that the earlier attempt did not print.`)) {
-      void createPrintJobs(orderId, button.dataset.retryMethod, true);
+      void createPrintJobs(orderId, button.dataset.retryMethod, false, true);
     }
   }));
   document.querySelector("[data-cancel-order]")?.addEventListener("click", () => {
@@ -922,20 +1245,30 @@ async function loadOrderDetail(orderId) {
 }
 
 async function mutateOrder(path, method, body, message) {
-  try { await api(path, { method, body }); toast(message, "success"); await loadOrderDetail(state.selectedOrder); }
-  catch (error) { toast(error.message, "error"); }
+  if (state.adminMutation) return;
+  const ctx = viewContext("mutation"), orderId = state.selectedOrder;
+  state.adminMutation = true;
+  try {
+    await api(path, { method, body }); toast(message, "success");
+    if (viewCurrent(ctx) && state.selectedOrder === orderId) await loadOwnerView();
+  } catch (error) { toast(error.message, "error"); }
+  finally { state.adminMutation = false; }
 }
 
-async function createPrintJobs(orderId, method, reprintConfirmed = false) {
-  const text = `${reprintConfirmed ? "This order has earlier print attempts. Check that they did not produce an extra copy. " : ""}${method === "automatic"
+async function createPrintJobs(orderId, method, reprintConfirmed = false, retryConfirmed = false) {
+  if (state.adminMutation) return;
+  const ctx = viewContext("create-jobs");
+  const text = `${reprintConfirmed ? "Only proceed if an intentional additional copy is required. " : retryConfirmed ? "Confirm all previous attempts are accounted for and incomplete documents have not already printed. Completed documents will be skipped. " : "Already completed documents will be skipped. "}${method === "automatic"
     ? "Approve the Print Agent to send these paid documents to the selected printer. Review any color or large-job warning and confirm the correct printer and print settings."
     : "Create manual print jobs. You will still need to open each document and confirm when it physically prints."}`;
   if (!confirm(text)) return;
+  state.adminMutation = true;
   try {
-    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed } });
+    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed, confirm_retry: retryConfirmed } });
     toast(`${result.jobs.length} print job${result.jobs.length === 1 ? "" : "s"} queued.`, "success");
-    await loadOrderDetail(orderId);
+    if (viewCurrent(ctx)) await loadOwnerView();
   } catch (error) { toast(error.message, "error"); }
+  finally { state.adminMutation = false; }
 }
 
 async function resolvePrintJob(jobId, result) {
@@ -948,29 +1281,33 @@ async function resolvePrintJob(jobId, result) {
 }
 
 async function openAdminDocument(orderId, documentId, preview) {
+  const ctx = viewContext("preview");
   try {
     const response = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(documentId)}/download`, {
       credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store",
     });
     if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || "Document could not be opened."); }
     const blob = await response.blob();
+    if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
     const url = URL.createObjectURL(blob);
     if (!preview) {
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = "print-document"; anchor.click();
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = "print-document" + (blob.type === "application/pdf" ? ".pdf" : blob.type === "image/png" ? ".png" : blob.type === "image/jpeg" ? ".jpg" : ""); anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
       return;
     }
-    showModal("Document preview", `<iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`);
+    showModal("Document preview", `<iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`, () => URL.revokeObjectURL(url));
     document.querySelector("[data-modal-print]")?.addEventListener("click", () => {
       const frame = document.querySelector(".document-preview");
       try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch { toast("Use the browser preview's print command.", "error"); }
     });
-    document.querySelector("[data-modal-close]")?.addEventListener("click", () => { closeModal(); URL.revokeObjectURL(url); });
+
   } catch (error) { toast(error.message, "error"); }
 }
 
 async function loadQueue() {
+  const ctx = viewContext("queue");
   const result = await api("/api/admin/print-jobs");
+  if (!viewCurrent(ctx)) return;
   const jobs = result.jobs || [];
   const body = jobs.length ? jobs.map((job, index) => `<tr><td>${index + 1}</td><td><button class="table-link" data-open-order="${esc(job.order_id)}">${esc(job.ticket)}</button><div class="table-secondary">${esc(dateTime(job.created_at))}</div></td>
     <td><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${job.page_count ?? "?"} pages, ${pretty(job.settings.color)}, ${pretty(job.settings.sides)}, ${esc(job.settings.paper_size)}, ${job.settings.copies} copies</div></td>
@@ -993,7 +1330,7 @@ async function loadQueue() {
     void queueMutation(button.dataset.job, { action: "priority", priority: Math.max(-100, Math.min(100, (job?.priority || 0) + Number(button.dataset.priority))) });
   }));
   document.querySelectorAll("[data-fallback]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm("Create manual print jobs for this paid order? Check that the automatic spooler did not print it before trying again.")) void createPrintJobs(button.dataset.fallback, "manual", true);
+    if (confirm("Create manual print jobs for this paid order? Check that the automatic spooler did not print it before trying again.")) void createPrintJobs(button.dataset.fallback, "manual", false, true);
   }));
   document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void queueState(button.dataset.manualStart, { status: "printing" })));
   document.querySelectorAll("[data-manual-done]").forEach((button) => button.addEventListener("click", () => {
@@ -1017,24 +1354,33 @@ async function queueState(jobId, body) {
 }
 
 async function loadPayments() {
+  const ctx = viewContext("payments");
   const result = await api("/api/admin/payments");
+  if (!viewCurrent(ctx)) return;
   const t = result.totals;
-  const cards = [["Collected", money(t.revenue_paise)], ["Today", money(t.today_revenue_paise)], ["This week", money(t.week_revenue_paise)],
-    ["This month", money(t.month_revenue_paise)], ["Online", money(t.online_paise)], ["At counter", money(t.counter_paise)],
-    ["Pending", money(t.pending_paise)], ["Refunds", money(t.refunds_paise)], ["Failed", t.failed_count]];
+  const cards = [["Gross collected", money(t.revenue_paise)], ["Today gross", money(t.today_revenue_paise)], ["This week gross", money(t.week_revenue_paise)],
+    ["This month gross", money(t.month_revenue_paise)], ["Online gross", money(t.online_paise)], ["At counter gross", money(t.counter_paise)],
+    ["Pending payments", money(t.pending_paise)], ["Processed refunds", money(t.refunds_paise)], ["Failed / exceptional", t.failed_count]];
+  if (Number.isFinite(t.net_collected_paise)) cards.push(["Net collected", money(t.net_collected_paise)]);
+  if (Number.isFinite(t.pending_refunds_paise)) cards.push(["Pending refunds", money(t.pending_refunds_paise)]);
+  const financeNotices = [
+    t.unknown_paid_time_paise ? "Older receipts totalling " + money(t.unknown_paid_time_paise) + " have no verified payment date and are excluded from period totals." : "",
+    t.payment_exception_paise ? money(t.payment_exception_paise) + " in duplicate captured payments requires reconciliation." : "",
+  ].filter(Boolean).map(message => ownerNotice(message)).join("");
   const paymentRows = result.payments.map((payment) => `<tr><td><button class="table-link" data-open-order="${esc(payment.order_id)}">${esc(payment.ticket)}</button><div class="table-secondary">${esc(payment.customer_name || "Customer")}</div></td>
-    <td>${esc(pretty(payment.provider))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || (payment.provider === "counter" ? "Counter collection" : "—"))}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(dateTime(payment.created_at))}</td>
+    <td>${esc(pretty(payment.provider))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || (payment.provider === "counter" ? "Counter collection" : "—"))}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(payment.paid_at ? dateTime(payment.paid_at) : ["paid", "captured"].includes(payment.status) ? "Date unavailable" : "—")}</td>
     <td>${payment.status === "captured" || payment.status === "paid" ? `<button class="btn secondary small" data-refund-payment="${payment.order_id}">Refund</button>` : ""}</td></tr>`).join("");
   const refundRows = result.refunds.map((refund) => `<tr><td><button class="table-link" data-open-order="${esc(refund.order_id)}">${esc(refund.ticket)}</button></td><td>${money(refund.amount_paise)}</td><td>${esc(refund.reason || "—")}</td><td>${esc(refund.provider_refund_id || "Counter refund")}</td><td>${statusBadge(refund.status)}</td><td>${esc(dateTime(refund.created_at))}</td></tr>`).join("");
-  ownerContent(`<div class="stats-grid payment-stats">${cards.map(([label, value]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div></article>`).join("")}</div>
+  ownerContent(`<div class="stats-grid payment-stats">${cards.map(([label, value]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div></article>`).join("")}</div>${financeNotices}
     <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
-    ${result.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Method</th><th>Transaction reference</th><th>Amount</th><th>State</th><th>Received</th><th></th></tr></thead><tbody>${paymentRows}</tbody></table></div>` : emptyState("No payments yet", "Verified online and counter collections will appear here.")}</section>
+    ${result.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Method</th><th>Transaction reference</th><th>Amount</th><th>State</th><th>Confirmed at</th><th></th></tr></thead><tbody>${paymentRows}</tbody></table></div>` : emptyState("No payments yet", "Verified online and counter collections will appear here.")}</section>
     <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Refund records</h2><p>Counter refunds are recorded by staff; Razorpay refunds are sent securely from the backend.</p></div></div>${refundRows ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Amount</th><th>Reason</th><th>Provider ref.</th><th>State</th><th>Created</th></tr></thead><tbody>${refundRows}</tbody></table></div>` : emptyState("No refunds", "Refunds and counter adjustments will be recorded here.")}</section>`);
   document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; renderOwnerShell(); void loadOwnerView(); }));
   document.querySelectorAll("[data-refund-payment]").forEach((button) => button.addEventListener("click", async () => {
+    const ctx = viewContext("refund-details");
     try {
       const { order } = await api(`/api/admin/orders/${button.dataset.refundPayment}`);
-      await startRefund(order);
+      if (viewCurrent(ctx)) await startRefund(order);
     } catch (error) { toast(error.message, "error"); }
   }));
   document.querySelector("[data-download-report]")?.addEventListener("click", () => void downloadReport());
@@ -1062,39 +1408,69 @@ async function downloadPaymentReport() {
 }
 
 function startRefund(order) {
+  if (state.adminMutation) return;
+  const ctx = viewContext("refund");
+  const requestStorage = `copera-refund:${state.owner.shop.slug}:${order.id}`;
+  let prior = null;
+  try { prior = JSON.parse(sessionRead(requestStorage) || "null"); } catch {}
   const paid = (order.payments || []).filter((payment) => ["captured", "paid"].includes(payment.status));
   const remaining = Math.max(0, paid.reduce((sum, payment) => sum + payment.amount_paise, 0) -
     (order.refunds || []).filter((refund) => !["failed", "rejected"].includes(refund.status)).reduce((sum, refund) => sum + refund.amount_paise, 0));
-  if (!remaining) { toast("No refundable balance remains for this payment.", "error"); return; }
-  showModal(`Refund ${order.ticket}`, `<p class="micro">Remaining recorded balance: ${money(remaining)}. A Razorpay refund is sent to the original payment method. A counter refund records the amount you have paid back.</p>
-    <form class="settings-form" data-refund-form><label class="field"><span>Amount (₹)</span><input name="amount" type="number" min="0.01" max="${(remaining / 100).toFixed(2)}" step="0.01" value="${(remaining / 100).toFixed(2)}" required></label>
-    <label class="field"><span>Reason</span><input name="reason" maxlength="240" placeholder="Duplicate print, cancelled order, adjustment"></label>
+  if (!remaining && !prior) { toast("No refundable balance remains for this payment.", "error"); return; }
+  showModal(`Refund ${order.ticket}`, `${prior ? ownerNotice("A previous refund request was not confirmed in this browser. Retry that exact request to retrieve the result without issuing a duplicate.") : ""}<p class="micro">Remaining recorded balance: ${money(remaining)}. A Razorpay refund is sent to the original payment method. A counter refund records the amount you have paid back.</p>
+    <form class="settings-form" data-refund-form><label class="field"><span>Amount (₹)</span><input name="amount" type="number" min="0.01" max="${(Math.max(remaining, prior?.amount_paise || 0) / 100).toFixed(2)}" step="0.01" value="${((prior?.amount_paise || remaining) / 100).toFixed(2)}" ${prior ? "readonly" : ""} required></label>
+    <label class="field"><span>Reason</span><input name="reason" maxlength="240" placeholder="Duplicate print, cancelled order, adjustment" value="${esc(prior?.reason || "")}" ${prior ? "readonly" : ""}></label>
     <div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Keep payment</button><button class="btn danger" type="submit">Submit refund</button></div></form>`);
   document.querySelector("[data-refund-form]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
     const amountPaise = Math.round(Number(values.get("amount")) * 100);
-    if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0 || amountPaise > remaining) { toast("Enter a refund amount within the remaining balance.", "error"); return; }
-    const key = crypto.randomUUID().replaceAll("-", "").slice(0, 24);
-    const submit = event.currentTarget.querySelector("[type=submit]"); submit.disabled = true;
+    if (state.adminMutation || !viewCurrent(ctx)) return;
+    if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0 || (!prior && amountPaise > remaining)) { toast("Enter a refund amount within the remaining balance.", "error"); return; }
+    const request = prior || { amount_paise: amountPaise, reason: String(values.get("reason") || ""), idempotency_key: crypto.randomUUID().replaceAll("-", "").slice(0, 24) };
+    const form = event.currentTarget;
+    const submit = form.querySelector("[type=submit]");
+    state.adminMutation = true;
+    submit.disabled = true;
+    sessionWrite(requestStorage, JSON.stringify(request));
     try {
-      const response = await api(`/api/admin/orders/${order.id}/refunds`, { method: "POST", body: {
-        amount_paise: amountPaise, reason: String(values.get("reason") || ""), idempotency_key: key,
-      } });
-      closeModal(); toast(`Refund ${pretty(response.refund.status).toLowerCase()}.`, "success");
-      if (state.ownerView === "payments") await loadPayments(); else await loadOrderDetail(order.id);
-    } catch (error) { submit.disabled = false; toast(error.message, "error"); }
+      const response = await api(`/api/admin/orders/${order.id}/refunds`, { method: "POST", body: request });
+      sessionRemove(requestStorage);
+      if (form.isConnected) closeModal();
+      toast(`Refund ${pretty(response.refund.status).toLowerCase()}.`, "success");
+      if (viewCurrent(ctx)) await loadOwnerView();
+    } catch (error) {
+      // A transport or gateway failure may follow a successful reservation.
+      // Keep the exact idempotency key and payload for a safe retry.
+      if (!error.status || error.status >= 500) {
+        prior = request;
+        form.elements.amount.readOnly = true;
+        form.elements.reason.readOnly = true;
+        toast("Refund result is uncertain. Retry this exact request to check its status.", "error");
+      } else {
+        sessionRemove(requestStorage); prior = null;
+        form.elements.amount.readOnly = false; form.elements.reason.readOnly = false;
+        toast(error.message, "error");
+      }
+      submit.disabled = false;
+    } finally { state.adminMutation = false; }
   });
 }
 
 async function loadSettings() {
+  const ctx = viewContext("settings");
   const [response, agents] = await Promise.all([api("/api/admin/settings"), api("/api/admin/agents").catch(() => ({ agents: [] }))]);
+  if (!viewCurrent(ctx)) return;
   state.settings = response.settings;
   state.agents = agents.agents || [];
-  const tabs = [["profile", "Shop profile"], ["pricing", "Pricing"], ["general", "Customer orders"], ["printing", "Printing"]];
+  const tabs = [
+    ...(ownerCan("settings.manage") ? [["profile", "Shop profile"], ["general", "Customer orders"], ["printing", "Printing"]] : []),
+    ...(ownerCan("prices.manage") ? [["pricing", "Pricing"]] : []),
+  ];
+  if (!tabs.some(([key]) => key === state.settingsTab)) state.settingsTab = tabs[0]?.[0] || "pricing";
   const tabButtons = tabs.map(([key, label]) => `<button type="button" data-settings-tab="${key}" class="${state.settingsTab === key ? "active" : ""}">${label}</button>`).join("");
   ownerContent(`<div class="settings-layout"><nav class="surface settings-tabs" aria-label="Settings sections">${tabButtons}</nav><div class="surface settings-section">${renderSettingsSection()}</div></div>`);
-  document.querySelectorAll("[data-settings-tab]").forEach((button) => button.addEventListener("click", () => { state.settingsTab = button.dataset.settingsTab; void loadSettings(); }));
+  document.querySelectorAll("[data-settings-tab]").forEach((button) => button.addEventListener("click", () => { state.settingsTab = button.dataset.settingsTab; void loadOwnerView(); }));
   bindSettingsForm();
 }
 
@@ -1111,7 +1487,7 @@ function renderSettingsSection() {
       <div class="field-row"><label class="field"><span>Estimated processing (minutes)</span><input name="estimated_minutes" type="number" min="1" max="10080" value="${esc(p.estimated_minutes || "")}" placeholder="Optional"></label>
       <label class="checkbox-line"><input name="service_available" type="checkbox" ${p.service_available ? "checked" : ""}> Accept new online orders</label></div>
       <div class="action-row"><span class="micro">Shop URL: /?shop=${esc(state.owner.shop.slug)}</span><button class="btn" type="submit">Save profile</button></div></form>
-      <div class="detail-section"><h2>Shop QR code</h2><div class="qr-row"><img data-shop-qr alt="Shop order QR code" src="/static/icon.svg"><div><strong>${esc(state.owner.shop.name)} order link</strong><p>Print and place this code at your counter. It opens the public ordering page for this shop.</p><button class="btn secondary small" data-download-qr>Download QR SVG</button></div></div></div>`;
+      <div class="detail-section"><h2>Shop QR code</h2><div class="qr-row"><img data-shop-qr alt="Shop order QR code" hidden><div><strong>${esc(state.owner.shop.name)} order link</strong><p>Print and place this code at your counter. It opens the public ordering page for this shop.</p><button class="btn secondary small" data-download-qr>Download QR SVG</button></div></div></div>`;
   }
   if (state.settingsTab === "pricing") return renderPricingSettings();
   if (state.settingsTab === "general") return renderGeneralSettings();
@@ -1146,7 +1522,7 @@ function renderGeneralSettings() {
     <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="100" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
     <label class="field"><span>Maximum files per order</span><input name="max_files" type="number" min="1" max="30" value="${g.max_files}" required></label><label class="field"><span>Maximum pages per file</span><input name="max_pages" type="number" min="1" max="5000" value="${g.max_pages}" required></label></div>
     <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
-    <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Requires LibreOffice to be installed on this server\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", LibreOffice required" : ""}</label>`).join("")}</div><p class="micro">Word files are only enabled when the server can convert them with LibreOffice.</p></fieldset>
+    <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Word uploads are disabled unless explicitly enabled in a non-production environment\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", development only" : ""}</label>`).join("")}</div><p class="micro">Word uploads are disabled in production until an isolated document converter is available. Export Word files to PDF before submitting.</p></fieldset>
     <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
     <fieldset class="option-box"><legend>Extra services</legend><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
     <div class="action-row"><span class="micro">Currency is INR, time zone is Asia/Kolkata</span><button class="btn" type="submit">Save order settings</button></div></form>`;
@@ -1193,7 +1569,7 @@ function bindSettingsForm() {
           max_pages_per_job: Number(data.get("max_pages_per_job")), max_copies: Number(data.get("max_copies")), retry_limit: Number(data.get("retry_limit")) };
       }
       await saveSetting(key, value);
-      if (key === "profile") await refreshOwnerShopName(value.name);
+
     } catch (error) { toast(error.message, "error"); }
   }));
   document.querySelector("[data-pricing-form]")?.addEventListener("submit", async (event) => {
@@ -1206,7 +1582,7 @@ function bindSettingsForm() {
       for (const key of ["bw_simplex_per_side", "bw_duplex_per_sheet", "color_simplex_per_side", "color_duplex_per_sheet"]) {
         const raw = form.querySelector(`[data-rate-size="${size}"][data-rate-key="${key}"]`).value;
         const amount = Number(raw);
-        if (raw === "" || !Number.isFinite(amount) || amount < 0 || Math.round(amount * 100) !== amount * 100) {
+        if (raw === "" || !Number.isFinite(amount) || amount < 0 || Math.abs(Math.round(amount * 100) - amount * 100) > 1e-7) {
           toast("Enter each print price in rupees with up to two decimal places.", "error"); return;
         }
         rates[size][key] = Math.round(amount * 100);
@@ -1232,15 +1608,13 @@ function bindSettingsForm() {
 }
 
 async function saveSetting(key, value) {
+  const ctx = viewContext("setting-save");
   await api("/api/admin/settings", { method: "PUT", body: { key, value } });
   toast("Settings saved.", "success");
-  await loadSettings();
-}
-
-async function refreshOwnerShopName(name) {
-  state.owner.shop.name = name;
-  renderOwnerShell();
-  await loadSettings();
+  if (viewCurrent(ctx)) {
+    if (key === "profile") { state.owner.shop.name = value.name; renderOwnerShell(); }
+    await loadOwnerView();
+  }
 }
 
 function renderPricingPreview() {
@@ -1271,13 +1645,18 @@ function renderPricingPreview() {
 async function loadShopQr() {
   const image = document.querySelector("[data-shop-qr]");
   if (!image) return;
+  const ctx = viewContext("qr");
   try {
     const response = await fetch("/api/admin/qr.svg", { credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store" });
-    if (!response.ok) return;
-    const url = URL.createObjectURL(await response.blob());
+    if (!response.ok) throw new Error("QR code unavailable.");
+    const blob = await response.blob();
+    if (!viewCurrent(ctx) || !image.isConnected) return;
+    const url = URL.createObjectURL(blob);
+    if (state.qrUrl) URL.revokeObjectURL(state.qrUrl);
     image.src = url;
+    image.hidden = false;
     state.qrUrl = url;
-  } catch {}
+  } catch { if (viewCurrent(ctx)) image.insertAdjacentHTML("afterend", "<span class=\"micro\">QR preview unavailable. Use the download button to retry.</span>"); }
 }
 
 async function downloadShopQr() {
@@ -1291,12 +1670,14 @@ async function downloadShopQr() {
 }
 
 async function loadAgents() {
+  const ctx = viewContext("agents");
   const result = await api("/api/admin/agents");
+  if (!viewCurrent(ctx)) return;
   state.agents = result.agents || [];
   const cards = state.agents.map(renderAgentCard).join("");
   const command = `python3 print_agent/agent.py pair --url ${location.origin} --name "Shop printer"`;
   ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Paired shop computers</h2><p>The agent uses outbound HTTPS polling; no public printer port is opened.</p></div><button class="btn" data-new-pairing>Generate pairing code</button></div>
-    ${state.pairing ? `<div class="notice detail-section"><div><strong>Pairing code expires ${esc(dateTime(state.pairing.expires_at))}</strong><div class="code-box">${esc(state.pairing.code)}</div><p>Run this on the shop computer, then enter the code when prompted:</p><div class="code-box">${esc(command)}</div><button class="btn secondary small" data-copy-pair>Copy command</button></div></div>` : ""}
+    ${state.pairing && ownerCan("settings.manage") ? `<div class="notice detail-section"><div><strong>Pairing code expires ${esc(dateTime(state.pairing.expires_at))}</strong><div class="code-box">${esc(state.pairing.code)}</div><p>Run this on the shop computer, then enter the code when prompted:</p><div class="code-box">${esc(command)}</div><button class="btn secondary small" data-copy-pair>Copy command</button></div></div>` : ""}
     ${cards || emptyState("No Print Agent paired", "Generate a one-time code, then pair the agent from the shop computer.")}
     <div class="content-grid equal detail-section"><div class="surface panel"><h2>Install and pair</h2><ol class="plain-list"><li>Copy this project to the Windows or Linux computer connected to the printer.</li><li>Run <code>python3 print_agent/agent.py pair --url ${esc(location.origin)} --name "Shop printer"</code>.</li><li>Run <code>python3 print_agent/agent.py test</code> and check the paper output.</li><li>Enable automatic printing only after the test and a paid sample order are verified.</li></ol><p class="micro">Windows needs Python and SumatraPDF configured through <code>SMX_SUMATRA_PATH</code>. Linux uses CUPS.</p></div>
       <div class="surface panel"><h2>Run the worker</h2><p>After pairing, start the worker with <code>python3 print_agent/agent.py run</code>. It sends a heartbeat and checks for work every few seconds.</p><p class="micro">The worker stores its private device token locally with restrictive file permissions. Revoke any device that is lost or retired.</p><button class="btn secondary small" data-go-print-settings>Review print rules</button></div></div></section>`);
@@ -1324,12 +1705,15 @@ function renderAgentCard(agent) {
 }
 
 async function loadStaff() {
+  const ctx = viewContext("staff");
   const [result, activityResult] = await Promise.all([api("/api/admin/staff"), api("/api/admin/audit")]);
+  if (!viewCurrent(ctx)) return;
   const staff = result.staff || [];
   const activity = activityResult.activity || [];
-  const permissionInputs = (selected = {}) => STAFF_PERMISSIONS.map((permission) => `<label class="checkbox-line"><input type="checkbox" name="permission" value="${permission}" ${selected[permission] ? "checked" : ""}> ${esc(pretty(permission))}</label>`).join("");
+  const permissionInputs = (selected = {}) => STAFF_PERMISSIONS.filter(ownerCan).map((permission) => `<label class="checkbox-line"><input type="checkbox" name="permission" value="${permission}" ${selected[permission] ? "checked" : ""}> ${esc(pretty(permission))}</label>`).join("");
+  const canEdit = member => member.id !== state.owner.user.id && Object.entries(member.permissions || {}).every(([permission, granted]) => !granted || ownerCan(permission));
   const cards = staff.map((member) => `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(member.name)}</strong><div class="table-secondary">${esc(member.email)}, added ${esc(dateTime(member.created_at))}</div></div>${statusBadge(member.is_active ? "active" : "offline")}</div>
-    <form class="settings-form staff-permissions" data-staff-permissions="${esc(member.id)}"><div class="option-grid">${permissionInputs(member.permissions)}</div><div class="detail-actions"><button class="btn secondary small" type="submit">Save permissions</button><button class="btn subtle small" type="button" data-staff-toggle="${esc(member.id)}" data-enabled="${member.is_active ? "1" : "0"}">${member.is_active ? "Disable access" : "Re-enable access"}</button></div></form></article>`).join("");
+    ${canEdit(member) ? `<form class="settings-form staff-permissions" data-staff-permissions="${esc(member.id)}"><div class="option-grid">${permissionInputs(member.permissions)}</div><div class="detail-actions"><button class="btn secondary small" type="submit">Save permissions</button><button class="btn subtle small" type="button" data-staff-toggle="${esc(member.id)}" data-enabled="${member.is_active ? "1" : "0"}">${member.is_active ? "Disable access" : "Re-enable access"}</button></div></form>` : `<p class="micro">Access is managed by another authorised administrator.</p>`}</article>`).join("");
   const activityRows = activity.map((item) => {
     const details = Object.entries(item.details || {}).slice(0, 4).map(([key, value]) => `${pretty(key)}: ${String(value)}`).join(", ");
     return `<tr><td><span class="table-primary">${esc(pretty(item.action))}</span><div class="table-secondary">${esc(pretty(item.entity_type))}${item.entity_id ? `, ${esc(item.entity_id.slice(0, 8))}` : ""}</div></td><td>${esc(item.actor_name || "System")}${details ? `<div class="table-secondary">${esc(details)}</div>` : ""}</td><td>${esc(dateTime(item.created_at))}</td></tr>`;
@@ -1361,12 +1745,14 @@ async function loadStaff() {
 }
 
 async function loadPlatformView() {
+  const ctx = viewContext("platform");
   if (state.owner.user.global_role !== "super_admin") { ownerContent(ownerNotice("Platform administrator access is required.", "error")); return; }
   const [shops, stats] = await Promise.all([api("/api/super-admin/shops"), api("/api/super-admin/analytics")]);
+  if (!viewCurrent(ctx)) return;
   state.owner.shops = shops.shops;
   const a = stats.analytics;
   const rows = shops.shops.map((shop) => `<tr><td><span class="table-primary">${esc(shop.name)}</span><div class="table-secondary">/${esc(shop.slug)}, created ${esc(dateTime(shop.created_at))}</div></td><td>${shop.order_count}</td><td>${statusBadge(shop.status)}</td><td><div class="detail-actions"><button class="btn secondary small" data-manage-shop="${esc(shop.slug)}">Manage shop</button><button class="btn ${shop.status === "active" ? "danger" : "secondary"} small" data-shop-action="${shop.status === "active" ? "suspend" : "activate"}" data-shop-id="${esc(shop.id)}">${shop.status === "active" ? "Suspend" : "Activate"}</button></div></td></tr>`).join("");
-  ownerContent(`<div class="stats-grid"><article class="surface stat-card"><div class="stat-top">Registered shops</div><div class="stat-value">${a.shops}</div></article><article class="surface stat-card"><div class="stat-top">Active shops</div><div class="stat-value">${a.active_shops}</div></article><article class="surface stat-card"><div class="stat-top">Platform orders</div><div class="stat-value">${a.orders}</div></article><article class="surface stat-card"><div class="stat-top">Verified revenue</div><div class="stat-value">${money(a.revenue_paise)}</div></article></div>
+  ownerContent(`<div class="stats-grid"><article class="surface stat-card"><div class="stat-top">Registered shops</div><div class="stat-value">${a.shops}</div></article><article class="surface stat-card"><div class="stat-top">Active shops</div><div class="stat-value">${a.active_shops}</div></article><article class="surface stat-card"><div class="stat-top">Platform orders</div><div class="stat-value">${a.orders}</div></article><article class="surface stat-card"><div class="stat-top">Gross collections</div><div class="stat-value">${money(a.revenue_paise)}</div></article></div>
     <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Registered shops</h2><p>Create an isolated shop workspace or temporarily suspend customer checkout.</p></div><button class="btn secondary small" data-create-shop-open>Create shop</button></div>
     ${rows ? `<div class="table-wrap"><table><thead><tr><th>Shop</th><th>Orders</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>` : emptyState("No shops yet", "Create a shop account to start onboarding.")}</section>`);
   document.querySelector("[data-create-shop-open]")?.addEventListener("click", showCreateShopModal);
@@ -1394,17 +1780,52 @@ function showCreateShopModal() {
   });
 }
 
-function showModal(title, content) {
+function showChangePassword() {
+  if (!state.owner) return;
+  showModal("Change account password", `<p class="micro">Changing your password signs you out of all sessions, including this one.</p>
+    <form class="settings-form" data-password-form><label class="field"><span>Current password</span><input name="current_password" type="password" autocomplete="current-password" maxlength="256" required></label>
+    <label class="field"><span>New password (at least 12 characters)</span><input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+    <label class="field"><span>Confirm new password</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+    <div data-password-error role="alert"></div><div class="detail-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button type="submit" class="btn accent">Change password</button></div></form>`);
+  document.querySelector("[data-password-form]")?.addEventListener("submit", async event => {
+    event.preventDefault();
+    const form = event.currentTarget, data = new FormData(form);
+    const submit = form.querySelector("[type=submit]"), errorArea = form.querySelector("[data-password-error]");
+    if (data.get("new_password") !== data.get("confirm_password")) {
+      errorArea.textContent = "The new passwords do not match.";
+      form.elements.confirm_password.focus();
+      return;
+    }
+    errorArea.textContent = "";
+    submit.disabled = true;
+    try {
+      const result = await api("/api/auth/change-password", { method: "POST", body: {
+        current_password: data.get("current_password"), new_password: data.get("new_password"),
+      } });
+      if (!result.password_changed || !result.signed_out) throw new Error("Password change could not be confirmed.");
+      closeModal();
+      state.selectedOrder = null;
+      renderOwnerLogin("Password changed. Sign in with your new password.", true);
+    } catch (error) {
+      submit.disabled = false;
+      errorArea.textContent = error.message;
+    }
+  });
+}
+
+function showModal(title, content, cleanup = null) {
   closeModal();
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop"; backdrop.setAttribute("role", "presentation");
   backdrop.innerHTML = `<section class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="icon-btn" aria-label="Close dialog" data-modal-close>×</button></div>${content}</section>`;
-  document.body.append(backdrop); state.modal = backdrop;
+  document.body.append(backdrop); state.modal = backdrop; state.modalCleanup = cleanup;
   backdrop.addEventListener("click", (event) => { if (event.target === backdrop) closeModal(); });
   state.previousFocus = document.activeElement;
   root.inert = true;
+  document.body.classList.add("modal-open");
+  document.querySelectorAll(".site-footer, .skip-link").forEach(element => { element.inert = true; });
   backdrop.querySelectorAll("[data-modal-close]").forEach(button => button.addEventListener("click", closeModal));
-  backdrop.querySelector("input,button,select")?.focus();
+  (backdrop.querySelector("input:not([type=hidden]), select, textarea") || backdrop.querySelector("[data-modal-close]"))?.focus();
 }
 
 function closeModal() {
@@ -1412,14 +1833,19 @@ function closeModal() {
   state.modal.remove();
   state.modal = null;
   root.inert = false;
-  state.previousFocus?.focus();
+  document.body.classList.remove("modal-open");
+  document.querySelectorAll(".site-footer, .skip-link").forEach(element => { element.inert = false; });
+  state.modalCleanup?.(); state.modalCleanup = null;
+  if (state.previousFocus?.isConnected) state.previousFocus.focus();
   state.previousFocus = null;
 }
 
 async function refreshNotifications() {
-  if (!state.owner?.shop) return;
+  if (!state.owner?.shop || !ownerCan("orders.view")) return;
+  const ctx = viewContext("notifications");
   try {
     const result = await api("/api/admin/notifications");
+    if (!viewCurrent(ctx)) return;
     state.notifications = result.notifications || [];
     const unread = state.notifications.filter((item) => !item.read_at).length;
     const badge = document.querySelector("[data-unread-count]");
@@ -1428,9 +1854,10 @@ async function refreshNotifications() {
 }
 
 async function showNotifications() {
+  const ctx = viewContext("notification-dialog");
   if (!state.owner?.shop) { toast("Select a shop to view its notifications."); return; }
   try {
-    const result = await api("/api/admin/notifications"); state.notifications = result.notifications || [];
+    const result = await api("/api/admin/notifications"); if (!viewCurrent(ctx)) return; state.notifications = result.notifications || [];
     const content = result.notifications.length ? result.notifications.map((item) => `<article class="agent-card"><div class="agent-card-head"><strong>${esc(item.title)}</strong>${item.read_at ? "" : `<span class="status-badge pending">New</span>`}</div><p>${esc(item.message)}</p><small class="micro">${esc(dateTime(item.created_at))}</small>${!item.read_at ? `<button class="btn subtle small" data-read-notification="${esc(item.id)}">Mark read</button>` : ""}</article>`).join("") : emptyState("No notifications", "Shop updates will appear here.");
     showModal("Shop notifications", content);
     document.querySelectorAll("[data-read-notification]").forEach((button) => button.addEventListener("click", async () => {
@@ -1445,17 +1872,31 @@ function startApplication() {
     void startOwner();
     clearInterval(state.ownerPoll);
     state.ownerPoll = setInterval(() => {
-      if (!state.owner || !["overview", "orders", "queue", "payments"].includes(state.ownerView) || state.modal || document.activeElement?.closest("input,select,textarea")) return;
-      void loadOwnerView(); void refreshNotifications();
+      if (!state.owner || !["overview", "orders", "queue", "payments"].includes(state.ownerView) || state.modal || state.selectedOrder || state.pollBusy || state.adminMutation || document.hidden || document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']")) return;
+      state.pollBusy = true;
+      void Promise.allSettled([loadOwnerView(), refreshNotifications()]).finally(() => { state.pollBusy = false; });
     }, 15000);
   } else if (location.pathname.startsWith("/track")) {
     void renderTrackingPage();
     clearInterval(state.trackPoll);
-    state.trackPoll = setInterval(() => { if (!document.querySelector("[data-open-track]")) void renderTrackingPage(); }, 15000);
+    state.trackPoll = setInterval(() => { if (!document.hidden && !state.trackBusy && !state.payPending && !state.paymentUnknown && !document.activeElement?.closest("input,button,a,textarea,select") && !document.querySelector("[data-open-track]")) void renderTrackingPage(); }, 15000);
   } else {
     void startCustomer();
   }
-  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeModal(); });
+  document.querySelector("[data-skip-content]")?.addEventListener("click", () => {
+    const main = root.querySelector("main") || root;
+    main.tabIndex = -1;
+    main.focus();
+  });
+  document.addEventListener("keydown", event => {
+    if (!state.modal) return;
+    if (event.key === "Escape") { event.preventDefault(); closeModal(); return; }
+    if (event.key !== "Tab") return;
+    const items = [...state.modal.querySelectorAll("button:not(:disabled), a[href], input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), iframe, [tabindex='0']")].filter(item => !item.hidden && item.getClientRects().length);
+    if (!items.length) return;
+    if (event.shiftKey && document.activeElement === items[0]) { event.preventDefault(); items.at(-1).focus(); }
+    else if (!event.shiftKey && document.activeElement === items.at(-1)) { event.preventDefault(); items[0].focus(); }
+  });
 }
 
 startApplication();

@@ -1,17 +1,45 @@
 services:
   smart-xerox:
-    build: .
+    build:
+      context: .
+      target: runtime
     restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
     env_file:
       - .env
     environment:
       SMX_HOST: 0.0.0.0
+      SMX_PORT: "8080"
       SMX_DATABASE: /data/xerox.sqlite3
       SMX_STORAGE: /data/private-documents
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev,noexec
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 128
     ports:
+      # TLS reverse proxy on the host is the sole public entry point.
       - "127.0.0.1:8080:8080"
     volumes:
       - smart-xerox-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; import json; r=urlopen('http://127.0.0.1:8080/api/health', timeout=3); assert r.status==200 and json.load(r).get('status')=='ok'"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
 volumes:
   smart-xerox-data:

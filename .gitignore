@@ -3,3 +3,17 @@ data/
 __pycache__/
 *.py[cod]
 .coverage
+.env.*
+!.env.example
+backups/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+*.pem
+*.key
+.coverage.*
+htmlcov/
+.pytest_cache/

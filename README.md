@@ -1,105 +1,137 @@
-# Smart Xerox Management System
+# Copera
 
-A QR based print ordering and shop operations app. Customers place orders without an account; owners and staff review orders, prices, payments, refunds, and printing from a responsive dashboard. A separate Python Print Agent can submit approved work to a local printer.
+**Upload, order and collect prints without waiting at the counter.**
 
-## Features
+Copera is a QR-first print ordering and shop operations platform. Customers upload documents and place orders without creating an account. Owners and staff manage review, pricing, payment, refunds, print approval and the physical collection workflow in a responsive dashboard. A separate, optional Print Agent can send approved work to the shop's local printer.
 
-- Shop specific public order page, QR SVG, upload limits, per document print options, server side INR quotes, ticket, and private tracking link.
-- Counter payment records and optional Razorpay checkout, callback verification, signed webhook handling, duplicate event protection, and refund records.
-- Manual printing and an optional paired Linux/CUPS or Windows/SumatraPDF agent. Spooler acceptance does not mark paper as printed; an owner/staff member confirms completion.
-- Shop scoped accounts, staff permissions, activity log, notifications, dashboard, CSV exports, and platform shop administration.
-- Automatic cleanup of expired upload drafts and old files for completed, cancelled, or failed orders. Order, payment, refund, and audit records remain in the database.
+This repository supports a controlled, single-instance self-hosted pilot. It does not by itself prove that a particular deployment is production-ready, legally compliant, or capable of processing a given volume of live orders. Follow the [deployment guide](docs/deployment.md), [operations and launch checklist](docs/operations.md), and [legal launch review](docs/legal-launch-review.md).
 
-## Requirements
+## What is included
 
-- Python 3.13 or later. The web application uses only the Python standard library; no `pip install` step is needed.
-- Linux printing requires CUPS commands (`lp`, `lpstat`) on the computer connected to the printer. Windows automatic printing requires SumatraPDF on that computer.
-- LibreOffice is optional. DOC/DOCX uploads are only enabled when LibreOffice is installed; PDF, JPG, JPEG, and PNG are supported by default.
+- Shop-specific QR order pages, upload limits, per-document print options, server-side INR quotes, collection ticket, and a private tracking link.
+- Staff review when page counts or pricing require confirmation. Configure actual per-shop rates before accepting orders.
+- Counter payments and an optional Razorpay checkout flow with signed callback/webhook verification, payment records, duplicate protection, and refund records. Online payment is gated to one approved merchant shop in a production pilot; multi-seller settlements are not implemented.
+- Manual printing or a paired Linux/CUPS or Windows/SumatraPDF Print Agent. Spooler acceptance does **not** prove the physical print completed; authorized shop staff confirms that outcome.
+- Shop-scoped owner/staff accounts, permission checks, platform administration, audit and notifications, dashboards and CSV reporting.
+- Document lifecycle cleanup, including expired drafts, eligible old finished-order files, and configured abandoned unpaid-order expiration subject to eligibility checks. Business records are retained.
+- Public legal-information pages, restrictive production configuration requirements, non-root container, persistent private data volume, isolated CI verification and coordinated backup/restore operations.
 
-## Local setup
+## Local development
+
+Requirements:
+
+- Python 3.13 (the container uses an exactly pinned 3.13.18 base image). The application uses the Python standard library and requires no `pip install`.
+- Install the maintained Poppler `pdfinfo` utility (`poppler-utils` on Debian/Ubuntu) for reliable PDF page-count inspection. Without a trustworthy count, the affected order needs staff review before confirmed pricing/payment.
+- The print agent separately uses CUPS on supported Linux workstations or SumatraPDF on Windows.
+- LibreOffice is not installed in the default container. DOC/DOCX conversion is optional on separately configured hosts; only enable it after reviewing dependency security and isolating untrusted conversion. PDF/JPEG/PNG are the default formats.
 
 ```sh
+umask 077
 cp .env.example .env
+chmod 600 .env
 python3 manage.py setup
 python3 app.py
 ```
 
-The setup command asks for the shop name, public URL slug, owner details, and password. Open [http://127.0.0.1:8080/admin](http://127.0.0.1:8080/admin) to sign in. Configure the profile and actual prices before sharing the shop link or QR; new shops start with no price table.
+Use a local development environment and synthetic files only. Setup prompts for a shop name, public URL slug, owner details and a password (hidden input; use an interactive terminal). Open [http://127.0.0.1:8080/admin](http://127.0.0.1:8080/admin), sign in, then configure the shop profile and prices before distributing the customer link/QR. New shops start with no price table.
 
 Useful commands:
 
 ```sh
+# Local operator, only if a separate platform admin is needed:
 python3 manage.py create-super-admin
-python3 manage.py backup --output ./backups/xerox.sqlite3
+
+# Existing automated suite:
 python3 -m unittest discover -s tests -v
+
+# Complete coordinated DB + file backup, only with all writers stopped:
+python3 manage.py backup-bundle --output /secure/backups/copera-unique --service-stopped
+python3 manage.py verify-backup --input /secure/backups/copera-unique
+
+# Isolated restore; creates a NEW directory and never replaces active data:
+python3 manage.py restore-bundle --input /secure/backups/copera-unique --output /secure/drills/copera-unique
+
+# Legacy DB-only snapshot; private document bytes are NOT included:
+python3 manage.py backup --output /secure/backups/copera-db.sqlite3
+
+# Offline local-operator account recovery, only with the service stopped:
+python3 manage.py reset-password --service-stopped
 ```
 
-The SQLite database and private files default to `data/xerox.sqlite3` and `data/private-documents`. Keep both private and backed up. `SMX_DATABASE` and `SMX_STORAGE` can point to other paths.
+Local SQLite and private files default to `data/xerox.sqlite3` and `data/private-documents`. Keep them private and paired in backups. `SMX_DATABASE` and `SMX_STORAGE` may point to other paths. The recovery command uses a hidden interactive password prompt, atomically revokes the selected account's sessions, and does not change its roles or enable suspended users.
 
-## Docker Compose
+## Container pilot
 
-Copy `.env.example` to `.env`, set the public URL and any payment credentials, then start the app:
+The Compose service is non-root, has a read-only application filesystem, bounded local logs and resource caps, a health endpoint and persistent named data volume. It only exposes port 8080 to localhost.
+
+Local-only:
 
 ```sh
+cp .env.example .env
+chmod 600 .env
+docker compose config -q
 docker compose up -d --build
 docker compose exec smart-xerox python manage.py setup
 ```
 
-The Compose file binds the app to `127.0.0.1:8080` and stores data in a named volume. Put a TLS reverse proxy in front of it. For a public installation set `SMX_PUBLIC_BASE_URL=https://your-domain`, `SMX_SECURE_COOKIES=true`, and configure the proxy to forward the original host. Keep the app port private to the proxy. The bundled server does not terminate TLS.
+The default settings are **not for public traffic**. For public installation, configure the actual HTTPS origin, secure cookies, `SMX_ENV=production`, real legal/support information and reviewed launch policy, exact trusted proxy settings, rate/storage limits and host TLS proxy as described in [docs/deployment.md](docs/deployment.md). The included application server is not a TLS terminator.
 
-To make a backup, stop the service, copy the SQLite database and the entire private document directory or Docker volume, then restart. `manage.py backup` creates a consistent SQLite database backup; it does not copy document files. For restore, stop the service and restore both database and files from the same backup set before restarting.
+SQLite is intended for a **single application instance on a durable local filesystem**. Do not run multiple replicas sharing the same DB, use ephemeral serverless storage, or claim horizontal scaling without a separate storage/database design.
 
-SQLite is intended for a single application instance on one host. Do not run multiple replicas against a shared SQLite file. A PostgreSQL adapter and deployment migration are not included.
+The [operations runbook](docs/operations.md) contains complete backup, off-host encryption/retention, isolated restore drill, recovery and payment/print reconciliation procedures. Never restore directly over live state. A database-only backup cannot recover uploaded documents.
 
-## Razorpay configuration
+## Online payment configuration (optional)
 
-Set these values in the server environment, then restart:
+Start with pay-at-counter where the shop permits it. Before online checkout, identify the approved merchant of record/recipient, verify provider KYC, settlement/refund responsibilities and the full provider test-mode workflow. The production code supports **one explicitly approved shop initiating checkout** per configured Razorpay account, not a multi-merchant payout system.
+
+Configure these securely together, not in code or chat:
 
 ```dotenv
-RAZORPAY_KEY_ID=...
-RAZORPAY_KEY_SECRET=...
-RAZORPAY_WEBHOOK_SECRET=...
+RAZORPAY_KEY_ID=
+RAZORPAY_KEY_SECRET=
+RAZORPAY_WEBHOOK_SECRET=
+SMX_RAZORPAY_MERCHANT_SHOP_SLUG=
+SMX_RAZORPAY_MERCHANT_APPROVED=false
 ```
 
-Online checkout stays unavailable until key ID and secret are present. Set the gateway webhook URL to `https://your-domain/api/webhooks/razorpay` and use the same webhook secret in the environment. The service validates the callback signature and checks the provider's captured amount and currency before recording payment. Never put secrets in browser code or commit `.env`.
+If approved and tested, set the merchant shop's exact lowercase slug and approval flag only after verifying the actual account/payee arrangement. Keep the other shops counter-only. Configure the provider's webhook URL as `https://your-real-domain/api/webhooks/razorpay` and use the matching server secret. Verify the callback signature, captured amount and currency, duplicate events, refunds and settlement against the provider. Do not enable live credentials or claim a paid order succeeded from a client display alone.
 
-## Print Agent
+## Print Agent (optional, on the printer workstation)
 
-The agent runs on the shop computer that can access the printer. Install Python 3.10+ there and copy the `print_agent/agent.py` file from this project. In the owner dashboard, create a one time pairing code and use the public HTTPS URL of the app (HTTP is accepted only for localhost).
+The agent runs on a separate shop computer that can access its actual printer. Install Python 3.10+ on that workstation and copy `print_agent/agent.py`. In the owner dashboard, create a one-time pairing code and use the real public HTTPS URL (plain HTTP is intended for localhost testing only). Keep each paired token private.
 
 Linux with CUPS:
 
 ```sh
 lpstat -p -d
-python3 print_agent/agent.py pair --url https://your-domain --name shop-printer
+python3 print_agent/agent.py pair --url https://your-real-domain --name shop-printer
 python3 print_agent/agent.py test
 python3 print_agent/agent.py run
 ```
-
-The test command asks you to type `YES` before submitting one page to the default ready printer. Confirm the page physically came out with the expected orientation, sides, color, and paper size. Run the agent under the same OS account that can access the printer.
 
 Windows PowerShell:
 
 ```powershell
 $env:SMX_SUMATRA_PATH = 'C:\Program Files\SumatraPDF\SumatraPDF.exe'
-py print_agent\agent.py pair --url https://your-domain --name shop-printer
+py print_agent\agent.py pair --url https://your-real-domain --name shop-printer
 py print_agent\agent.py test
 py print_agent\agent.py run
 ```
 
-Set `SMX_SUMATRA_PATH` in the account's environment before pairing or running. To keep the agent running after sign in, create a Windows Task Scheduler task that starts `py.exe` with arguments `print_agent\agent.py run`, using the printer user's account. Keep the paired config under that account private; revoke the agent in the dashboard if the computer is replaced. The agent stores its token and retry ledger in the user's config directory.
+Set `SMX_SUMATRA_PATH` in the workstation user's environment before pairing or running. The test command asks you to type `YES` before submitting a page to the default ready printer; obtain operator approval, then physically check the expected orientation, sides, color, number of copies, page selection and paper size. The agent should run under the OS account authorized to use the printer. On Windows you can use an operator-configured Task Scheduler entry; on Linux use the operator's local service manager. Protect pairing config/retry ledger and revoke any lost or replaced device; never put printer credentials in source control.
 
-Printer discovery is best effort and reflects the OS spooler, not a guaranteed hardware test. Verify a real test page before enabling automatic printing. Keep manual printing available as a fallback. The service does not claim the physical output was successful until a staff member confirms it.
+Printer status/discovery reflect the OS spooler, not guaranteed physical output. Keep manual printing available and reconcile any ambiguous outcome before a retry. Do not assume that a restored DB captures every physical print that occurred after its backup timestamp.
 
-## Retention, access, and troubleshooting
+## Security, documents and recovery
 
-- Shop retention is configured in days (1–90). Expired drafts and old documents for completed, cancelled, or failed orders are removed when the app starts and once daily. Files belonging to unfinished orders are retained so production work is not stranded. Historical order, payment, refund, and audit rows are kept.
-- Owner/staff passwords are stored as scrypt hashes. Private documents are stored outside the public static directory. Customer tracking links contain a secret token; treat them as private.
-- If uploads fail, check the HTTP request limit, shop file size/count settings, available disk, and the file type. Word conversion needs LibreOffice installed on the server before enabling DOC/DOCX.
-- If a print agent is offline, run `lpstat -p -d` (Linux), confirm the OS user can print, verify the server URL is reachable over HTTPS, and check the agent log in its config directory. A revoked or lost pairing token must be paired again.
-- If an order is waiting for page review, enter the verified page counts in the owner dashboard before asking the customer to pay.
-- Without Razorpay credentials, counter payment remains the available payment path when the shop allows it.
+- Limit access by shop and role. Use authenticated staff/owner accounts with unique passwords; revoke lost sessions and agent credentials. If an operator-approved password recovery is needed, use the offline interactive command instead of passing a password on the command line.
+- Document bytes are private and retained according to the configured document lifecycle, shop policy and any lawful operator obligation. Active print work must not be stranded by cleanup. Historical order/payment/refund/audit records remain. Backup archives also contain restricted data and need their own approved expiry/encryption/access practices.
+- Treat every upload as untrusted. File-type and page-count validation do not replace malware scanning or isolated viewer/printer configuration. Verify the actual storage, host quotas, operator review and retention behavior before accepting sensitive documents.
+- Protect the operator-held secrets, DB/files, access/error logs, proxy temp directory and complete backup sets. Never share a customer's secret tracking URL or actual document for troubleshooting.
+- Use `/api/health` and host/process/disk monitoring, not customer tracking links. A healthy response only confirms the application/database responded. Follow the [operations runbook](docs/operations.md) for release, backups, restore, monitoring, and incident response.
 
-## Current deployment limits
+## Current deployment boundaries
 
-This V1 supports a shop-wide percentage discount. It does not have customer-category, time-based, bulk-tier, page-range, or paper-type pricing, scanning, shop logo upload, business hours/holiday schedules, SMS/WhatsApp/email delivery, built-in malware scanning, subscriptions, or platform health settings. It also has no multi-instance PostgreSQL adapter. Validate HTTPS, backups, a Razorpay test transaction and webhook, and physical printer behavior in the target installation before accepting live orders.
+The product has no tested horizontally scalable PostgreSQL/database adapter, HA failover, independent marketplace settlement scheme, built-in malware detection or verified real-printer/payment deployment. More advanced pricing tiers, scanning, logo upload, business-hours rules, SMS/WhatsApp/email delivery, subscriptions and managed infrastructure integrations require actual implementation and validation rather than placeholder promises.
+
+A real launch requires an authorized legal/policy review, actual merchant configuration for any online payment, correct TLS and hosting, tested encrypted backups/restore, device/print validation, access controls and realistic load/abuse testing in the target environment.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
+from functools import wraps
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,26 +32,23 @@ def migrate(database: str | Path | None = None) -> None:
     conn = connect(database)
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
-        applied = {row[0] for row in conn.execute("SELECT name FROM schema_migrations")}
         directory = Path(__file__).resolve().parents[1] / "migrations"
         for migration in sorted(directory.glob("*.sql")):
-            if migration.name in applied:
-                continue
-            statement = (
-                "BEGIN IMMEDIATE;\n"
-                + migration.read_text(encoding="utf-8")
-                + "\nINSERT INTO schema_migrations(name, applied_at) VALUES ('"
-                + migration.name.replace("'", "''")
-                + "', '"
-                + now_iso()
-                + "');\nCOMMIT;"
-            )
-            try:
-                conn.executescript(statement)
-            except Exception:
-                if conn.in_transaction:
-                    conn.rollback()
-                raise
+            # Recheck while holding the write lock. Two processes starting
+            # together must not both attempt the same schema migration.
+            with atomic(conn):
+                if conn.execute("SELECT 1 FROM schema_migrations WHERE name = ?", (migration.name,)).fetchone():
+                    continue
+                buffer = ""
+                for line in migration.read_text(encoding="utf-8").splitlines(keepends=True):
+                    buffer += line
+                    if sqlite3.complete_statement(buffer):
+                        conn.execute(buffer)
+                        buffer = ""
+                if buffer.strip():
+                    raise ValueError(f"Incomplete SQL statement in migration {migration.name}")
+                conn.execute("INSERT INTO schema_migrations(name, applied_at) VALUES (?, ?)",
+                             (migration.name, now_iso()))
     finally:
         conn.close()
 
@@ -70,13 +69,32 @@ def transaction(database: str | Path | None = None, immediate: bool = True) -> I
 
 @contextmanager
 def atomic(conn: sqlite3.Connection, immediate: bool = True) -> Iterator[sqlite3.Connection]:
-    conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+    # Domain functions can uphold their own invariants when invoked from CLI,
+    # tests, or existing HTTP transactions without committing their caller's work.
+    savepoint = "smx_" + uuid.uuid4().hex if conn.in_transaction else None
+    conn.execute(f"SAVEPOINT {savepoint}" if savepoint else ("BEGIN IMMEDIATE" if immediate else "BEGIN"))
     try:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
+        if savepoint:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        else:
+            conn.commit()
+    except BaseException:
+        if savepoint:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        else:
+            conn.rollback()
         raise
+
+
+def atomic_operation(func):
+    """Serialize a domain mutation, preserving an existing enclosing transaction."""
+    @wraps(func)
+    def wrapped(conn, *args, **kwargs):
+        with atomic(conn):
+            return func(conn, *args, **kwargs)
+    return wrapped
 
 
 def row_dict(row: sqlite3.Row | None) -> dict | None:

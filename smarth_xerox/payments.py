@@ -10,8 +10,9 @@ import uuid
 
 from . import config
 from .accounts import log_action, notify, shop_settings
-from .db import atomic, now_iso
+from .db import atomic, atomic_operation, now_iso
 from .printing import create_print_jobs
+from .pricing import selected_page_count
 from .security import digest, verify_razorpay_callback, verify_razorpay_webhook
 
 RAZORPAY_API = "https://api.razorpay.com/v1"
@@ -19,6 +20,16 @@ RAZORPAY_API = "https://api.razorpay.com/v1"
 
 class PaymentGatewayError(Exception):
     pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward merchant credentials to a different origin.
+        return None
+
+
+def _provider_id(value, prefix: str) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9_]{1,96}", value))
 
 
 def _razorpay_request(method: str, path: str, payload: dict | None = None,
@@ -32,7 +43,7 @@ def _razorpay_request(method: str, path: str, payload: dict | None = None,
         headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json", **(extra_headers or {})},
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
             result = json.loads(response.read(1024 * 1024))
     except urllib.error.HTTPError as exc:
         try:
@@ -40,8 +51,8 @@ def _razorpay_request(method: str, path: str, payload: dict | None = None,
         except Exception:
             detail = ""
         raise PaymentGatewayError(detail[:200] or "The payment provider could not process this request.") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise PaymentGatewayError("Could not reach the payment provider. You can retry payment or pay at the counter.") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PaymentGatewayError("The payment provider could not confirm this request. Check the payment status before retrying.") from exc
     if not isinstance(result, dict):
         raise PaymentGatewayError("The payment provider returned an invalid response.")
     return result
@@ -51,80 +62,147 @@ def create_razorpay_attempt(conn: sqlite3.Connection, shop_id: str, order_id: st
                             tracking_token: str, idempotency_key: str) -> dict:
     if not config.RAZORPAY_KEY_ID or not config.RAZORPAY_KEY_SECRET:
         raise PaymentGatewayError("Online payment is not configured. Choose payment at the counter.")
-    order = conn.execute(
-        "SELECT o.id, o.ticket, o.total_paise, o.payment_status, o.status, o.payment_method, s.name "
-        "FROM orders o JOIN shops s ON s.id = o.shop_id WHERE o.shop_id = ? AND o.id = ? AND o.tracking_token_hash = ?",
-        (shop_id, order_id, digest(tracking_token)),
-    ).fetchone()
-    if not order:
-        raise ValueError("Order not found.")
-    if order["payment_status"] in ("paid", "refunded"):
-        raise ValueError("This order is already paid or refunded.")
-    if order["status"] != "awaiting_payment":
-        raise ValueError("This order is no longer accepting payment.")
-    if order["payment_method"] != "razorpay":
-        raise ValueError("This order is set to payment at the counter.")
-    if order["total_paise"] < 100:
-        raise ValueError("Razorpay orders must be at least ₹1.00. Configure the minimum shop charge.")
-    existing = conn.execute(
-        "SELECT * FROM payments WHERE shop_id = ? AND idempotency_key = ?",
-        (shop_id, idempotency_key),
-    ).fetchone()
-    if existing:
-        if existing["order_id"] != order_id:
+    if not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+        raise ValueError("A valid payment request key is required.")
+    with atomic(conn):
+        order = conn.execute(
+            "SELECT o.id, o.ticket, o.total_paise, o.payment_status, o.status, o.payment_method, s.name, s.slug "
+            "FROM orders o JOIN shops s ON s.id = o.shop_id WHERE o.shop_id = ? AND o.id = ? "
+            "AND o.tracking_token_hash = ? AND s.status = 'active'",
+            (shop_id, order_id, digest(tracking_token)),
+        ).fetchone()
+        if not order:
+            raise ValueError("Order not found.")
+        if not config.online_checkout_allowed(order["slug"]):
+            raise PaymentGatewayError("Online payment is not enabled for this shop.")
+        if order["payment_status"] in ("paid", "refunded"):
+            raise ValueError("This order is already paid or refunded.")
+        if order["status"] != "awaiting_payment":
+            raise ValueError("This order is no longer accepting payment.")
+        if order["payment_method"] != "razorpay":
+            raise ValueError("This order is set to payment at the counter.")
+        if order["total_paise"] < 100:
+            raise ValueError("Razorpay orders must be at least ₹1.00. Configure the minimum shop charge.")
+        keyed = conn.execute(
+            "SELECT p.* FROM payments p LEFT JOIN payment_request_keys k ON k.payment_id = p.id AND k.shop_id = p.shop_id "
+            "WHERE p.shop_id = ? AND (p.idempotency_key = ? OR k.request_key = ?) LIMIT 1",
+            (shop_id, idempotency_key, idempotency_key),
+        ).fetchone()
+        if keyed and (keyed["order_id"] != order_id or keyed["provider"] != "razorpay"):
             raise ValueError("This payment request key belongs to a different order.")
-        if existing["provider_order_id"]:
+        # Razorpay Orders bind a single successful payment. Reuse the same
+        # provider order even when the browser supplies a fresh retry key.
+        prior = conn.execute(
+            "SELECT * FROM payments WHERE shop_id = ? AND order_id = ? AND provider = 'razorpay' ORDER BY created_at",
+            (shop_id, order_id),
+        ).fetchall()
+        if len(prior) > 1:
+            raise PaymentGatewayError("This ticket has multiple existing online payment attempts. The shop must reconcile them before retrying.")
+        if prior:
+            existing = prior[0]
+            if existing["amount_paise"] != order["total_paise"] or existing["status"] in (
+                    "captured", "duplicate_captured", "amount_mismatch", "authorized"):
+                raise PaymentGatewayError("An earlier payment needs verification. Check your tracking page or contact the shop before retrying.")
+            if not existing["provider_order_id"]:
+                raise PaymentGatewayError("The previous online payment order is being prepared or has an uncertain result. Contact the shop before retrying.")
+            conn.execute("INSERT OR IGNORE INTO payment_request_keys(shop_id, request_key, payment_id) VALUES (?, ?, ?)",
+                         (shop_id, idempotency_key, existing["id"]))
             return {"payment_id": existing["id"], "razorpay_order_id": existing["provider_order_id"],
                     "amount": existing["amount_paise"], "currency": "INR", "key_id": config.RAZORPAY_KEY_ID,
                     "shop_name": order["name"], "ticket": order["ticket"]}
-        raise PaymentGatewayError("A payment attempt is already being prepared. Retry with a new payment attempt.")
-    payment_id = str(uuid.uuid4())
-    timestamp = now_iso()
-    conn.execute(
-        "INSERT INTO payments(id, shop_id, order_id, provider, amount_paise, status, idempotency_key, created_at, updated_at) "
-        "VALUES (?, ?, ?, 'razorpay', ?, 'creating', ?, ?, ?)",
-        (payment_id, shop_id, order_id, order["total_paise"], idempotency_key, timestamp, timestamp),
-    )
+        payment_id = str(uuid.uuid4())
+        timestamp = now_iso()
+        conn.execute(
+            "INSERT INTO payments(id, shop_id, order_id, provider, amount_paise, status, idempotency_key, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'razorpay', ?, 'creating', ?, ?, ?)",
+            (payment_id, shop_id, order_id, order["total_paise"], idempotency_key, timestamp, timestamp),
+        )
+        conn.execute("INSERT INTO payment_request_keys(shop_id, request_key, payment_id) VALUES (?, ?, ?)",
+                     (shop_id, idempotency_key, payment_id))
+    # No SQLite write lock held while contacting the remote payment service.
     try:
         remote = _razorpay_request("POST", "/orders", {
             "amount": order["total_paise"], "currency": "INR", "receipt": payment_id.replace("-", ""),
-            "notes": {"ticket": order["ticket"]},
+            "partial_payment": False, "notes": {"ticket": order["ticket"]},
         })
-        if remote.get("amount") != order["total_paise"] or remote.get("currency") != "INR" or not remote.get("id"):
+        if remote.get("amount") != order["total_paise"] or remote.get("currency") != "INR" \
+                or not _provider_id(remote.get("id"), "order_"):
             raise PaymentGatewayError("The payment provider order did not match the expected amount.")
     except PaymentGatewayError:
-        conn.execute("UPDATE payments SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'creating'",
-                     (now_iso(), payment_id))
-        raise
-    conn.execute(
-        "UPDATE payments SET provider_order_id = ?, status = 'pending', updated_at = ? WHERE id = ?",
-        (remote["id"], now_iso(), payment_id),
-    )
-    log_action(conn, shop_id, None, "payment.order_created", "payment", payment_id,
-               {"provider_order_id": remote["id"]})
+        # Retain the reservation. Timeout or malformed response does not
+        # prove the provider order wasn't created; issuing another may double bill.
+        with atomic(conn):
+            conn.execute("UPDATE payments SET status = 'creation_unknown', updated_at = ? WHERE id = ? AND status = 'creating'",
+                         (now_iso(), payment_id))
+            notify(conn, shop_id, "owner", "Online payment needs reconciliation",
+                   "Confirm the provider order matching the local payment reference before re-enabling checkout for this ticket.", order_id)
+        raise PaymentGatewayError("The online payment order could not be confirmed. Contact the shop before retrying or paying again.")
+    with atomic(conn):
+        conn.execute(
+            "UPDATE payments SET provider_order_id = ?, status = 'pending', updated_at = ? WHERE id = ? AND status = 'creating'",
+            (remote["id"], now_iso(), payment_id),
+        )
+        log_action(conn, shop_id, None, "payment.order_created", "payment", payment_id,
+                   {"provider_order_id": remote["id"]})
+        current = conn.execute("SELECT status, payment_status FROM orders WHERE id = ? AND shop_id = ?",
+                               (order_id, shop_id)).fetchone()
+    if not current or current["status"] != "awaiting_payment" or current["payment_status"] != "pending":
+        raise ValueError("This order is no longer accepting payment.")
     return {"payment_id": payment_id, "razorpay_order_id": remote["id"], "amount": order["total_paise"],
             "currency": "INR", "key_id": config.RAZORPAY_KEY_ID, "shop_name": order["name"],
             "ticket": order["ticket"]}
 
 
 def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id: str) -> str:
-    if payment["status"] == "captured" and payment["provider_payment_id"] == provider_payment_id:
-        return "already_paid"
-    order = conn.execute("SELECT payment_status, status FROM orders WHERE shop_id = ? AND id = ?",
+    if not _provider_id(provider_payment_id, "pay_"):
+        raise ValueError("Invalid provider payment reference.")
+    recorded = conn.execute(
+        "SELECT * FROM payments WHERE provider = 'razorpay' AND provider_payment_id = ?", (provider_payment_id,)
+    ).fetchone()
+    if recorded and recorded["id"] != payment["id"]:
+        if recorded["shop_id"] == payment["shop_id"] and recorded["order_id"] == payment["order_id"] \
+                and recorded["status"] == "duplicate_captured":
+            return "duplicate_captured"
+        if recorded["status"] in ("captured", "duplicate_captured"):
+            raise ValueError("Payment is already recorded against a different transaction.")
+    if payment["status"] in ("captured", "duplicate_captured"):
+        if payment["provider_payment_id"] == provider_payment_id:
+            return "already_paid" if payment["status"] == "captured" else "duplicate_captured"
+        # A provider should capture only one payment for each order. If it
+        # nevertheless reports another capture, keep the original receipt and
+        # create a separate review record instead of replacing the first ID.
+        if recorded:
+            raise ValueError("Payment is already recorded against a different transaction.")
+        timestamp = now_iso()
+        conn.execute(
+            "INSERT INTO payments(id,shop_id,order_id,provider,provider_payment_id,amount_paise,status,"
+            "idempotency_key,created_at,updated_at,paid_at) VALUES (?,?,?,'razorpay',?,?,'duplicate_captured',?,?,?,?)",
+            (str(uuid.uuid4()), payment["shop_id"], payment["order_id"], provider_payment_id,
+             payment["amount_paise"], "duplicate-capture:" + provider_payment_id, timestamp, timestamp, timestamp),
+        )
+        notify(conn, payment["shop_id"], "owner", "Possible duplicate payment",
+               "A second capture was reported for an already recorded provider order. Review both transactions in Razorpay.", payment["order_id"])
+        return "duplicate_captured"
+    if recorded and recorded["id"] != payment["id"]:
+        raise ValueError("Payment is already recorded against a different transaction.")
+    order = conn.execute("SELECT payment_status, status, total_paise FROM orders WHERE shop_id = ? AND id = ?",
                          (payment["shop_id"], payment["order_id"])).fetchone()
-    if order and order["payment_status"] in ("paid", "refunded"):
-        conn.execute("UPDATE payments SET status = 'duplicate_captured', provider_payment_id = ?, updated_at = ? WHERE id = ?",
-                     (provider_payment_id, now_iso(), payment["id"]))
+    if not order or payment["amount_paise"] != order["total_paise"]:
+        raise ValueError("Payment could not be linked to this order's expected total.")
+    if order["payment_status"] in ("paid", "refunded"):
+        conn.execute("UPDATE payments SET status = 'duplicate_captured', provider_payment_id = ?, updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE id = ?",
+                     (provider_payment_id, now_iso(), now_iso(), payment["id"]))
         notify(conn, payment["shop_id"], "owner", "Possible duplicate payment",
                "A second payment was captured for an order already marked paid; review the payment and refund if needed.", payment["order_id"])
         return "duplicate_captured"
-    conn.execute("UPDATE payments SET status = 'captured', provider_payment_id = ?, updated_at = ? WHERE id = ?",
-                 (provider_payment_id, now_iso(), payment["id"]))
-    if order and order["status"] == "cancelled":
+    conn.execute("UPDATE payments SET status = 'captured', provider_payment_id = ?, updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE id = ?",
+                 (provider_payment_id, now_iso(), now_iso(), payment["id"]))
+    if order["status"] != "awaiting_payment":
+        # Late capture can never reactivate a cancelled/non-payable ticket.
         conn.execute("UPDATE orders SET payment_status = 'paid', updated_at = ? WHERE shop_id = ? AND id = ?",
                      (now_iso(), payment["shop_id"], payment["order_id"]))
-        notify(conn, payment["shop_id"], "owner", "Payment received for a cancelled order",
-               "A payment completed after this ticket was cancelled. Review the payment and refund the customer.", payment["order_id"])
+        notify(conn, payment["shop_id"], "owner", "Payment received for a closed order",
+               "A payment completed after this ticket stopped accepting payments. Review the payment and refund if appropriate.", payment["order_id"])
         return "paid_cancelled"
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (now_iso(), payment["shop_id"], payment["order_id"]))
@@ -134,29 +212,36 @@ def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id
 
 
 def _queue_automatic_if_allowed(conn: sqlite3.Connection, shop_id: str, order_id: str) -> None:
+    if not conn.execute("SELECT 1 FROM shops WHERE id = ? AND status = 'active'", (shop_id,)).fetchone():
+        return
     settings = shop_settings(conn, shop_id)
     printing = settings["printing"]
     if printing.get("mode") != "automatic" or not printing.get("automatic_enabled") or printing.get("manual_approval", True):
         return
     documents = conn.execute("SELECT page_count, settings_json FROM documents WHERE shop_id = ? AND order_id = ?",
                              (shop_id, order_id)).fetchall()
-    requires_review = any(
-        (json.loads(row["settings_json"]).get("color") == "color" and printing.get("approve_color", True))
-        or ((row["page_count"] or 0) >= printing.get("large_job_pages", 100) and printing.get("approve_large_jobs", True))
-        for row in documents
-    )
-    if requires_review:
-        notify(conn, shop_id, "owner", "Print approval required",
-               "A paid order has color or high-page-count print settings that need owner approval before automatic printing.", order_id)
-        return
     try:
+        requires_review = any(
+            (json.loads(row["settings_json"]).get("color") == "color" and printing.get("approve_color", True))
+            or (((selected_page_count(json.loads(row["settings_json"]).get("page_selection", "all"), row["page_count"]) or 0) *
+                 json.loads(row["settings_json"]).get("copies", 1)) >= printing.get("large_job_pages", 100)
+                and printing.get("approve_large_jobs", True))
+            for row in documents
+        )
+        if requires_review:
+            notify(conn, shop_id, "owner", "Print approval required",
+                   "A paid order has color or high-page-count print settings that need owner approval before automatic printing.", order_id)
+            return
         create_print_jobs(conn, shop_id, order_id, "automatic", None, settings, False)
-    except ValueError as error:
-        notify(conn, shop_id, "owner", "Automatic print job was not queued", str(error), order_id)
+    except (ValueError, TypeError, KeyError) as error:
+        # A printing configuration or document problem must never roll back payment.
+        notify(conn, shop_id, "owner", "Automatic print job was not queued", str(error)[:400], order_id)
 
 
 def verify_callback(conn: sqlite3.Connection, shop_id: str, order_id: str, tracking_token: str,
                     provider_order_id: str, provider_payment_id: str, signature: str) -> dict:
+    if not _provider_id(provider_order_id, "order_") or not _provider_id(provider_payment_id, "pay_"):
+        raise ValueError("Payment could not be verified. The order remains unpaid.")
     if not verify_razorpay_callback(provider_order_id, provider_payment_id, signature, config.RAZORPAY_KEY_SECRET):
         raise ValueError("Payment could not be verified. The order remains unpaid.")
     payment = conn.execute(
@@ -170,7 +255,7 @@ def verify_callback(conn: sqlite3.Connection, shop_id: str, order_id: str, track
     if not payment or not order:
         raise ValueError("Payment could not be linked to this order.")
     remote = _razorpay_request("GET", f"/payments/{provider_payment_id}")
-    if (remote.get("order_id") != provider_order_id or remote.get("amount") != order["total_paise"]
+    if (remote.get("id", provider_payment_id) != provider_payment_id or remote.get("order_id") != provider_order_id or remote.get("amount") != order["total_paise"]
             or remote.get("currency") != "INR" or remote.get("status") != "captured"):
         raise ValueError("The payment is not captured for the expected amount. The order remains unpaid.")
     with atomic(conn):
@@ -188,22 +273,93 @@ def verify_callback(conn: sqlite3.Connection, shop_id: str, order_id: str, track
     return {"ticket": order["ticket"], "payment_status": "paid" if result in ("paid", "already_paid", "paid_cancelled") else result}
 
 
+def _refresh_refund_total(conn: sqlite3.Connection, payment_id: str) -> None:
+    payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    if not payment or payment["status"] not in ("captured", "paid"):
+        return
+    totals = conn.execute(
+        "SELECT coalesce(sum(amount_paise),0) FROM refunds WHERE payment_id = ? AND status IN ('processed','completed')",
+        (payment_id,),
+    ).fetchone()[0]
+    if totals < payment["amount_paise"]:
+        return
+    conn.execute("UPDATE orders SET payment_status = 'refunded', updated_at = ? WHERE shop_id = ? AND id = ?",
+                 (now_iso(), payment["shop_id"], payment["order_id"]))
+    # A fully refunded ticket must never be started by a queued worker.
+    conn.execute("UPDATE print_jobs SET status = 'cancelled', updated_at = ? WHERE shop_id = ? AND order_id = ? "
+                 "AND status IN ('queued','paused','claimed','downloading')", (now_iso(), payment["shop_id"], payment["order_id"]))
+    started = conn.execute(
+        "SELECT 1 FROM print_jobs WHERE shop_id = ? AND order_id = ? "
+        "AND status IN ('claimed','downloading','submitting','submitted','spooler_reported','printing','completed') LIMIT 1",
+        (payment["shop_id"], payment["order_id"]),
+    ).fetchone()
+    if not started:
+        conn.execute("UPDATE orders SET status = 'cancelled', updated_at = ? WHERE shop_id = ? AND id = ? "
+                     "AND status NOT IN ('completed','cancelled')",
+                     (now_iso(), payment["shop_id"], payment["order_id"]))
+
+
+def _refund_webhook(conn: sqlite3.Connection, event_type: str, entity: dict) -> str:
+    provider_id = entity.get("id")
+    if not _provider_id(provider_id, "rfnd_"):
+        return "ignored"
+    matches = conn.execute("SELECT * FROM refunds WHERE provider_refund_id = ? LIMIT 2", (provider_id,)).fetchall()
+    if len(matches) > 1:
+        # Legacy duplicate references must be reconciled by an operator rather
+        # than assigning a provider refund to an arbitrary customer.
+        for candidate in matches:
+            notify(conn, candidate["shop_id"], "owner", "Refund reference needs review",
+                   "Multiple records use the same provider refund reference; reconcile in the payment dashboard.")
+        return "mismatch"
+    refund = matches[0] if matches else None
+    # A verified provider event can arrive before the API response was persisted.
+    if not refund:
+        notes = entity.get("notes")
+        local_id = notes.get("shop_refund_id") if isinstance(notes, dict) else None
+        if isinstance(local_id, str) and _provider_id(entity.get("payment_id"), "pay_"):
+            refund = conn.execute(
+                "SELECT r.* FROM refunds r JOIN payments p ON p.id = r.payment_id AND p.shop_id = r.shop_id "
+                "WHERE r.id = ? AND p.provider = 'razorpay' AND p.provider_payment_id = ? AND r.amount_paise = ? "
+                "AND r.provider_refund_id IS NULL AND r.status = 'processing'",
+                (local_id, entity["payment_id"], entity.get("amount")),
+            ).fetchone()
+    if not refund:
+        return "unmatched"
+    payment = conn.execute("SELECT * FROM payments WHERE id = ? AND shop_id = ?", (refund["payment_id"], refund["shop_id"])).fetchone()
+    if not payment or payment["provider"] != "razorpay" \
+            or ("payment_id" in entity and entity["payment_id"] != payment["provider_payment_id"]) \
+            or ("amount" in entity and entity["amount"] != refund["amount_paise"]):
+        return "mismatch"
+    if refund["status"] in ("processed", "completed"):
+        return "processed"  # Late failures never roll back money received back by the customer.
+    status = "processed" if event_type == "refund.processed" else "failed"
+    conn.execute("UPDATE refunds SET provider_refund_id = ?, status = ?, processed_at = coalesce(processed_at, ?) WHERE id = ?",
+                 (provider_id, status, now_iso() if status == "processed" else None, refund["id"]))
+    if status == "processed":
+        _refresh_refund_total(conn, refund["payment_id"])
+    return status
+
+
 def process_webhook(conn: sqlite3.Connection, raw_body: bytes, signature: str, event_id: str | None) -> str:
     if not verify_razorpay_webhook(raw_body, signature, config.RAZORPAY_WEBHOOK_SECRET):
         raise ValueError("Invalid payment webhook signature.")
-    if not event_id or len(event_id) > 200:
+    if not isinstance(event_id, str) or not event_id or len(event_id) > 200:
         raise ValueError("Missing payment webhook event ID.")
     try:
         event = json.loads(raw_body)
-    except json.JSONDecodeError as exc:
+        if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+            raise ValueError("Invalid payment webhook body.")
+        event_type = event["event"]
+        payload = event.get("payload", {})
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid payment webhook body.")
+        def entity(name):
+            container = payload.get(name, {})
+            result = container.get("entity", {}) if isinstance(container, dict) else {}
+            return result if isinstance(result, dict) else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("Invalid payment webhook body.") from exc
-    event_type = event.get("event", "")
-    payload = event.get("payload", {})
-    payment_entity = payload.get("payment", {}).get("entity", {})
-    if not payment_entity and event_type == "order.paid":
-        payment_entity = payload.get("payment", {}).get("entity", {})
-    conn.execute("BEGIN IMMEDIATE")
-    with conn:
+    with atomic(conn):
         inserted = conn.execute(
             "INSERT OR IGNORE INTO webhook_events(event_id, event_type, received_at) VALUES (?, ?, ?)",
             (event_id, event_type[:100], now_iso()),
@@ -211,62 +367,53 @@ def process_webhook(conn: sqlite3.Connection, raw_body: bytes, signature: str, e
         if not inserted:
             return "duplicate"
         if event_type in ("refund.processed", "refund.failed"):
-            refund_entity = payload.get("refund", {}).get("entity", {})
-            provider_refund_id = refund_entity.get("id")
-            refund = conn.execute("SELECT * FROM refunds WHERE provider_refund_id = ?", (provider_refund_id,)).fetchone()
-            if refund:
-                status = "processed" if event_type == "refund.processed" else "failed"
-                conn.execute("UPDATE refunds SET status = ? WHERE id = ?", (status, refund["id"]))
-                if status == "processed":
-                    totals = conn.execute(
-                        "SELECT p.shop_id, p.order_id, p.amount_paise, "
-                        "(SELECT coalesce(sum(r.amount_paise),0) FROM refunds r WHERE r.payment_id = p.id "
-                        "AND r.status IN ('processed','completed')) AS refunded "
-                        "FROM payments p WHERE p.id = ?", (refund["payment_id"],),
-                    ).fetchone()
-                    if totals and totals["refunded"] >= totals["amount_paise"]:
-                        conn.execute("UPDATE orders SET payment_status = 'refunded', updated_at = ? "
-                                     "WHERE shop_id = ? AND id = ?",
-                                     (now_iso(), totals["shop_id"], totals["order_id"]))
-                conn.execute("UPDATE webhook_events SET processed_at = ? WHERE event_id = ?", (now_iso(), event_id))
-                return status
-            conn.execute("UPDATE webhook_events SET processed_at = ? WHERE event_id = ?", (now_iso(), event_id))
-            return "unmatched"
-        provider_order_id = payment_entity.get("order_id")
-        provider_payment_id = payment_entity.get("id")
-        if not provider_order_id or not provider_payment_id:
-            conn.execute("UPDATE webhook_events SET processed_at = ? WHERE event_id = ?", (now_iso(), event_id))
-            return "ignored"
-        payment = conn.execute(
-            "SELECT * FROM payments WHERE provider = 'razorpay' AND provider_order_id = ?",
-            (provider_order_id,),
-        ).fetchone()
-        if not payment:
-            conn.execute("UPDATE webhook_events SET processed_at = ? WHERE event_id = ?", (now_iso(), event_id))
-            return "unmatched"
-        order = conn.execute("SELECT total_paise FROM orders WHERE shop_id = ? AND id = ?",
-                             (payment["shop_id"], payment["order_id"])).fetchone()
-        if payment_entity.get("amount") != order["total_paise"] or payment_entity.get("currency") != "INR":
-            conn.execute("UPDATE payments SET status = 'amount_mismatch', updated_at = ? WHERE id = ?",
-                         (now_iso(), payment["id"]))
-            log_action(conn, payment["shop_id"], None, "payment.amount_mismatch", "payment", payment["id"])
-            result = "mismatch"
-        elif event_type in ("payment.captured", "order.paid") and payment_entity.get("status") in ("captured", None):
-            result = _capture(conn, payment, provider_payment_id)
-        elif event_type == "payment.failed" and payment["status"] != "captured":
-            conn.execute("UPDATE payments SET status = 'failed', provider_payment_id = ?, updated_at = ? WHERE id = ?",
-                         (provider_payment_id, now_iso(), payment["id"]))
-            result = "failed"
-        elif event_type == "payment.authorized" and payment["status"] not in ("captured", "duplicate_captured"):
-            conn.execute("UPDATE payments SET status = 'authorized', provider_payment_id = ?, updated_at = ? WHERE id = ?",
-                         (provider_payment_id, now_iso(), payment["id"]))
-            result = "authorized"
+            result = _refund_webhook(conn, event_type, entity("refund"))
+        elif event_type in ("payment.captured", "order.paid", "payment.failed", "payment.authorized"):
+            p = entity("payment")
+            provider_order_id, provider_payment_id = p.get("order_id"), p.get("id")
+            if not _provider_id(provider_order_id, "order_") or not _provider_id(provider_payment_id, "pay_"):
+                result = "ignored"
+            else:
+                payment = conn.execute(
+                    "SELECT * FROM payments WHERE provider = 'razorpay' AND provider_order_id = ?", (provider_order_id,)
+                ).fetchone()
+                if not payment:
+                    result = "unmatched"
+                else:
+                    order = conn.execute("SELECT total_paise FROM orders WHERE shop_id = ? AND id = ?",
+                                         (payment["shop_id"], payment["order_id"])).fetchone()
+                    immutable = payment["status"] in ("captured", "duplicate_captured")
+                    if not order or p.get("amount") != order["total_paise"] or p.get("amount") != payment["amount_paise"] \
+                            or p.get("currency") != "INR":
+                        if not immutable:
+                            conn.execute("UPDATE payments SET status = 'amount_mismatch', updated_at = ? WHERE id = ?",
+                                         (now_iso(), payment["id"]))
+                        log_action(conn, payment["shop_id"], None, "payment.amount_mismatch", "payment", payment["id"])
+                        notify(conn, payment["shop_id"], "owner", "Payment amount requires review",
+                               "A provider event did not match the order's amount or currency. Verify the transaction before fulfillment.", payment["order_id"])
+                        result = "mismatch"
+                    elif event_type in ("payment.captured", "order.paid") and p.get("status") == "captured":
+                        result = _capture(conn, payment, provider_payment_id)
+                    elif immutable or payment["status"] == "amount_mismatch":
+                        result = "ignored"
+                    elif event_type == "payment.failed" and (
+                            payment["status"] != "authorized" or payment["provider_payment_id"] == provider_payment_id):
+                        conn.execute("UPDATE payments SET status = 'failed', provider_payment_id = ?, updated_at = ? WHERE id = ?",
+                                     (provider_payment_id, now_iso(), payment["id"]))
+                        result = "failed"
+                    elif event_type == "payment.authorized":
+                        conn.execute("UPDATE payments SET status = 'authorized', provider_payment_id = ?, updated_at = ? WHERE id = ?",
+                                     (provider_payment_id, now_iso(), payment["id"]))
+                        result = "authorized"
+                    else:
+                        result = "ignored"
         else:
             result = "ignored"
         conn.execute("UPDATE webhook_events SET processed_at = ? WHERE event_id = ?", (now_iso(), event_id))
         return result
 
 
+@atomic_operation
 def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, actor_id: str) -> dict:
     order = conn.execute("SELECT id, ticket, payment_status, payment_method, status FROM orders WHERE shop_id = ? AND id = ?",
                          (shop_id, order_id)).fetchone()
@@ -283,8 +430,14 @@ def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, act
     if order["status"] != "awaiting_payment":
         raise ValueError("This order is not currently accepting payment.")
     timestamp = now_iso()
-    conn.execute("UPDATE payments SET status = 'paid', updated_at = ? WHERE shop_id = ? AND order_id = ? AND provider = 'counter' AND status = 'pending'",
-                 (timestamp, shop_id, order_id))
+    changed = conn.execute(
+        "UPDATE payments SET status = 'paid', updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE shop_id = ? AND order_id = ? "
+        "AND provider = 'counter' AND status = 'pending' AND amount_paise = "
+        "(SELECT total_paise FROM orders WHERE id = ? AND shop_id = ?)",
+        (timestamp, timestamp, shop_id, order_id, order_id, shop_id),
+    ).rowcount
+    if changed != 1:
+        raise ValueError("The counter payment record is missing or does not match the order total.")
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (timestamp, shop_id, order_id))
     log_action(conn, shop_id, actor_id, "payment.counter_received", "order", order_id)
@@ -302,21 +455,21 @@ def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_
     reason = reason.strip()
     if len(reason) > 240:
         raise ValueError("Refund reason must be 240 characters or fewer.")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{10,36}", idempotency_key or ""):
+    if not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{10,36}", idempotency_key):
         raise ValueError("Refund request key must contain 10 to 36 letters, numbers, hyphens, or underscores.")
 
-    existing = conn.execute("SELECT * FROM refunds WHERE shop_id = ? AND idempotency_key = ?",
-                            (shop_id, idempotency_key)).fetchone()
-    if existing:
-        refund = dict(existing)
-        if refund["amount_paise"] != amount_paise or refund["reason"] != reason:
-            raise ValueError("This refund request key was already used with different details.")
-        payment = conn.execute("SELECT * FROM payments WHERE shop_id = ? AND id = ?",
-                               (shop_id, refund["payment_id"])).fetchone()
-        if not payment or payment["order_id"] != order_id:
-            raise ValueError("The payment record for this refund is unavailable.")
-    else:
-        with atomic(conn):
+    with atomic(conn):
+        existing = conn.execute("SELECT * FROM refunds WHERE shop_id = ? AND idempotency_key = ?",
+                                (shop_id, idempotency_key)).fetchone()
+        if existing:
+            refund = dict(existing)
+            if refund["amount_paise"] != amount_paise or refund["reason"] != reason:
+                raise ValueError("This refund request key was already used with different details.")
+            payment = conn.execute("SELECT * FROM payments WHERE shop_id = ? AND id = ?",
+                                   (shop_id, refund["payment_id"])).fetchone()
+            if not payment or payment["order_id"] != order_id:
+                raise ValueError("The payment record for this refund is unavailable.")
+        else:
             payment = conn.execute(
                 "SELECT p.* FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
                 "WHERE p.shop_id = ? AND p.order_id = ? AND o.payment_status = 'paid' "
@@ -325,7 +478,7 @@ def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_
             ).fetchone()
             if not payment:
                 raise ValueError("This order has no verified payment available to refund.")
-            if payment["provider"] == "razorpay" and not payment["provider_payment_id"]:
+            if payment["provider"] == "razorpay" and not _provider_id(payment["provider_payment_id"], "pay_"):
                 raise ValueError("The verified online transaction reference is missing.")
             if payment["provider"] == "razorpay" and amount_paise < 100:
                 raise ValueError("Razorpay refunds must be at least ₹1.00.")
@@ -340,41 +493,41 @@ def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_
             status = "processed" if payment["provider"] == "counter" else "processing"
             conn.execute(
                 "INSERT INTO refunds(id, shop_id, payment_id, amount_paise, provider_refund_id, status, "
-                "created_at, idempotency_key, reason) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
-                (refund_id, shop_id, payment["id"], amount_paise, status, timestamp, idempotency_key, reason),
+                "created_at, idempotency_key, reason, processed_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                (refund_id, shop_id, payment["id"], amount_paise, status, timestamp, idempotency_key, reason,
+                 timestamp if status == "processed" else None),
             )
-            from .accounts import log_action
             log_action(conn, shop_id, actor_id, "refund.counter_recorded" if payment["provider"] == "counter" else "refund.requested",
                        "refund", refund_id, {"amount_paise": amount_paise, "reason": reason})
+            refund = dict(conn.execute("SELECT * FROM refunds WHERE id = ?", (refund_id,)).fetchone())
             if payment["provider"] == "counter":
-                if reserved + amount_paise >= payment["amount_paise"]:
-                    conn.execute("UPDATE orders SET payment_status = 'refunded', updated_at = ? "
-                                 "WHERE shop_id = ? AND id = ?", (timestamp, shop_id, order_id))
-                return dict(conn.execute("SELECT * FROM refunds WHERE id = ?", (refund_id,)).fetchone())
-            existing = conn.execute("SELECT * FROM refunds WHERE id = ?", (refund_id,)).fetchone()
-            payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment["id"],)).fetchone()
-            refund = dict(existing)
-
-    if payment["provider"] == "counter":
-        return dict(existing)
-    if refund.get("provider_refund_id") and refund["status"] != "processing":
-        return refund
+                _refresh_refund_total(conn, payment["id"])
+        if payment["provider"] == "counter" or refund["status"] != "processing" or refund["provider_refund_id"]:
+            return refund
+    # The provider key is unique across our whole installation, not just one
+    # shop. The saved reservation keeps the same body/key if a response is lost.
     remote = _razorpay_request(
         "POST", f"/payments/{payment['provider_payment_id']}/refund",
         {"amount": amount_paise, "receipt": refund["id"].replace("-", ""),
-         "notes": {"shop_refund_id": refund["id"], "reason": reason[:240]}},
-        {"X-Refund-Idempotency": idempotency_key},
+         "notes": {"shop_refund_id": refund["id"], "reason": reason}},
+        {"X-Refund-Idempotency": refund["id"]},
     )
-    if remote.get("amount") != amount_paise or not remote.get("id"):
+    if remote.get("amount") != amount_paise or not _provider_id(remote.get("id"), "rfnd_") \
+            or remote.get("payment_id", payment["provider_payment_id"]) != payment["provider_payment_id"]:
         raise PaymentGatewayError("The payment provider refund response did not match the requested amount.")
-    status = "processed" if remote.get("status") == "processed" else "pending"
-    conn.execute("UPDATE refunds SET provider_refund_id = ?, status = ? WHERE id = ? AND shop_id = ?",
-                 (remote["id"], status, refund["id"], shop_id))
-    if status == "processed":
-        total = conn.execute("SELECT coalesce(sum(amount_paise),0) FROM refunds WHERE payment_id = ? "
-                             "AND status IN ('processed','completed')", (refund["payment_id"],)).fetchone()[0]
-        if total >= payment["amount_paise"]:
-            conn.execute("UPDATE orders SET payment_status = 'refunded', updated_at = ? WHERE shop_id = ? AND id = ?",
-                         (now_iso(), shop_id, order_id))
-    return dict(conn.execute("SELECT * FROM refunds WHERE id = ? AND shop_id = ?",
-                             (refund["id"], shop_id)).fetchone())
+    if remote.get("status") not in ("processed", "pending", "failed"):
+        raise PaymentGatewayError("The payment provider has not confirmed the refund status.")
+    with atomic(conn):
+        prior = conn.execute("SELECT * FROM refunds WHERE id = ? AND shop_id = ?", (refund["id"], shop_id)).fetchone()
+        if prior["provider_refund_id"] and prior["provider_refund_id"] != remote["id"]:
+            raise PaymentGatewayError("The payment provider returned a different refund reference. Review the existing refund.")
+        if conn.execute("SELECT 1 FROM refunds WHERE provider_refund_id = ? AND id != ?", (remote["id"], refund["id"])).fetchone():
+            raise PaymentGatewayError("This provider refund reference already belongs to another request. Reconcile it before retrying.")
+        if prior["status"] not in ("processed", "completed") and not (
+                prior["status"] == "failed" and remote["status"] == "pending"):
+            conn.execute("UPDATE refunds SET provider_refund_id = ?, status = ?, processed_at = coalesce(processed_at, ?) "
+                         "WHERE id = ? AND shop_id = ?", (remote["id"], remote["status"],
+                          now_iso() if remote["status"] == "processed" else None, refund["id"], shop_id))
+        _refresh_refund_total(conn, payment["id"])
+        return dict(conn.execute("SELECT * FROM refunds WHERE id = ? AND shop_id = ?",
+                                 (refund["id"], shop_id)).fetchone())

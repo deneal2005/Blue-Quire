@@ -6,21 +6,33 @@ PAGE_RANGE = re.compile(r"^\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$")
 
 
 def selected_page_count(selection: str, total_pages: int | None) -> int | None:
-    if total_pages is None or total_pages < 1:
-        return None
-    if not selection or selection.strip().lower() == "all":
-        return total_pages
-    value = selection.replace(" ", "")
+    """Validate ranges even for uncounted documents; merge intervals in bounded space."""
+    if not isinstance(selection, str) or len(selection) > 512:
+        raise ValueError("Page selection must be text of at most 512 characters.")
+    value = selection.strip().replace(" ", "")
+    if value.lower() in ("", "all"):
+        return total_pages if total_pages is not None and total_pages > 0 else None
     if not PAGE_RANGE.fullmatch(value):
         raise ValueError("Enter pages like 1-5, 8, 10-12, or choose all pages.")
-    pages: set[int] = set()
+    intervals = []
+    limit = total_pages if total_pages is not None and total_pages > 0 else 5000
     for segment in value.split(","):
-        ends = [int(number) for number in segment.split("-")]
-        start, end = ends[0], ends[-1]
-        if start < 1 or end < start or end > total_pages:
-            raise ValueError(f"Page selection must stay between 1 and {total_pages}.")
-        pages.update(range(start, end + 1))
-    return len(pages)
+        ends = segment.split("-")
+        if any(len(number) > 6 for number in ends):
+            raise ValueError("Page number is outside the supported range.")
+        start, end = int(ends[0]), int(ends[-1])
+        if start < 1 or end < start or end > limit:
+            raise ValueError(f"Page selection must stay between 1 and {limit}.")
+        intervals.append((start, end))
+    if total_pages is None or total_pages < 1:
+        return None
+    count = 0
+    last_end = 0
+    for start, end in sorted(intervals):
+        if end > last_end:
+            count += end - max(start, last_end + 1) + 1
+            last_end = end
+    return count
 
 
 def _integer(value: object, label: str, minimum: int = 0) -> int:
@@ -40,15 +52,6 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
     for doc in documents:
         settings = doc.get("settings", {})
         pages = selected_page_count(settings.get("page_selection", "all"), doc.get("page_count"))
-        if pages is None:
-            needs_review = True
-            line_items.append({"document_id": doc.get("id"), "name": doc.get("original_name", "Document"),
-                               "pages": None, "copies": settings.get("copies", 1), "print_units": None,
-                               "unit_rate_paise": 0, "print_paise": 0, "add_ons": [], "add_ons_paise": 0,
-                               "total_paise": 0, "paper_size": settings.get("paper_size", "A4"),
-                               "color": settings.get("color", "bw"), "sides": settings.get("sides", "single"),
-                               "needs_review": True})
-            continue
         copies = settings.get("copies", 1)
         if isinstance(copies, bool) or not isinstance(copies, int) or not 1 <= copies <= 99:
             raise ValueError("Copies must be a whole number between 1 and 99.")
@@ -62,12 +65,21 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
         if not isinstance(paper_rates, dict) or rate_name not in paper_rates:
             raise ValueError(f"The shop has not configured {paper} {color.upper()} {side}-side pricing.")
         unit_rate = _integer(paper_rates[rate_name], f"{paper} {rate_name}")
-        units_per_copy = (pages + 1) // 2 if side == "double" else pages
-        print_units = units_per_copy * copies
-        print_amount = unit_rate * print_units
         add_ons = settings.get("add_ons", [])
         if not isinstance(add_ons, list) or any(item not in ("binding", "stapling") for item in add_ons):
             raise ValueError("This document has an unsupported additional service.")
+        if pages is None:
+            needs_review = True
+            line_items.append({"document_id": doc.get("id"), "name": doc.get("original_name", "Document"),
+                               "pages": None, "copies": settings.get("copies", 1), "print_units": None,
+                               "unit_rate_paise": 0, "print_paise": 0, "add_ons": [], "add_ons_paise": 0,
+                               "total_paise": 0, "paper_size": settings.get("paper_size", "A4"),
+                               "color": settings.get("color", "bw"), "sides": settings.get("sides", "single"),
+                               "needs_review": True})
+            continue
+        units_per_copy = (pages + 1) // 2 if side == "double" else pages
+        print_units = units_per_copy * copies
+        print_amount = unit_rate * print_units
         unique_add_ons = sorted(set(add_ons))
         extra_amount = 0
         for service in unique_add_ons:

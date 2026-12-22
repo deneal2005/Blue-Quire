@@ -1,1 +1,1 @@
-{"name":"Smart Xerox","short_name":"Xerox","start_url":"/","display":"standalone","background_color":"#f6f8fc","theme_color":"#3159e8","icons":[{"src":"/static/icon.svg","sizes":"any","type":"image/svg+xml"}]}
+{"id":"/","name":"Copera – Print orders","short_name":"Copera","description":"Order prints from your local shop and track collection.","start_url":"/","scope":"/","display":"standalone","background_color":"#f4f7f5","theme_color":"#f4f7f5","icons":[{"src":"/static/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}

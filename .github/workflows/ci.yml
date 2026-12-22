@@ -1,0 +1,136 @@
+name: Copera verification
+
+on:
+  pull_request:
+  push:
+    branches: [main, copera-production-readiness]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: copera-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # actions/checkout v6.0.2, pinned to its verified release commit.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Check frontend JavaScript and behavior
+        run: |
+          node --check static/app.js
+          node tests/frontend.test.cjs
+      - name: Validate Compose and build Python/Poppler test image
+        run: |
+          cp .env.example .env
+          chmod 600 .env
+          docker compose config -q
+          docker build --pull --target test --tag copera:ci-test .
+      - name: Run isolated tests (no external payment or printer connectivity)
+        run: |
+          docker run --rm --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:size=256m,mode=1777,nosuid,nodev,noexec \
+            copera:ci-test
+      - name: Verify complete backup and safe restore against synthetic data
+        run: |
+          docker run --rm -i --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:size=128m,mode=1777,nosuid,nodev,noexec \
+            copera:ci-test python - <<'PY'
+          import os, sqlite3, subprocess, sys
+          from contextlib import closing
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from smarth_xerox import config
+          from smarth_xerox.accounts import authenticate, setup_shop
+          from smarth_xerox.db import connect, migrate, now_iso
+          from smarth_xerox.security import issue_session, session_user
+          from manage import reset_user_password
+
+          with TemporaryDirectory(prefix="copera-ci-") as tmp:
+              os.umask(0o077)
+              root = Path(tmp)
+              database, storage = root/"source.sqlite3", root/"private"
+              config.DATABASE, config.STORAGE = database, storage
+              migrate(database)
+              with closing(connect(database)) as conn:
+                  shop,user = setup_shop(conn,"Demo Copy","demo-copy","owner@example.test","synthetic-password-123")
+                  token,_,_ = issue_session(conn,user)
+                  assert session_user(conn,token)
+                  assert reset_user_password(conn,"owner@example.test","replacement-ci-passphrase") == 1
+                  assert session_user(conn,token) is None
+                  assert authenticate(conn,"owner@example.test","replacement-ci-passphrase") is not None
+                  assert authenticate(conn,"owner@example.test","synthetic-password-123") is None
+                  filename = "0"*32+".pdf"
+                  data = b"%PDF-1.4\nDummy backup fixture (not for printing)\n%%EOF\n"
+                  path = storage/shop/filename
+                  path.parent.mkdir(parents=True)
+                  path.write_bytes(data)
+                  stamp = now_iso()
+                  conn.execute("INSERT INTO drafts(id, token_hash, shop_id, idempotency_key, expires_at, created_at) VALUES (?,?,?,?,?,?)",
+                               ("draft-ci","1"*64,shop,"draft-idem-ci","2099-01-01T00:00:00+00:00",stamp))
+                  conn.execute("INSERT INTO documents(id,shop_id,draft_id,original_name,storage_name,mime_type,size_bytes,page_count,settings_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                               ("document-ci",shop,"draft-ci","dummy.pdf",filename,"application/pdf",len(data),1,"{}",stamp))
+              env = os.environ | {"SMX_ENV":"development", "SMX_DATABASE":str(database), "SMX_STORAGE":str(storage),
+                                  "RAZORPAY_KEY_ID":"", "RAZORPAY_KEY_SECRET":"", "RAZORPAY_WEBHOOK_SECRET":""}
+              def run(*args, success=True):
+                  result = subprocess.run([sys.executable,"manage.py", *map(str,args)], env=env,
+                                          text=True, capture_output=True, timeout=30)
+                  assert (result.returncode == 0) == success, (args, result.stdout, result.stderr)
+              db_only = root/"db-only.sqlite3"
+              run("backup","--output",db_only)
+              run("backup","--output",db_only, success=False)
+              bundle = root/"bundle"
+              run("backup-bundle","--output",bundle, success=False)
+              assert not bundle.exists()
+              run("backup-bundle","--output",bundle,"--service-stopped")
+              run("verify-backup","--input",bundle)
+              restored = root/"restored"
+              run("restore-bundle","--input",bundle,"--output",restored)
+              assert (restored/"private-documents"/shop/filename).read_bytes() == data
+              with sqlite3.connect(restored/"xerox.sqlite3") as conn:
+                  assert conn.execute("SELECT COUNT(*) FROM documents").fetchone() == (1,)
+              run("restore-bundle","--input",bundle,"--output",restored, success=False)
+              (bundle/"documents"/shop/filename).write_bytes(b"damaged fixture")
+              run("verify-backup","--input",bundle,success=False)
+              run("restore-bundle","--input",bundle,"--output",root/"corrupt-restore",success=False)
+              assert not (root/"corrupt-restore").exists()
+              path.unlink()
+              run("backup-bundle","--output",root/"missing", "--service-stopped",success=False)
+              assert not (root/"missing").exists()
+              path.write_bytes(data)
+              (path.parent/"symlink").symlink_to(path)
+              run("backup-bundle","--output",root/"unsafe","--service-stopped",success=False)
+              assert not (root/"unsafe").exists()
+              print("Complete backup, verification, corruption rejection and isolated restore passed.")
+          PY
+      - name: Build final runtime image, verify least privilege and smoke-test HTTP entry points
+        run: |
+          docker build --target runtime --tag copera:ci-runtime .
+          docker run --rm --network none --entrypoint sh copera:ci-runtime -c \
+            'test "$(id -u)" = 10001 && test ! -w /app/app.py && test ! -e /app/.env && test ! -e /app/tests && pdfinfo -v'
+          docker run -d --name copera-ci-smoke --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:size=128m,mode=1777,nosuid,nodev,noexec \
+            --tmpfs /data:size=64m,mode=0700,uid=10001,gid=10001 \
+            -e SMX_ENV=development -e SMX_PUBLIC_BASE_URL=http://127.0.0.1:8080 \
+            copera:ci-runtime
+          trap 'docker logs copera-ci-smoke || true; docker rm -f copera-ci-smoke || true' EXIT
+          healthy=false
+          for attempt in $(seq 1 20); do
+            if docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; import json; r=urlopen("http://127.0.0.1:8080/api/health", timeout=3); assert r.status==200 and json.load(r)["status"]=="ok"'; then
+              healthy=true
+              break
+            fi
+            sleep 1
+          done
+          test "$healthy" = true
+          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
+          docker stop --time 45 copera-ci-smoke

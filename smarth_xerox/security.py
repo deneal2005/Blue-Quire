@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import secrets
+import threading
+import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from .db import now_iso
 
 SESSION_TTL_HOURS = 12
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 1 << 15, 8, 3
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+_LEGACY_SCRYPT_PARAMS = (1 << 14, 8, 1)
+_CURRENT_SCRYPT_PARAMS = (SCRYPT_N, SCRYPT_R, SCRYPT_P)
+# A dummy verifier performs comparable KDF work for nonexistent/disabled accounts.
+# It is never accepted for authentication.
+DUMMY_PASSWORD_HASH = f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}$" + "00" * 16 + "$" + "00" * 64
 
 
 def random_token(bytes_count: int = 32) -> str:
@@ -19,29 +30,99 @@ def digest(value: str) -> str:
 
 
 def password_hash(password: str) -> str:
-    if len(password) < 12 or len(password) > 256:
+    if not isinstance(password, str) or not 12 <= len(password) <= 256:
         raise ValueError("Password must contain 12 to 256 characters.")
     salt = secrets.token_bytes(16)
-    result = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=1 << 14, r=8, p=1, dklen=64)
-    return "scrypt$16384$8$1${}${}".format(salt.hex(), result.hex())
+    try:
+        result = hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                                n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=64, maxmem=SCRYPT_MAXMEM)
+    except UnicodeError as exc:
+        raise ValueError("Password contains invalid Unicode.") from exc
+    return "$".join(("scrypt", str(SCRYPT_N), str(SCRYPT_R), str(SCRYPT_P), salt.hex(), result.hex()))
 
 
 def verify_password(password: str, encoded: str) -> bool:
+    if not isinstance(password, str) or not 12 <= len(password) <= 256:
+        return False
     try:
         algorithm, n, r, p, salt_hex, expected_hex = encoded.split("$")
-        if algorithm != "scrypt":
+        # Never run database/corruption-supplied KDF costs or output lengths.
+        params = (int(n), int(r), int(p))
+        if (algorithm != "scrypt" or params not in (_CURRENT_SCRYPT_PARAMS, _LEGACY_SCRYPT_PARAMS)
+                or len(salt_hex) != 32 or len(expected_hex) != 128):
             return False
         actual = hashlib.scrypt(
             password.encode("utf-8"), salt=bytes.fromhex(salt_hex),
-            n=int(n), r=int(r), p=int(p), dklen=len(bytes.fromhex(expected_hex)),
+            n=params[0], r=params[1], p=params[2], dklen=64, maxmem=SCRYPT_MAXMEM,
         )
         return hmac.compare_digest(actual, bytes.fromhex(expected_hex))
-    except (ValueError, TypeError, MemoryError):
+    except (ValueError, TypeError, AttributeError, MemoryError, UnicodeError):
         return False
 
 
+def needs_password_upgrade(encoded: str) -> bool:
+    """Only verified legacy hashes are upgraded after a successful password check."""
+    return isinstance(encoded, str) and encoded.startswith("scrypt$16384$8$1$")
+
+
 def safe_equal(left: str, right: str) -> bool:
-    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+    try:
+        return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+    except (AttributeError, UnicodeError):
+        return False
+
+
+class RateLimiter:
+    """Thread-safe, bounded sliding-window counter for a single web process.
+
+    All buckets are reserved *before* expensive work. Limits are applied
+    atomically so concurrent requests cannot all pass an exhausted window.
+    """
+    def __init__(self, max_keys: int = 20000, clock=time.monotonic):
+        self.max_keys = max_keys
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.buckets: dict[tuple[str, str], tuple[float, deque[float]]] = {}
+        self.last_prune = 0.0
+
+    def reserve(self, limits: list[tuple[str, str, int, int]]) -> int:
+        """Return zero on acceptance or suggested retry delay in seconds."""
+        now = self.clock()
+        with self.lock:
+            if now - self.last_prune >= 60 or (len(self.buckets) >= self.max_keys and now - self.last_prune >= 1):
+                for key, (window, events) in list(self.buckets.items()):
+                    while events and events[0] <= now - window:
+                        events.popleft()
+                    if not events:
+                        del self.buckets[key]
+                self.last_prune = now
+            chosen: dict[tuple[str, str], tuple[float, deque[float]]] = {}
+            retry = 0
+            for scope, key, limit, window in limits:
+                bucket_key = (scope, key)
+                bucket = self.buckets.get(bucket_key)
+                if bucket is None:
+                    bucket = (window, deque())
+                _, events = bucket
+                while events and events[0] <= now - window:
+                    events.popleft()
+                if len(events) >= limit:
+                    retry = max(retry, math.ceil(events[0] + window - now), 1)
+                chosen[bucket_key] = bucket
+            if retry:
+                return retry
+            new_keys = sum(key not in self.buckets for key in chosen)
+            if len(self.buckets) + new_keys > self.max_keys:
+                # Do not evict live limits (an attacker could rotate keys to reset a bucket).
+                return 60
+            for key, bucket in chosen.items():
+                bucket[1].append(now)
+                self.buckets[key] = bucket
+        return 0
+
+    def clear(self, scope: str, key: str) -> None:
+        with self.lock:
+            self.buckets.pop((scope, key), None)
 
 
 def issue_session(conn, user_id: str) -> tuple[str, str, str]:
@@ -55,7 +136,7 @@ def issue_session(conn, user_id: str) -> tuple[str, str, str]:
 
 
 def session_user(conn, session_token: str | None) -> dict | None:
-    if not session_token:
+    if not session_token or not session_token.isascii() or not 32 <= len(session_token) <= 128:
         return None
     row = conn.execute(
         "SELECT u.id, u.email, u.name, u.global_role, s.csrf_hash, s.expires_at "
@@ -73,22 +154,30 @@ def has_permission(user: dict, membership: dict | None, permission: str) -> bool
         return False
     if membership.get("role") == "owner":
         return True
-    return bool(membership.get("permissions", {}).get(permission, False))
+    permissions = membership.get("permissions", {})
+    return isinstance(permissions, dict) and permissions.get(permission) is True
 
 
 def csrf_valid(user: dict, submitted: str | None) -> bool:
-    return bool(submitted and safe_equal(digest(submitted), user.get("csrf_hash", "")))
+    return bool(submitted and submitted.isascii() and 24 <= len(submitted) <= 128
+                and safe_equal(digest(submitted), user.get("csrf_hash", "")))
 
 
 def verify_razorpay_callback(order_id: str, payment_id: str, signature: str, secret: str) -> bool:
-    if not all((order_id, payment_id, signature, secret)):
+    if not all(isinstance(value, str) and value for value in (order_id, payment_id, signature, secret)):
         return False
-    expected = hmac.new(secret.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+    try:
+        expected = hmac.new(secret.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+    except UnicodeError:
+        return False
     return safe_equal(expected, signature)
 
 
 def verify_razorpay_webhook(raw_body: bytes, signature: str, secret: str) -> bool:
     if not raw_body or not signature or not secret:
         return False
-    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    try:
+        expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    except UnicodeError:
+        return False
     return safe_equal(expected, signature)
