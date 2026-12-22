@@ -115,6 +115,12 @@ def validate_runtime() -> None:
     if origin is None:
         raise ValueError("SMX_PUBLIC_BASE_URL must be an HTTP(S) origin without credentials, query, or path.")
     if ENV.lower() == "production":
+        import importlib.util
+        import shutil
+        if not all(shutil.which(tool) for tool in ("pdfinfo", "pdftoppm", "gs")) or not all(
+            importlib.util.find_spec(module) for module in ("pypdf", "PIL")
+        ):
+            raise ValueError("Production print layout prerequisites are missing. Install requirements.txt, Poppler and Ghostscript.")
         if origin[0] != "https" or not SECURE_COOKIES:
             raise ValueError("Production requires an HTTPS SMX_PUBLIC_BASE_URL and SMX_SECURE_COOKIES=true.")
         gateway = (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET)

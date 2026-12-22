@@ -357,7 +357,7 @@ class Application:
         )
         return json_response(200, {"shop": {
             "slug": shop["slug"], "name": shop["name"], "profile": profile,
-            "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - 1024 * 1024)),
+            "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - min(64 * 1024, config.MAX_REQUEST_BYTES // 4))),
             "max_files": general.get("max_files"), "paper_sizes": enabled_sizes,
             "add_ons": general.get("enabled_add_ons", []), "available": profile.get("service_available", True),
             "pricing_ready": ready, "cash_allowed": general.get("cash_allowed", False),
@@ -899,6 +899,7 @@ class Application:
         order = dict(row)
         current_settings = shop_settings(conn, shop_id)
         shop = conn.execute("SELECT slug FROM shops WHERE id = ?", (shop_id,)).fetchone()
+        order["automatic_printing_enabled"] = bool(current_settings["printing"].get("automatic_enabled"))
         order["available_payment_methods"] = {
             "counter": bool(current_settings["general"].get("cash_allowed")),
             "razorpay": bool(shop and config.online_checkout_allowed(shop["slug"])),
@@ -913,7 +914,12 @@ class Application:
                                      (shop_id, order_id)):
             doc = dict(document)
             doc["settings"] = json.loads(doc.pop("settings_json"))
-            doc.pop("storage_name", None)
+            storage_name = doc.pop("storage_name", "")
+            try:
+                document_path(shop_id, storage_name)
+                doc["file_available"] = True
+            except (OSError, ValueError):
+                doc["file_available"] = False
             order["documents"].append(doc)
         order["payments"] = [dict(item) for item in conn.execute(
             "SELECT id, provider, provider_order_id, provider_payment_id, amount_paise, status, created_at, updated_at, paid_at "
@@ -969,8 +975,13 @@ class Application:
                                                     payload.get("payment_method", ""), settings, user["id"])
             return json_response(200, {"order": result})
         if segments == ["dashboard"] and method == "GET":
-            user, shop, _ = self._admin_context(conn, headers, "orders.view")
-            return json_response(200, {"dashboard": self._dashboard(conn, shop)})
+            user, shop, member = self._shop_context(conn, headers, "orders.view")
+            dashboard = self._dashboard(conn, shop)
+            if not has_permission(user, member, "reports.view"):
+                for key in ("today_revenue_paise", "today_refunds_paise", "today_net_collected_paise",
+                            "unknown_paid_time_paise", "unknown_refund_time_paise", "pending_amount_paise"):
+                    dashboard.pop(key, None)
+            return json_response(200, {"dashboard": dashboard})
         if segments == ["orders"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "orders.view")
             return json_response(200, self._order_list(conn, shop["id"], query))
@@ -1483,17 +1494,22 @@ class Application:
         completed = conn.execute("SELECT j.status, d.page_count, d.settings_json FROM print_jobs j JOIN documents d "
                                  "ON d.id = j.document_id AND d.shop_id = j.shop_id WHERE j.shop_id = ? AND j.status = 'completed'",
                                  (shop["id"],)).fetchall()
-        printed = {"pages": 0, "bw_pages": 0, "color_pages": 0}
+        printed = {"pages": 0, "bw_pages": 0, "color_pages": 0, "printed_sides": 0, "physical_sheets": 0}
         from .pricing import selected_page_count
+        from .layout import side_count
         for row in completed:
             settings_doc = json.loads(row["settings_json"])
             selected = selected_page_count(settings_doc.get("page_selection", "all"), row["page_count"])
             pages = (selected or 0) * settings_doc.get("copies", 1)
+            sides = side_count(selected or 0, settings_doc)
+            sheets = (sides + 1) // 2 if settings_doc.get("sides") == "double" else sides
+            printed["printed_sides"] += sides * settings_doc.get("copies", 1)
+            printed["physical_sheets"] += sheets * settings_doc.get("copies", 1)
             printed["pages"] += pages
             printed["color_pages" if settings_doc.get("color") == "color" else "bw_pages"] += pages
         agents = conn.execute("SELECT count(*) FROM print_agents WHERE shop_id = ? AND revoked_at IS NULL AND status = 'online' AND last_heartbeat_at >= ?",
                               (shop["id"], Application._minutes_ago(1))).fetchone()[0]
-        return {"today_orders": today_orders, "total_orders": total_orders,
+        return {"today_orders": today_orders, "total_orders": total_orders, "order_status_counts": counts,
                 "pending_orders": sum(counts.get(key, 0) for key in ("payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing")),
                 "printing_orders": counts.get("printing", 0) + counts.get("partially_completed", 0),
                 "completed_orders": counts.get("completed", 0), "failed_orders": counts.get("failed", 0),

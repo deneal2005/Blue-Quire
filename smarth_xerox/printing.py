@@ -156,6 +156,7 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
                              (shop_id, order_id)).fetchall()
     if not documents:
         raise ValueError("This order has no available documents.")
+    from .layout import artifact_page_count, side_count
     jobs = []
     needs_risk_confirmation = False
     if any(document["storage_name"].startswith("expired-") for document in documents):
@@ -165,7 +166,7 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
             document_settings = json.loads(document["settings_json"])
             if (document_settings.get("color") == "color" and shop_config["printing"].get("approve_color", True)):
                 needs_risk_confirmation = True
-            if (selected_page_count(document_settings.get("page_selection", "all"), document["page_count"]) or 0) * document_settings.get("copies", 1) >= shop_config["printing"].get("large_job_pages", 100) \
+            if artifact_page_count(side_count(selected_page_count(document_settings.get("page_selection", "all"), document["page_count"]) or 0, document_settings), document_settings) * document_settings.get("copies", 1) >= shop_config["printing"].get("large_job_pages", 100) \
                     and shop_config["printing"].get("approve_large_jobs", True):
                 needs_risk_confirmation = True
         if needs_risk_confirmation and not risk_confirmed:
@@ -210,7 +211,7 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
         settings = json.loads(document["settings_json"])
         pages = selected_page_count(settings.get("page_selection", "all"), document["page_count"])
         copies = settings.get("copies", 1)
-        if method == "automatic" and (pages * copies > shop_config["printing"].get("max_pages_per_job", 200)
+        if method == "automatic" and (artifact_page_count(side_count(pages, settings), settings) * copies > shop_config["printing"].get("max_pages_per_job", 200)
                                         or copies > shop_config["printing"].get("max_copies", 20)):
             raise ValueError("This job exceeds the shop's automatic print limit.")
         job_id = str(uuid.uuid4())
@@ -307,14 +308,14 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     conn.execute("UPDATE print_agents SET active_job_id = ? WHERE id = ?", (candidate["id"], agent["id"]))
     conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)",
                  (str(uuid.uuid4()), agent["shop_id"], candidate["id"], agent["id"], now_iso()))
-    from .layout import landscape
-    from .pricing import selected_page_count
+    from .layout import artifact_page_count, landscape, side_count
     composed = "pages_per_sheet" in settings
-    printed_sides = ((selected_page_count(settings.get("page_selection", "all"), candidate["page_count"]) + settings["pages_per_sheet"] - 1) // settings["pages_per_sheet"]) if composed else candidate["page_count"]
+    printed_sides = side_count(selected_page_count(settings.get("page_selection", "all"), candidate["page_count"]), settings) if composed else candidate["page_count"]
+    output_pages = artifact_page_count(printed_sides, settings) if composed else printed_sides
     agent_settings = {**settings, "page_selection": "all", "pages_per_sheet": 1,
                       "orientation": "landscape" if landscape(settings) else "portrait"} if composed else settings
     return {"id": candidate["id"], "ticket": candidate["ticket"], "name": candidate["original_name"],
-            "mime_type": "application/pdf" if composed else candidate["mime_type"], "page_count": printed_sides,
+            "mime_type": "application/pdf" if composed else candidate["mime_type"], "page_count": output_pages,
             "settings": agent_settings, "printer": printer["name"], "download_path": f"/api/agent/jobs/{candidate['id']}/document"}
 
 

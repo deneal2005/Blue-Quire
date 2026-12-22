@@ -44,6 +44,19 @@ def landscape(settings):
     return settings.get('orientation') == 'landscape' or (settings.get('orientation', 'auto') == 'auto' and settings.get('pages_per_sheet', 1) > 1)
 
 
+def side_count(pages, settings):
+    n = settings.get("pages_per_sheet", 1)
+    if type(n) is not int or n not in (1, 2, 4):
+        raise ValueError("Choose 1, 2 or 4 pages per side.")
+    return (pages + n - 1) // n
+
+
+def artifact_page_count(sides, settings):
+    # Add an intentionally blank back to each odd duplex copy so a driver
+    # cannot put the start of copy 2 on the back of copy 1's last sheet.
+    return sides + int(settings.get("sides") == "double" and settings.get("copies", 1) > 1 and sides % 2 == 1)
+
+
 def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
     from PIL import Image, ImageOps
     from pypdf import PdfReader, PdfWriter, Transformation
@@ -55,7 +68,15 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
                 raise ValueError('Upload a PDF without password protection.')
         else:
             with Image.open(path) as image:
-                image = ImageOps.exif_transpose(image).convert('RGB')
+                if (not 0 < image.width <= 16384 or not 0 < image.height <= 16384
+                        or image.width * image.height > 64_000_000):
+                    raise ValueError("Image dimensions exceed the supported print limit.")
+                image = ImageOps.exif_transpose(image).convert('RGBA')
+                # Transparent logos and study diagrams should print on white,
+                # not turn transparent regions into solid black ink.
+                background = Image.new('RGBA', image.size, (255, 255, 255, 255))
+                background.alpha_composite(image)
+                image = background.convert('RGB')
                 data = io.BytesIO()
                 image.save(data, format='PDF')
                 reader = PdfReader(data)
@@ -70,7 +91,7 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
         if landscape(settings):
             w, h = h, w
         n = settings.get('pages_per_sheet', 1)
-        total = (len(indices) + n - 1) // n
+        total = side_count(len(indices), settings)
         if preview_side is not None:
             if not 1 <= preview_side <= total:
                 raise ValueError('Preview side is outside this document.')
@@ -96,6 +117,8 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
                 y = h - margin - (slot // cols + 1) * ch - (slot // cols) * gap + (ch - float(box.height) * scale) / 2
                 transform = Transformation().translate(-float(box.left), -float(box.bottom)).scale(scale).translate(x, y)
                 sheet.merge_transformed_page(page, transform)
+        if preview_side is None and artifact_page_count(total, settings) > total:
+            writer.add_blank_page(w, h)
         output = io.BytesIO()
         writer.write(output)
         pdf = output.getvalue()
@@ -133,6 +156,10 @@ def render_document(path, settings, expected_pages, preview_side=None):
     validate_layout(settings)
     if not isinstance(expected_pages, int) or expected_pages < 1:
         raise ValueError('The shop must verify the page count before preparing a print layout.')
+    if preview_side is not None:
+        selected = len(page_numbers(settings.get("page_selection", "all"), expected_pages))
+        if not isinstance(preview_side, int) or not 1 <= preview_side <= side_count(selected, settings):
+            raise ValueError("Preview side is outside this document.")
     if not _SLOTS.acquire(blocking=False):
         raise ValueError('Print layout preparation is busy. Try again shortly.')
     try:

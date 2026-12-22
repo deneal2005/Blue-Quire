@@ -61,6 +61,45 @@ assert(!evaluate("viewCurrent(earlier)"));
 assert(evaluate("viewCurrent(latest)"));
 console.log("Frontend helper checks passed: safe escaping, checkout gates, role-aware tools, truthful tracking, and stale response protection.");
 
+// Shop-shift totals must be grounded in the whole-shop snapshot, never in
+// the newest five tickets or an assumed zero when the field is unavailable.
+evaluate(`state.owner = {user:{id:"op",global_role:"shop_user"},shop:{slug:"demo",role:"owner"},shops:[]};
+ var d={today:"2026-12-22",total_orders:20,today_orders:2,pending_orders:3,printing_orders:1,completed_orders:7,
+ today_revenue_paise:25000,order_status_counts:{confirmed:7,failed:1,payment_verification:3,awaiting_payment:4},print_agents_online:0,
+ printed:{printed_sides:13,physical_sheets:8}};`);
+assert.equal(evaluate('counterFocus(d).status'), "failed");
+assert.equal(evaluate('counterFocus({...d,order_status_counts:{confirmed:4,payment_verification:1}}).status'), "payment_verification");
+assert.equal(evaluate('laneCount(d,"cancelled")'), 0);
+assert.equal(evaluate('laneCount({},"cancelled")'), null);
+assert.equal(evaluate('counterFocus({total_orders:0}).link'), true);
+assert.equal(evaluate('counterFocus({total_orders:6}).view'), "queue");
+let brief = evaluate('renderCounterBrief(d,null)');
+assert.match(brief,/Tickets couldn’t load/);
+assert.doesNotMatch(brief,/No tickets yet/);
+assert.match(brief,/No recent agent heartbeat/);
+assert.match(brief,/Gross collected/);
+assert.match(brief,/Printed sides/);
+assert.match(brief,/Physical sheets/);
+evaluate('state.owner.shop.role="staff"; state.owner.shop.permissions={"orders.view":true}');
+brief = evaluate('renderCounterBrief(d,[])');
+assert.match(brief,/No tickets yet/);
+assert.doesNotMatch(brief,/Gross collected|View Print Agents/);
+assert.doesNotMatch(brief,/Net collected today|Collection breakdown/);
+assert.equal(evaluate('permittedTicketStages({status:"completed",payment_status:"paid",documents:[],print_jobs:[]}).length'),0);
+assert.equal(evaluate('permittedTicketStages({status:"printing",payment_status:"paid",documents:[{id:"d"}],print_jobs:[{document_id:"d",status:"printing"}]}).includes("completed")'),false);
+assert.equal(evaluate('permittedTicketStages({status:"printing",payment_status:"paid",documents:[{id:"d"}],print_jobs:[{document_id:"d",status:"completed"}]}).includes("ready_for_collection")'),true);
+assert.match(evaluate('priceReceipt({items:[{name:"<file>",needs_review:true,total_paise:0}],needs_review:true})'),/Awaiting review/);
+const ticket = evaluate(`counterTicketRows([{id:"a",ticket:"TEST",customer_name:"<svg>",document_count:1,status:"payment_verification",payment_status:"pending",total_paise:0}])`);
+assert.match(ticket,/&lt;svg&gt;/);
+assert.match(ticket,/Price in review/);
+assert.doesNotMatch(ticket,/₹0/);
+assert.equal(evaluate('jobInGroup({status:"failed"},"work") && jobInGroup({status:"submitted"},"check") && !jobInGroup({status:"completed"},"work") && jobInGroup({status:"cancelled"},"history")'),true);
+assert.equal(evaluate('activeOrderFilterCount({...cleanOrderFilters(),status:"confirmed",offset:25})'),1);
+const grouped = evaluate('groupedWorkspaceNav(availableOwnerNav(),([id])=>id)');
+assert.match(grouped,/Counter/);
+assert.doesNotMatch(grouped,/Shop management|Administration/);
+console.log("Counter workspace checks passed: actionable priorities, truthful metrics, role-scoped navigation, ticket dates, review prices, filter and queue groups.");
+
 // A lost response must recover the committed order, not submit another
 // order or start a gateway payment. This includes a now-suspended shop.
 (async () => {

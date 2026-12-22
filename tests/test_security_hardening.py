@@ -68,6 +68,23 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(response.status, 201, result)
         return result["staff"]["id"]
 
+    def test_dashboard_financial_totals_require_report_permission(self):
+        owner = self.login()
+        staff = "counter@example.test"
+        self.staff(owner, staff, {"orders.view": True})
+        worker = self.login(staff)
+        status, result = self.call("GET", "/api/admin/dashboard", headers=worker)
+        self.assertEqual(status.status, 200, result)
+        d = result["dashboard"]
+        self.assertIn("order_status_counts", d)
+        self.assertIn("printed", d)
+        self.assertNotIn("today_revenue_paise", d)
+        self.assertNotIn("pending_amount_paise", d)
+        _, allowed = self.call("GET", "/api/admin/dashboard", headers=owner)
+        self.assertIn("today_revenue_paise", allowed["dashboard"])
+        response, _ = self.call("GET", "/api/admin/dashboard", headers={**worker, "X-Shop-Slug": "south"})
+        self.assertEqual(response.status, 403)
+
     def test_production_origin_and_fetch_metadata(self):
         with patch.multiple(config, ENV="production", PUBLIC_BASE_URL="https://copera.example.test", SECURE_COOKIES=True):
             payload = {"email": OWNER, "password": PASSWORD}

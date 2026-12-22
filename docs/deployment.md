@@ -43,7 +43,7 @@ Requirements: a compatible Docker Engine and Docker Compose v2, a domain under t
    - Keep `SMX_POLICY_APPROVED=false` until the operator and appropriate legal reviewer finish a separate final static HTML policy. Copy the reviewed file to the private persistent volume as `/data/legal-policy.html`, set `SMX_APPROVED_LEGAL_HTML=/data/legal-policy.html`, and set `SMX_POLICY_APPROVED=true` only after review. Preserve the six disclosure placeholders, the privacy/terms/refunds/support section anchors, and an explicit `data-policy-status="reviewed"` attribute on the document container; remove draft-only copy. The app refuses production startup with the shipped draft or missing/invalid final artifact. Back up the approved policy version separately.
    - Keep all three Razorpay variables blank for a counter-only pilot. If enabling online payment later, configure key ID, key secret and webhook secret together, set SMX_RAZORPAY_MERCHANT_SHOP_SLUG to the exact approved lowercase shop slug, and set SMX_RAZORPAY_MERCHANT_APPROVED=true only after verifying that operator’s merchant account, payee and settlement contract. This enables checkout initiation for one shop only; other shops remain counter-only. There is no multi-seller payout integration. Never put credentials in browser code.
    - `SMX_TRUSTED_PROXY_CIDRS` is empty by default: only set it after measuring the reverse proxy's immediate IP as observed by the application and confirming the proxy always overwrites forwarding headers. Supply that exact IP or a tightly scoped trusted range, not every address. Docker's bridge/gateway address can differ per host or recreation; verify it again after network changes. If left unset, IP-based limits may apply to the immediate reverse proxy peer rather than the individual client.
-   - Keep the starting caps in the example. Request body (32 MiB by default), whole draft (100 MiB), shop storage (2 GiB) and active drafts (200 per shop) cap abuse but are not substitutes for global disk and memory controls. The 30 MiB per-file cap includes a lower effective limit if the server request cap is configured smaller. Customers upload files individually. The request cap includes multipart overhead. Limits satisfy `1 KiB ≤ MAX_REQUEST_BYTES ≤ MAX_DRAFT_BYTES ≤ MAX_SHOP_STORAGE_BYTES`; HTTP request cap is at most 128 MiB. SMX_ABANDONED_ORDER_DAYS defaults to 30: legitimate abandoned-order cancellation is constrained by the app's actual unpaid/order/print eligibility checks, not a blanket deletion or automatic refund.
+   - Keep the starting caps in the example. Request body (32 MiB by default), whole draft (100 MiB), shop storage (2 GiB) and active drafts (200 per shop) cap abuse but are not substitutes for global disk and memory controls. The 30 MiB per-file cap includes a lower effective limit if the server request cap is configured smaller. Customers upload files individually. The request cap includes multipart overhead. Limits satisfy `1 KiB ≤ MAX_REQUEST_BYTES ≤ MAX_DRAFT_BYTES ≤ MAX_SHOP_STORAGE_BYTES`; The administrator setting may be up to 128 MiB, but document HTTP uploads are capped at 32 MiB and two simultaneous uploads. SMX_ABANDONED_ORDER_DAYS defaults to 30: legitimate abandoned-order cancellation is constrained by the app's actual unpaid/order/print eligibility checks, not a blanket deletion or automatic refund.
 
 5. Start service and initialize the first shop:
 
@@ -86,7 +86,7 @@ server {
     access_log /var/log/nginx/copera-access.log copera_min;
     error_log /var/log/nginx/copera-error.log warn;
 
-    # Match the configured SMX_MAX_REQUEST_BYTES; includes JSON/base64 overhead.
+    # Match the request cap; uploads allow up to 32 MiB including multipart overhead.
     client_max_body_size 32m;
     client_header_timeout 10s;
     client_body_timeout 20s;
@@ -112,7 +112,7 @@ server {
         proxy_buffering off;
         proxy_connect_timeout 3s;
         proxy_send_timeout 30s;
-        proxy_read_timeout 75s;
+        proxy_read_timeout 110s;
     }
 }
 ```
@@ -143,4 +143,4 @@ Copera has no zero-downtime multi-instance migration scheme. Treat data upgrades
 
 ### Print layout rendering
 
-New layout-aware orders generate an imposed PDF with 1, 2, or 4 source pages per printed side. Preview rasterizes only the requested composed side; staff and automatic agents use the PDF from the same layout algorithm. Existing orders retain their prior print behavior. Copies and duplex are applied by the printer, not duplicated in the PDF. Staff printing manually must use the selected copy count, simplex/duplex (short-edge for landscape), paper and one PDF page per printed side. The bounded child process uses a stripped environment, a one-job rendering concurrency cap and two simultaneous uploads, memory/output/time limits and temp files. It is not a complete malicious-document sandbox; validate printer margins/driver behavior on real devices and run the document renderer in stronger isolation before unrestricted public launch.
+New layout-aware orders generate an imposed PDF with 1, 2, or 4 source pages per printed side. Preview rasterizes only the requested composed side; staff and automatic agents use the PDF from the same layout algorithm. Existing orders retain their prior print behavior. Copies and duplex are applied by the printer, not duplicated in the PDF. An odd-sided duplex job with multiple copies gets one intentional blank back per copy, preventing copies sharing a physical sheet. Staff printing manually must use the selected copy count, simplex/duplex (short-edge for landscape), paper and one PDF page per printed side. The bounded child process uses a stripped environment, a one-job rendering concurrency cap and two simultaneous uploads, memory/output/time limits and temp files. It is not a complete malicious-document sandbox; validate printer margins/driver behavior on real devices and run the document renderer in stronger isolation before unrestricted public launch.

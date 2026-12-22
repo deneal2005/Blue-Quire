@@ -134,3 +134,29 @@ jobs:
           test "$healthy" = true
           docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
           docker stop --time 45 copera-ci-smoke
+      - name: Exercise the actual browser customer and admin flow
+        run: |
+          chrome="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          test -n "$chrome"
+          docker run -d --name copera-ci-browser --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --memory 1g --pids-limit 128 \
+            --tmpfs /tmp:size=128m,mode=1777,nosuid,nodev,noexec \
+            --tmpfs /data:size=80m,mode=0700,uid=10001,gid=10001 \
+            -p 127.0.0.1:18080:8080 -e SMX_ENV=development \
+            -e SMX_PUBLIC_BASE_URL=http://127.0.0.1:18080 copera:ci-runtime
+          trap 'docker logs copera-ci-browser || true; docker rm -f copera-ci-browser || true' EXIT
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:18080/api/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:18080/api/health >/dev/null
+          docker exec -i copera-ci-browser python - <<'PY'
+          from smarth_xerox.accounts import setup_shop, save_setting, DEFAULT_SETTINGS
+          from smarth_xerox.db import connect
+          with connect() as conn:
+              shop, owner = setup_shop(conn, "Browser CI Print Studio", "browser-ci", "browser-owner@example.test", "browser-ci-synthetic-passphrase-123")
+              pricing = dict(DEFAULT_SETTINGS["pricing"])
+              pricing["rates"] = {"A4": {"bw_simplex_per_side": 200, "bw_duplex_per_sheet": 125, "color_simplex_per_side": 800, "color_duplex_per_sheet": 500}}
+              save_setting(conn, shop, "pricing", pricing, owner, tuple(DEFAULT_SETTINGS))
+          PY
+          COPERA_CHROME="$chrome" COPERA_SMOKE_URL=http://127.0.0.1:18080 node tests/browser-smoke.cjs

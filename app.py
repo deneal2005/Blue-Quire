@@ -153,7 +153,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise RequestRejected(400, "unexpected_body", "This request method does not accept a body.")
         limit = config.MAX_REQUEST_BYTES
         upload = method == "POST" and bool(UPLOAD_PATH.fullmatch(path))
-        if not upload:
+        if upload:
+            limit = min(limit, 32 * 1024 ** 2)
+        else:
             limit = min(limit, 1024 * 1024)
         if path in ("/api/auth/login", "/api/agent/pair"):
             limit = min(limit, 16 * 1024)

@@ -1,17 +1,17 @@
 # Copera production-readiness candidate
 
-This branch prepares Copera for a controlled real-world pilot. It is not a claim of certification, legal compliance, a successful production deployment, or production load capacity. The existing default branch is intentionally unchanged.
+This branch prepares Copera for a controlled real-world pilot. It is not a claim of certification, legal compliance, a successful production deployment, or production load capacity. The default branch is not modified by this production candidate; newer source features are selectively integrated while preserving the upgraded design.
 
 ## What is improved
 
 | Area | Candidate implementation |
 | --- | --- |
-| Customer and operator experience | Responsive Copera identity; improved order, quote, payment and private tracking flow; role-aware dashboards, accessible interaction patterns, and clear loading/error/empty states. |
+| Customer and operator experience | Responsive Copera identity; improved order, quote, payment and private tracking flow; role-aware counter dashboard with grouped navigation, prioritized work lanes, mobile ticket register, queue filtering, readable order details, and clear loading/error/empty states. |
 | Price and order integrity | Server-priced quotes; reject changed quote terms rather than silently creating a different order; atomic idempotency and duplicate-order safeguards; confirmed payment distinct from a pending attempt. |
 | Payment safety | Signed callbacks/webhooks; provider amount and currency checks; bounded, replay-aware attempt/refund handling; production single-merchant shop guard for global Razorpay credentials; counter-only default. |
 | Authentication and tenancy | Session and CSRF checks; tenant and permission enforcement; rate/abuse limits; safer password and session lifecycle, request framing, trusted proxy controls, headers and logging. |
-| Print operation | Manual approval and optional paired agent; local spooler acceptance separated from physical staff confirmation; uncertainty/retry guards; printed status does not assert the customer collected the order. |
-| Documents and retention | Upload validation, aggregate/shop quotas and private storage; trusted PDF parser in production; expiration of drafts and carefully bounded abandoned-order cleanup; configured terminal-file deletion. |
+| Print operation | PDF page composition (1/2/4 source pages per printed side), live previews, correct simplex/duplex sheet counts, copy-safe blank backs, manual approval and optional paired agent; local spooler acceptance separated from physical staff confirmation; uncertainty/retry guards; printed status does not assert the customer collected the order. |
+| Documents and retention | Validated 30 MiB per-file uploads with bounded concurrent transfers, private draft replacement, aggregate/shop quotas and private storage; trusted PDF parser in production; expiration of drafts and carefully bounded abandoned-order cleanup; configured terminal-file deletion. |
 | Transparency | Trust centre with privacy, service terms, refund/cancellation, acceptable-use and support sections. Operator identity, separately reviewed final policy HTML, and explicit approval are production startup gates. |
 | Infrastructure | Non-root container, bounded resources, loopback service binding behind a TLS reverse proxy, health checks, CI, complete backup/verify/isolated restore tools and offline recovery. |
 
@@ -27,15 +27,15 @@ This branch prepares Copera for a controlled real-world pilot. It is not a claim
 
 ## Acceptance tests
 
-- Customer opens correct QR/shop URL, uploads benign PDF/image, configures pages and copies, confirms a server quote, and gets exactly one private ticket. A changed price or document requires another review. A different tenant cannot access this ticket/document. Reload/retry is safe.
+- Customer opens correct QR/shop URL, uploads benign PDF/image, configures pages and copies, verifies 1/2/4-up live preview and simplex/duplex physical sheet pricing, confirms a server quote, and gets exactly one private ticket. Check odd duplex copies, replaced-file rollback, transparent-image printing, and authenticated preview access. A changed price or document requires another review. A different tenant cannot access this ticket/document. Reload/retry is safe.
 - Cash receipt, refund, daily gross/net totals and CSV use correct transaction timestamps and shop timezone. Razorpay sandbox only, not real funds.
 - Staff permissions govern view, edit, download, price and administration operations; suspended shop/device does not receive new work; signed-in account can change credentials safely.
 - Print flow distinguishes new, spooled, uncertain and physically printed. The current interface does not assert customer collection from print completion; a distinct pickup acknowledgement is a future operational feature. Hardware capabilities and uncertainty handling must be tested, never assumed.
 - Age dummy expired drafts, safely abandoned unpaid orders, and terminal/paid/active work; verify expected private-byte cleanup while preserving necessary records.
 - Back up the isolated dummy database and files with writers stopped, verify integrity, restore to an unused directory, confirm matching file references and row totals, and reject a damaged snapshot.
 
-Run `python3 -m unittest discover -s tests -v` and `node --check static/app.js`. If Node is available run `node tests/frontend.test.cjs` for dependency-free frontend assertions. GitHub workflow also tests a non-root runtime image and HTTP smoke endpoints on the specified branch/PR.
+Run `python3 -m unittest discover -s tests -v` and `node --check static/app.js`. If Node is available run `node tests/frontend.test.cjs` for dependency-free frontend assertions. GitHub workflow also tests a non-root runtime image, HTTP smoke endpoints, complete backup/restore, and a real Chrome customer/admin flow on the specified branch/PR.
 
 ## Verification boundaries
 
-The cloud task uses synthetic isolated test data, not customer files, live payments or real printers. The cloud command environment lacked Docker and runnable Chromium; the hosted-browser attempt could not reach the isolated loopback server and the browser test dependency download was denied. Accordingly, actual Docker build/launch, desktop/mobile visual rendering in a browser, payment gateway sandbox and physical print tests remain explicit release gates. CI is configured for builds and HTTP-level checks but a successful run must be verified separately.
+The cloud task uses synthetic isolated test data, not customer files, live payments or real printers. The first integrated print-layout commit passed the GitHub Actions [Docker, isolated tests, backup/restore, runtime and HTTP checks](https://github.com/deneal2005/Copera/actions/runs/51004744997). Local headless Chromium and Docker were unavailable; the hosted CI browser smoke now exercises the real customer upload, layout preview, checkout and admin navigation on a synthetic loopback shop. Verify the matching final commit’s workflow result before release rather than assuming it from an earlier run. Real printer/driver behavior, payment gateway sandbox, human policy approval and stronger untrusted-renderer isolation remain explicit release gates.

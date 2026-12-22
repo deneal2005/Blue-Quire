@@ -80,7 +80,8 @@ def quote_order(pricing: dict, documents: list[dict]) -> dict:
                                "color": settings.get("color", "bw"), "sides": settings.get("sides", "single"),
                                "pages_per_sheet": n, "printed_sides": None, "physical_sheets": None, "needs_review": True})
             continue
-        printed_sides = (pages + n - 1) // n
+        from .layout import side_count
+        printed_sides = side_count(pages, settings)
         units_per_copy = (printed_sides + 1) // 2 if side == "double" else printed_sides
         print_units = units_per_copy * copies
         print_amount = unit_rate * print_units

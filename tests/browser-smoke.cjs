@@ -1,0 +1,151 @@
+"use strict";
+
+// Actual Chromium CDP smoke test. No npm/browser download is needed on the
+// hosted CI runner, which provides Chrome. The browser only visits a throwaway
+// loopback Copera shop populated with synthetic data, never a real payment/print.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const base = process.env.COPERA_SMOKE_URL || "http://127.0.0.1:18080";
+assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
+const browser = process.env.COPERA_CHROME;
+assert(browser, "Set COPERA_CHROME to an installed Chromium/Chrome executable");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "copera-browser-"));
+
+function makeStudyPdf(file, pages=16) {
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    `<< /Type /Pages /Count ${pages} /Kids [${Array.from({length:pages},(_,i)=>`${4+i*2} 0 R`).join(" ")}] >>`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  for (let i=0;i<pages;i++) {
+    const page=4+i*2, content=`BT /F1 20 Tf 45 740 Td (Synthetic study page ${i+1}) Tj ET\n`;
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${page+1} 0 R >>`);
+    objects.push(`<< /Length ${Buffer.byteLength(content)} >>\nstream\n${content}endstream`);
+  }
+  let data="%PDF-1.4\n", offsets=[0];
+  for(let i=0;i<objects.length;i++){offsets.push(Buffer.byteLength(data));data+=`${i+1} 0 obj\n${objects[i]}\nendobj\n`;}
+  const xref=Buffer.byteLength(data);
+  data+=`xref\n0 ${offsets.length}\n0000000000 65535 f \n`+offsets.slice(1).map(n=>String(n).padStart(10,"0")+" 00000 n \n").join("")+`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  fs.writeFileSync(file,data);
+}
+const file=path.join(tmp,"study.pdf");
+makeStudyPdf(file);
+const child=spawn(browser,["--headless=new","--no-sandbox","--disable-dev-shm-usage","--disable-gpu",
+  "--disable-background-networking","--no-first-run","--no-default-browser-check",
+  "--remote-debugging-pipe",`--user-data-dir=${path.join(tmp,"profile")}`],{stdio:["ignore","ignore","pipe","pipe","pipe"]});
+let errors="", sequence=0, buffer="", session;
+const pending=new Map(), exceptions=[];
+child.stderr.on("data",b=>{errors=(errors+b).slice(-4000);});
+child.stdio[4].setEncoding("utf8");
+child.stdio[4].on("data",chunk=>{
+  buffer+=chunk;
+  let end;
+  while((end=buffer.indexOf("\0"))!==-1){
+    const raw=buffer.slice(0,end);buffer=buffer.slice(end+1);
+    if(!raw)continue;
+    const msg=JSON.parse(raw);
+    if(msg.id&&pending.has(msg.id)){
+      const p=pending.get(msg.id);pending.delete(msg.id);clearTimeout(p.timer);
+      msg.error?p.reject(new Error(JSON.stringify(msg.error))):p.resolve(msg.result||{});
+    } else if(msg.method==="Runtime.exceptionThrown") exceptions.push(msg.params?.exceptionDetails?.text||"JavaScript exception");
+  }
+});
+child.on("error",err=>{for(const p of pending.values())p.reject(err);pending.clear();});
+child.on("exit",(code,signal)=>{for(const p of pending.values())p.reject(new Error(`Chrome exited (${code}/${signal}): ${errors}`));pending.clear();});
+function cdp(method,params={},sid=session) {
+  return new Promise((resolve,reject)=>{
+    const id=++sequence;
+    const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`CDP timeout: ${method}: ${errors}`));},15000);
+    pending.set(id,{resolve,reject,timer});
+    child.stdio[3].write(JSON.stringify({id,method,params,...(sid?{sessionId:sid}:{})})+"\0");
+  });
+}
+async function evaluate(expression) {
+  const r=await cdp("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true});
+  if(r.exceptionDetails)throw new Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);
+  return r.result?.value;
+}
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function until(expression,name,ms=30000) {
+  const stop=Date.now()+ms;
+  while(Date.now()<stop){
+    try{if(await evaluate(expression))return;}catch{}
+    await pause(200);
+  }
+  const body=await evaluate("document.body?.innerText?.slice(0,1500)").catch(()=>"(unavailable)");
+  throw new Error(`Timed out: ${name}. Page: ${body}. Browser: ${errors}`);
+}
+const click=selector=>evaluate(`(()=>{const all=[...document.querySelectorAll(${JSON.stringify(selector)})];(all.find(el=>el.getClientRects().length)||all[0]).click()})()`);
+const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector(${JSON.stringify(selector)});el.value=${JSON.stringify(value)};el.dispatchEvent(new Event("change",{bubbles:true}));return true})()`);
+
+(async()=>{
+  const {targetId}=await cdp("Target.createTarget",{url:"about:blank"},null);
+  ({sessionId:session}=await cdp("Target.attachToTarget",{targetId,flatten:true},null));
+  await cdp("Page.enable");
+  await cdp("Runtime.enable");
+  await cdp("Emulation.setDeviceMetricsOverride",{width:1280,height:900,deviceScaleFactor:1,mobile:false});
+  await cdp("Page.navigate",{url:base+"/?shop=browser-ci"});
+  await until("document.querySelector('#file-picker') && !document.querySelector('#file-picker').disabled","customer upload");
+  const {root}=await cdp("DOM.getDocument");
+  const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:"#file-picker"});
+  await cdp("DOM.setFileInputFiles",{nodeId,files:[file]});
+  await until("document.querySelector('[data-document]') && state.quote?.items?.[0]?.pages===16","16-page PDF upload and quote");
+  await select('[data-doc-setting="pages_per_sheet"]',"4");
+  await until("state.quote?.items?.[0]?.physical_sheets===4 && !state.customerBusy","four pages per printed side");
+  await select('[data-doc-setting="sides"]',"double");
+  await until("state.quote?.items?.[0]?.physical_sheets===2 && state.quote.total_paise===250 && !state.customerBusy","duplex sheet count and rupee quote");
+  await click("[data-preview-upload]");
+  await until("document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 4'","real composed PNG preview");
+  await click("[data-next]");
+  await until("document.querySelector('.preview-stage img')?.naturalWidth>0 && document.querySelector('[data-preview-position]')?.textContent==='Side 2 of 4'","preview pagination");
+  await select("[data-zoom]","150");
+  assert.equal(await evaluate("document.querySelector('.preview-stage img').style.width"),"150%");
+  await select('[data-preview-setting="pages_per_sheet"]',"2");
+  await until("state.quote.items[0].physical_sheets===4 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 8' && document.querySelector('.preview-stage img')?.naturalWidth>0","live modal layout recomposes and reprices");
+  assert.equal(await evaluate("document.querySelector('[data-zoom]').value"),"150");
+  await select('[data-preview-setting="pages_per_sheet"]',"4");
+  await until("state.quote.items[0].physical_sheets===2 && document.querySelector('[data-preview-position]')?.textContent==='Side 1 of 4' && document.querySelector('.preview-stage img')?.naturalWidth>0","live modal 4-up restored");
+  await select('[data-preview-setting="orientation"]',"portrait");
+  await until("document.querySelector('.preview-stage img')?.naturalHeight>document.querySelector('.preview-stage img')?.naturalWidth","portrait preview changes actual composed image");
+  await select('[data-preview-setting="color"]',"color");
+  await until("state.quote.total_paise===1000 && document.querySelector('.preview-stage img')?.naturalWidth>0","live color quote and rendering");
+  await select('[data-preview-setting="color"]',"bw");
+  await until("state.quote.total_paise===250 && document.querySelector('.preview-stage img')?.naturalWidth>0","live grayscale returns original quote");
+  await click(".modal [data-modal-close]");
+  await cdp("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:2,mobile:true});
+  await until("document.documentElement.scrollWidth<=window.innerWidth+2","mobile customer no horizontal overflow");
+  await click("[data-go-checkout]");
+  await until("document.querySelector('[data-place-order]:not([disabled])')","checkout review");
+  await evaluate("document.querySelector('#customer-name').value='Browser QA';document.querySelector('#customer-name').dispatchEvent(new Event('input',{bubbles:true}))");
+  await click("[data-place-order]");
+  await until("state.placedOrder?.ticket && state.placedOrder.payment_status==='pending'","synthetic counter order only");
+  await cdp("Page.navigate",{url:base+"/admin?shop=browser-ci"});
+  await until("document.querySelector('#login-email')","owner sign-in");
+  await evaluate("document.querySelector('#login-email').value='browser-owner@example.test';document.querySelector('#login-password').value='browser-ci-synthetic-passphrase-123';document.querySelector('[data-owner-login]').requestSubmit()");
+  await until("state.owner?.shop?.slug==='browser-ci' && document.body.innerText.includes('Browser CI Print Studio')","authenticated shop workspace");
+  await until("document.querySelector('.counter-board') && document.querySelector('.shift-brief') && document.querySelector('.work-lane')","shop counter brief and work lanes");
+  await until("document.documentElement.scrollWidth<=window.innerWidth+2","mobile admin no horizontal overflow");
+  await click('[data-order-lane="payment_verification"]');
+  await until("document.querySelector('[data-filter=status]')?.value==='payment_verification'","price review lane routes to filtered tickets");
+  await click("[data-clear-filters]");
+  await until("document.querySelector('[data-ticket-open]')","clear filters reveals real synthetic ticket");
+  await click("[data-more-tools]");
+  await until("document.querySelector('[role=dialog] [data-menu-view=payments]')","mobile workspace menu contains finance tools for owner");
+  await cdp("Input.dispatchKeyEvent",{type:"keyDown",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+  await cdp("Input.dispatchKeyEvent",{type:"keyUp",key:"Escape",code:"Escape",windowsVirtualKeyCode:27});
+  await until("!document.querySelector('[role=dialog]')","Escape closes menu");
+  await click('.admin-mobilebar [data-owner-view="queue"]');
+  await until("document.querySelector('[data-job-group=history]')","queue work/history controls");
+  await click('[data-job-group="history"]');
+  await until("document.querySelector('[data-job-group=history]')?.getAttribute('aria-pressed')==='true'","queue history selection");
+  await cdp("Emulation.setDeviceMetricsOverride",{width:320,height:700,deviceScaleFactor:2,mobile:true});
+  await until("document.documentElement.scrollWidth<=window.innerWidth+2","320px admin no horizontal overflow");
+  assert.deepEqual(exceptions,[],"uncaught browser exceptions");
+  console.log("Actual Chrome smoke passed: upload → 4-up → duplex quote → live preview → mobile checkout → authenticated mobile admin.");
+})().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>{
+  child.kill("SIGTERM");
+  setTimeout(()=>{try{fs.rmSync(tmp,{recursive:true,force:true});}catch{}},500).unref();
+});
