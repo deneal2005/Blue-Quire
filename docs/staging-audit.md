@@ -6,7 +6,7 @@
 
 | Finding | Severity | Change / remaining risk |
 |---|---|---|
-| Platform dashboard browser check found horizontal overflow at desktop layout | Medium | Explicitly constrained the grid and scrollable table to the viewport. Expanded browser regression checks; require matching CI to finish successfully. |
+| Platform dashboard browser check found horizontal overflow at desktop layout | Medium | Constrained grid and scrollable table; subsequent CI revealed visually hidden chart labels extended outside their boxes. Replaced them with accessible aria-labels and clipped hidden text. Expanded browser regression checks; require matching CI to finish successfully. |
 | PDF page-count parser inherited the parent process environment and collected output in memory | High defense-in-depth | Allowlisted environment variables, used a private temporary output file and limited reads to 64 KiB. Added regression test with synthetic credential variables. The parser still shares the worker's filesystem/OS identity, so this is not complete sandboxing. |
 | Privileged/owner file reads were not explicitly recorded | Medium | Successful original/print/download requests now record an audit action with actor, shop and document ID but no file bytes, names or tokens. Tests verify two successful accesses and denial of cross-tenant access. |
 | Shop suspension could be submitted without a reason | Medium | Server now requires a nonblank reason, recorded in the audit log; CSRF and platform role enforced. |

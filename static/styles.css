@@ -92,6 +92,8 @@ a { color: var(--ink); }
   padding: 0;
   margin: -1px;
   clip-path: inset(50%);
+  clip: rect(0,0,0,0);
+  overflow: hidden;
   white-space: nowrap;
   border: 0;
 }
