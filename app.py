@@ -28,6 +28,9 @@ ASSETS = {
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/icon.svg": ("icon.svg", "image/svg+xml; charset=utf-8"),
+    "/static/brand-64.png": ("brand-64.png", "image/png"),
+    "/static/brand-192.png": ("brand-192.png", "image/png"),
+    "/static/brand-512.png": ("brand-512.png", "image/png"),
     "/static/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
 }
 application: Application | None = None

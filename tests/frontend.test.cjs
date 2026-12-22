@@ -34,7 +34,7 @@ assert.equal(evaluate('stageTransition("checkout", "ticket")'),"forward");
 // Brand surfaces share the new product name and one canonical icon. Preserve
 // the legacy session key tested below so saved customer tickets survive the rebrand.
 assert.match(evaluate('wordmark("Shop workspace")'), /Blue Quire/);
-assert.match(evaluate('wordmark("Shop workspace")'), /\/static\/icon\.svg/);
+assert.match(evaluate('wordmark("Shop workspace")'), /\/static\/brand-192\.png/);
 for (const name of ['index.html','legal.html']) {
   const html=fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
   assert.match(html, /Blue Quire/);
@@ -42,7 +42,13 @@ for (const name of ['index.html','legal.html']) {
 }
 const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../static/manifest.webmanifest'),'utf8'));
 assert.equal(manifest.short_name,'Blue Quire');
-assert.equal(manifest.icons[0].src,'/static/icon.svg');
+assert.deepEqual(manifest.icons.map(icon=>icon.sizes),['192x192','512x512']);
+for (const size of [64,192,512]) {
+ const img=fs.readFileSync(path.join(__dirname,`../static/brand-${size}.png`));
+ assert.deepEqual([...img.subarray(0,8)],[137,80,78,71,13,10,26,10]);
+ assert.equal(img.readUInt32BE(16),size);
+ assert.equal(img.readUInt32BE(20),size);
+}
 assert.doesNotMatch(app, /Copera|Smart Xerox/);
 // Blue Quire's brand colors must preserve readable action and status contrast.
 const css=fs.readFileSync(path.join(__dirname,'../static/styles.css'),'utf8');

@@ -1222,3 +1222,39 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
   padding: 8px 34px 8px 12px; transition: border-color var(--motion-quick) var(--ease-out), background-color var(--motion-quick) var(--ease-out);
 }
 .preview-tools select:disabled { background-color: var(--surface-soft); color: var(--muted); }
+
+/* Workspace motion choreography: the frame stays put while new content
+   resolves in grouped, short reveals. Operational numbers remain truthful. */
+.workspace-loading { display: grid; gap: 18px; min-height: 340px; }
+.skeleton-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.5fr); gap: 18px; }
+.skeleton-card { display: grid; align-content: center; gap: 14px; min-height: 146px; padding: 24px;
+  border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
+.skeleton-card > span { display: block; height: 12px; border-radius: 6px; background: var(--surface-soft); }
+.skeleton-card > span:first-child { width: 30%; height: 18px; }
+.skeleton-card > span:nth-child(2) { width: 78%; }
+.skeleton-card > span:nth-child(3) { width: 54%; }
+.side-nav button { position: relative; }
+.side-nav button::before { content: ""; position: absolute; inset: 10px auto 10px 0; width: 3px; border-radius: 0 3px 3px 0;
+  background: #b5d6ff; opacity: 0; transform: scaleY(.55); transition: transform 200ms var(--ease-out), opacity 150ms var(--ease-out); }
+.side-nav button.active::before { opacity: 1; transform: scaleY(1); }
+@keyframes card-reveal { from { opacity: 0; transform: translateY(9px) scale(.995); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes metric-reveal { from { opacity: .2; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@media(prefers-reduced-motion:no-preference) {
+  .workspace-enter { animation: none; }
+  .workspace-enter > :not(.counter-board), .workspace-enter > .counter-board > * {
+    animation: card-reveal 300ms var(--ease-out) both;
+    animation-delay: var(--entrance-delay,0ms);
+  }
+  .workspace-enter > :nth-child(2), .workspace-enter > .counter-board > :nth-child(2) { --entrance-delay: 35ms; }
+  .workspace-enter > :nth-child(3), .workspace-enter > .counter-board > :nth-child(3) { --entrance-delay: 70ms; }
+  .workspace-enter > :nth-child(n+4), .workspace-enter > .counter-board > :nth-child(n+4) { --entrance-delay: 105ms; }
+  .workspace-enter .counter-metric dd:first-of-type { animation: metric-reveal 240ms 65ms var(--ease-out) both; }
+  .workspace-enter .counter-metric:nth-child(2) dd:first-of-type { animation-delay: 90ms; }
+  .workspace-enter .counter-metric:nth-child(3) dd:first-of-type { animation-delay: 115ms; }
+  .workspace-enter .counter-metric:nth-child(4) dd:first-of-type { animation-delay: 140ms; }
+  .workspace-loading { animation: veil-enter 180ms 110ms var(--ease-out) both; }
+}
+@media(max-width:760px) { .skeleton-grid { grid-template-columns: 1fr; } .skeleton-card { min-height: 105px; } }
+@media(prefers-reduced-motion:reduce) {
+  .workspace-enter *, .workspace-loading, .side-nav button::before { animation: none !important; transition: none !important; }
+}

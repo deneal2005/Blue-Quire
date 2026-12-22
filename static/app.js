@@ -145,7 +145,7 @@ function icon(name) {
 }
 
 function brandMark() {
-  return '<img class="wordmark-mark" src="/static/icon.svg" alt="">';
+  return '<img class="wordmark-mark" src="/static/brand-192.png" alt="">';
 }
 
 function printerArt() {
@@ -1139,6 +1139,20 @@ async function startOwner() {
   }
 }
 
+const OWNER_VIEW_COPY = {
+    overview: ["Counter overview", "Your next task, recent tickets and shop totals."],
+    orders: ["Orders", "Search and manage customer print orders."],
+    queue: ["Print queue", "Review jobs waiting for a printer or staff action."],
+    payments: ["Payments & reports", "Review receipts, pending amounts, and refunds."],
+    settings: ["Shop settings", "Manage your public profile, prices, and print rules."],
+    agent: ["Local Print Agent", "Connect this shop computer to the secure print queue."],
+    staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
+    platform: ["Platform", "Manage registered shops and platform activity."],
+};
+function ownerViewCopy(view) {
+  return OWNER_VIEW_COPY[view] || ["Your workspace", "Your shop administrator controls which tools you can access."];
+}
+
 function renderOwnerShell() {
   const owner = state.owner;
   if (!owner) return renderOwnerLogin();
@@ -1153,17 +1167,7 @@ function renderOwnerShell() {
   const primaryMobile = nav.filter(([id]) => ["overview", "orders", "queue"].includes(id));
   const shortcuts = primaryMobile.length ? primaryMobile : nav.slice(0, 3);
   const mobileNav = shortcuts.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
-  const titles = {
-    overview: ["Counter overview", "Your next task, recent tickets and shop totals."],
-    orders: ["Orders", "Search and manage customer print orders."],
-    queue: ["Print queue", "Review jobs waiting for a printer or staff action."],
-    payments: ["Payments & reports", "Review receipts, pending amounts, and refunds."],
-    settings: ["Shop settings", "Manage your public profile, prices, and print rules."],
-    agent: ["Local Print Agent", "Connect this shop computer to the secure print queue."],
-    staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
-    platform: ["Platform", "Manage registered shops and platform activity."],
-  };
-  const [title, subtitle] = titles[state.ownerView] || ["Your workspace", "Your shop administrator controls which tools you can access."];
+  const [title, subtitle] = ownerViewCopy(state.ownerView);
   document.title = `${title} | Blue Quire`;
   state.viewEpoch++;
   const initials = (owner.user.name || owner.user.email || "S").slice(0, 1).toUpperCase();
@@ -1218,6 +1222,7 @@ function ownerContent(html) {
   const motionKey = `${state.ownerView}:${state.selectedOrder || ""}:${state.ownerView === "settings" ? state.settingsTab : ""}`;
   const changed = content.dataset.motionKey !== motionKey;
   content.dataset.motionKey = motionKey;
+  content.removeAttribute("aria-busy");
   content.innerHTML = html;
   content.classList.remove("workspace-enter");
   if (changed) content.classList.add("workspace-enter");
@@ -1373,13 +1378,40 @@ function emptyState(title, message) {
   return `<div class="empty-state"><span class="empty-icon">${icon("file")}</span><h3>${esc(title)}</h3><p>${esc(message)}</p></div>`;
 }
 
+// Switch workspace sections without rebuilding the persistent navigation or
+// losing unread badges, sidebar scroll, shop context, or keyboard targets.
+function updateOwnerViewChrome() {
+  const content = document.getElementById("owner-content");
+  const heading = document.querySelector(".admin-heading h1");
+  const description = document.querySelector(".admin-heading p");
+  if (!content || !heading || !description) { renderOwnerShell(); return; }
+  const [title, subtitle] = ownerViewCopy(state.ownerView);
+  state.viewEpoch++;
+  document.title = `${title} | Blue Quire`;
+  heading.textContent = title;
+  description.textContent = subtitle;
+  document.querySelectorAll("[data-owner-view]").forEach(button => {
+    const active = button.dataset.ownerView === state.ownerView;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+  const mobilePrimary = [...document.querySelectorAll(".admin-mobilebar [data-owner-view]")];
+  document.querySelector("[data-more-tools]")?.classList.toggle("active", !mobilePrimary.some(button => button.dataset.ownerView === state.ownerView));
+  if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
+  delete content.dataset.motionKey;
+  content.classList.remove("workspace-enter");
+  content.setAttribute("aria-busy", "true");
+  content.innerHTML = `<div class="workspace-loading" role="status"><span class="sr-only">Loading ${esc(title)}…</span>
+    <div class="skeleton-card" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div class="skeleton-grid" aria-hidden="true"><div class="skeleton-card"><span></span><span></span><span></span></div><div class="skeleton-card"><span></span><span></span><span></span></div></div></div>`;
+}
 function setOwnerView(view) {
   if (!availableOwnerNav().some(([key]) => key === view)) { toast("Your account does not have access to this tool.", "error"); return; }
   clearTimeout(state.orderSearchTimer);
   state.ownerView = view;
   state.selectedOrder = null;
-  renderOwnerShell();
-  // Deliberate nav changes jump to the new heading; background polling never does.
+  updateOwnerViewChrome();
   revealHeading(document.querySelector(".admin-heading h1"));
   void loadOwnerView();
 }
@@ -1440,7 +1472,7 @@ async function loadOrders() {
 
 function openOrder(orderId) {
   clearTimeout(state.orderSearchTimer);
-  if (state.ownerView !== "orders") { state.ownerView = "orders"; renderOwnerShell(); }
+  if (state.ownerView !== "orders") { state.ownerView = "orders"; updateOwnerViewChrome(); }
   state.selectedOrder = orderId;
   void loadOwnerView();
 }
@@ -1642,7 +1674,7 @@ function renderJobWorklist(inventory) {
     document.querySelector('[data-job-group][aria-pressed="true"]')?.focus({ preventScroll: true });
   }));
   document.querySelector("[data-refresh-queue]")?.addEventListener("click", e => { e.currentTarget.disabled = true; void loadOwnerView(); });
-  document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; renderOwnerShell(); void loadOwnerView(); }));
+  document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; updateOwnerViewChrome(); void loadOwnerView(); }));
   document.querySelectorAll("[data-queue-action]").forEach((button) => button.addEventListener("click", () => void queueMutation(button.dataset.job, { action: button.dataset.queueAction })));
   document.querySelectorAll("[data-priority]").forEach((button) => button.addEventListener("click", () => {
     const job = jobs.find((item) => item.id === button.dataset.job);
@@ -1694,7 +1726,7 @@ async function loadPayments() {
     <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
     ${result.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Method</th><th>Transaction reference</th><th>Amount</th><th>State</th><th>Confirmed at</th><th></th></tr></thead><tbody>${paymentRows}</tbody></table></div>` : emptyState("No payments yet", "Verified online and counter collections will appear here.")}</section>
     <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Refund records</h2><p>Counter refunds are recorded by staff; Razorpay refunds are sent securely from the backend.</p></div></div>${refundRows ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Amount</th><th>Reason</th><th>Provider ref.</th><th>State</th><th>Created</th></tr></thead><tbody>${refundRows}</tbody></table></div>` : emptyState("No refunds", "Refunds and counter adjustments will be recorded here.")}</section>`);
-  document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; renderOwnerShell(); void loadOwnerView(); }));
+  document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; updateOwnerViewChrome(); void loadOwnerView(); }));
   document.querySelectorAll("[data-refund-payment]").forEach((button) => button.addEventListener("click", async () => {
     const ctx = viewContext("refund-details");
     try {

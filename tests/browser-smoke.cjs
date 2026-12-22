@@ -58,7 +58,7 @@ child.on("exit",(code,signal)=>{for(const p of pending.values())p.reject(new Err
 function cdp(method,params={},sid=session) {
   return new Promise((resolve,reject)=>{
     const id=++sequence;
-    const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`CDP timeout: ${method}: ${errors}`));},15000);
+    const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`CDP timeout: ${method}: ${errors}`));},method === "Target.createTarget" ? 60000 : 15000);
     pending.set(id,{resolve,reject,timer});
     child.stdio[3].write(JSON.stringify({id,method,params,...(sid?{sessionId:sid}:{})})+"\0");
   });
@@ -89,7 +89,8 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   await cdp("Emulation.setDeviceMetricsOverride",{width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await cdp("Page.navigate",{url:base+"/?shop=browser-ci"});
   await until("document.querySelector('#file-picker') && !document.querySelector('#file-picker').disabled","customer upload");
-  await until("document.title.includes('Blue Quire') && document.querySelector('.wordmark-text strong')?.textContent==='Blue Quire' && document.querySelector('.wordmark-mark')?.naturalWidth>0","customer brand and icon");
+  await until("document.title.includes('Blue Quire') && document.querySelector('.wordmark-text strong')?.textContent==='Blue Quire' && document.querySelector('.wordmark-mark')?.naturalWidth===192","customer brand and icon");
+  assert(await evaluate("fetch('/static/brand-512.png').then(r=>r.ok&&r.headers.get('Content-Type')==='image/png')"),"install icon is served with its declared MIME type");
   const {root}=await cdp("DOM.getDocument");
   const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:"#file-picker"});
   await cdp("DOM.setFileInputFiles",{nodeId,files:[file]});
@@ -152,9 +153,11 @@ const select=(selector,value)=>evaluate(`(()=>{const el=document.querySelector($
   await cdp("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
   assert(await evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches"),"reduced motion preference active");
   await until("document.documentElement.scrollWidth<=window.innerWidth+2","mobile admin no horizontal overflow");
+  await evaluate("window.originalSidebar=document.querySelector('.admin-sidebar')");
   await click('[data-order-lane="payment_verification"]');
   await until("document.querySelector('[data-filter=status]')?.value==='payment_verification'","price review lane routes to filtered tickets");
   assert.equal(await evaluate("getComputedStyle(document.querySelector('#owner-content')).animationName"),"none","reduced-motion preference suppresses route animation");
+  assert(await evaluate("window.originalSidebar===document.querySelector('.admin-sidebar')"),"workspace navigation preserves the sidebar DOM");
   await click("[data-clear-filters]");
   await until("document.querySelector('[data-ticket-open]')","clear filters reveals real synthetic ticket");
   await click("[data-more-tools]");
