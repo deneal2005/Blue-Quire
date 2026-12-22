@@ -232,3 +232,5 @@
 @keyframes pf-grow { from { transform: scaleY(0); } }
 @keyframes pf-widen { from { transform: scaleX(0); } }
 @keyframes pf-slide { from { transform: translateX(48px); opacity: 0; } }
+.pf-secure { display: flex; gap: 16px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.pf-secure p { margin: 3px 0 0; }

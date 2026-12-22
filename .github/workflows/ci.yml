@@ -132,7 +132,7 @@ jobs:
             sleep 1
           done
           test "$healthy" = true
-          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
+          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/signup", "/reset", "/static/account.js", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
           docker stop --time 45 copera-ci-smoke
       - name: Exercise the actual browser customer and admin flow
         run: |

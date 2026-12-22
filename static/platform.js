@@ -35,7 +35,7 @@ window.PlatformConsole = (() => {
 
   const STATUS = { active: ["Paid", "good"], trial: ["Free month", "info"], due: ["Payment due", "warn"], free: ["Free", "quiet"] };
   function planBadge(shop) {
-    const [label, tone] = shop.status !== "active" ? ["Suspended", "bad"] : STATUS[shop.plan.status];
+    const [label, tone] = shop.status !== "active" ? ["Suspended", "bad"] : !shop.approved_at ? ["Waiting", "warn"] : STATUS[shop.plan.status];
     return `<span class="pf-badge ${tone}">${esc(label)}</span>`;
   }
   // The tone belongs to the limit that is actually close, not to both.
@@ -56,6 +56,7 @@ window.PlatformConsole = (() => {
     const soon = iso => iso && new Date(iso) - Date.now() < 7 * 864e5;
     return shopList().filter(shop => shop.status === "active").map(shop => {
       const p = shop.plan;
+      if (!shop.approved_at) return { shop, rank: -1, tone: "info", text: `Signed up on ${day(shop.created_at)}. Call and approve.`, approve: true };
       if (p.status === "due") return { shop, rank: 0, tone: "bad", text: `${p.plan_name} payment is due. Drops to Free on ${day(p.ends_at)}.`, pay: { plan_id: p.plan_id } };
       if (p.level === "paused") return { shop, rank: 1, tone: "bad", text: `New orders are paused. ${closest(p).text}.`, pay: requestPay(p) };
       if (p.requested_plan_id) return { shop, rank: 2, tone: "info", text: `Asked for ${requestName(p.requested_plan_id)} on ${day(p.requested_at)}.`, pay: requestPay(p) };
@@ -182,7 +183,8 @@ window.PlatformConsole = (() => {
   function overview() {
     const b = billing(), t = b.totals, a = data().analytics, last = b.months.at(-2), now = b.months.at(-1), items = followUps();
     const recent = b.payments.filter(p => !p.voided_at).slice(0, 4), biggest = Math.max(1, ...b.mix.map(m => m.shops));
-    return `<div class="pf-toolbar"><div class="pf-segment" role="group" aria-label="Chart period">${[6, 12].map(n => `<button type="button" data-range="${n}" aria-pressed="${ui.range === n}">${n} months</button>`).join("")}</div><span class="pf-asof">Updated ${esc(dateTime(data().as_of))}</span></div>
+    const secure = state.owner.user.two_step ? "" : `<section class="pf-card pf-secure"><div><strong>Protect this account</strong><p>It can open every shop. Add a code from your phone to the sign-in.</p></div><button type="button" class="btn secondary small" data-change-password>Set up two-step sign-in</button></section>`;
+    return `${secure}<div class="pf-toolbar"><div class="pf-segment" role="group" aria-label="Chart period">${[6, 12].map(n => `<button type="button" data-range="${n}" aria-pressed="${ui.range === n}">${n} months</button>`).join("")}</div><span class="pf-asof">Updated ${esc(dateTime(data().as_of))}</span></div>
       <section class="pf-card pf-hero" aria-labelledby="mrr-title"><div class="pf-hero-main"><h2 id="mrr-title">Monthly recurring revenue</h2>
         <p class="pf-hero-number">${figure(t.mrr_paise, "rupees")}</p>${change(t.mrr_paise, last.mrr_paise, `the end of ${monthName(last.month, true)}`)}
         ${t.income_total_paise ? "" : `<p class="pf-start">No shop has paid yet. Record a shop’s first payment and your revenue starts here.</p>`}${chart("mrr")}</div>
@@ -192,8 +194,8 @@ window.PlatformConsole = (() => {
           ["In their free month", figure(t.trial_shops), "Not counted as revenue"],
           ["Average per paying shop", figure(t.paying_shops ? Math.round(t.mrr_paise / t.paying_shops / 100) * 100 : 0, "rupees"), "per month"],
         ])}</div></section>
-      <div class="pf-columns"><section class="pf-card">${head("Follow up", items.length ? "Payments, upgrades and limits that need you." : "")}
-        ${items.length ? `<ul class="pf-list">${items.slice(0, 6).map(item => `<li><button type="button" class="pf-row-main" data-shop-open="${esc(item.shop.id)}"><i class="pf-tone ${item.tone}"></i><span><strong>${esc(item.shop.name)}</strong><small>${esc(item.text)}</small></span></button><button type="button" class="btn secondary small" data-pay="${esc(item.shop.id)}" data-plan="${esc(item.pay.plan_id || "")}" data-kind="${item.pay.kind || "plan"}">Record payment</button></li>`).join("")}</ul>${items.length > 6 ? `<button type="button" class="pf-link" data-go="shops">See all shops</button>` : ""}`
+      <div class="pf-columns"><section class="pf-card">${head("Follow up", items.length ? "New shops, payments and limits that need you." : "")}
+        ${items.length ? `<ul class="pf-list">${items.slice(0, 6).map(item => `<li><button type="button" class="pf-row-main" data-shop-open="${esc(item.shop.id)}"><i class="pf-tone ${item.tone}"></i><span><strong>${esc(item.shop.name)}</strong><small>${esc(item.text)}</small></span></button>${item.approve ? `<button type="button" class="btn secondary small" data-shop-open="${esc(item.shop.id)}">Review</button>` : `<button type="button" class="btn secondary small" data-pay="${esc(item.shop.id)}" data-plan="${esc(item.pay.plan_id || "")}" data-kind="${item.pay.kind || "plan"}">Record payment</button>`}</li>`).join("")}</ul>${items.length > 6 ? `<button type="button" class="pf-link" data-go="shops">See all shops</button>` : ""}`
           : `<p class="pf-empty">Nobody needs a follow-up. Renewals, upgrade requests and shops near their limit appear here.</p>`}</section>
         <section class="pf-card">${head("Income received", "By the month you received it.", `<ul class="pf-legend"><li><i class="one"></i>Plans</li><li><i class="two"></i>Extra orders</li></ul>`)}${chart("income")}</section></div>
       <div class="pf-columns"><section class="pf-card">${head("Shops by plan", "Shops in their free month are not included.")}
@@ -209,7 +211,7 @@ window.PlatformConsole = (() => {
   }
 
   const FILTERS = [
-    ["all", "All", () => true], ["paid", "Paid", s => s.plan.status === "active"], ["trial", "Free month", s => s.plan.status === "trial"],
+    ["all", "All", () => true], ["waiting", "Waiting", s => !s.approved_at && s.status === "active"], ["paid", "Paid", s => s.plan.status === "active"], ["trial", "Free month", s => s.plan.status === "trial" && !!s.approved_at],
     ["free", "Free", s => s.plan.status === "free"], ["due", "Payment due", s => s.plan.status === "due"],
     ["limit", "Near limit", s => s.plan.level !== "ok"], ["suspended", "Suspended", s => s.status !== "active"],
   ];
@@ -218,7 +220,7 @@ window.PlatformConsole = (() => {
     const test = FILTERS.find(f => f[0] === ui.filter)[2];
     const rows = shopList().filter(shop => matches(shop) && test(shop)).sort((a, b) => b.plan.mrr_paise - a.plan.mrr_paise || closest(b.plan).percent - closest(a.plan).percent || a.name.localeCompare(b.name));
     return rows.length ? rows.map(shop => `<tr><td><button type="button" class="pf-shop" data-shop-open="${esc(shop.id)}"><span class="pf-mark" aria-hidden="true">${esc(shop.name.slice(0, 1).toUpperCase())}</span><span><strong>${esc(shop.name)}</strong><small>/${esc(shop.slug)}</small></span></button></td>
-      <td>${planBadge(shop)}${shop.plan.ends_at ? `<small class="nowrap">${esc(shop.plan.plan_name)}, until ${day(shop.plan.ends_at)}</small>` : ""}</td><td>${meter(shop.plan, "order")}</td><td>${meter(shop.plan, "page")}</td><td class="num">${shop.plan.mrr_paise ? rupees(shop.plan.mrr_paise) : "—"}</td><td class="nowrap">${fullDay(shop.created_at)}</td></tr>`).join("")
+      <td>${planBadge(shop)}${shop.plan.ends_at && shop.approved_at ? `<small class="nowrap">${esc(shop.plan.plan_name)}, until ${day(shop.plan.ends_at)}</small>` : ""}</td><td>${meter(shop.plan, "order")}</td><td>${meter(shop.plan, "page")}</td><td class="num">${shop.plan.mrr_paise ? rupees(shop.plan.mrr_paise) : "—"}</td><td class="nowrap">${fullDay(shop.created_at)}</td></tr>`).join("")
       : `<tr><td colspan="6"><p class="pf-empty">No shops match. Try another filter or name.</p></td></tr>`;
   }
   function shops() {
@@ -233,8 +235,8 @@ window.PlatformConsole = (() => {
     return `<section class="pf-card">${head("Plans", "Changes apply to every shop on the plan straight away, and to the public pricing page.", `<a class="pf-link" href="/pricing" target="_blank" rel="noopener">View pricing page</a>`)}
       <ul class="pf-plans">${b.plans.map(plan => { const mix = b.mix.find(m => m.plan_id === plan.id); return `<li><h3>${esc(plan.name)}</h3><p class="pf-plan-price">${rupees(plan.price_paise)}<small> a month</small></p><p>${count(plan.monthly_orders)} orders<br>${count(plan.monthly_pages)} pages</p><p class="pf-plan-shops">${plural(mix.shops, "shop")}${mix.mrr_paise ? `, ${rupees(mix.mrr_paise)} a month` : ""}</p><button type="button" class="btn secondary small" data-edit-plan="${esc(plan.id)}" aria-label="Edit ${esc(plan.name)}">Edit</button></li>`; }).join("")}</ul></section>
       <section class="pf-card">${head("Billing rules", "A page is one printed side, and copies count. Whichever limit a shop reaches first applies.", `<button type="button" class="btn secondary small" data-edit-rules>Edit rules</button>`)}
-      <dl class="pf-rules"><div><dt>Free start for new shops</dt><dd>${plural(r.trial_days, "day")} on ${esc(planById(r.trial_plan_id).name)} limits</dd></div><div><dt>Extra pack</dt><dd>${count(r.extra_orders)} orders and ${count(r.extra_pages)} pages for ${rupees(r.extra_price_paise)}</dd></div><div><dt>Warn the owner at</dt><dd>${r.warn_percent}% used</dd></div><div><dt>Pause new orders at</dt><dd>${r.pause_percent}% used</dd></div><div><dt>Late payment</dt><dd>Keeps the plan for ${plural(r.grace_days, "day")}</dd></div></dl>
-      ${r.payment_instructions ? `<p class="pf-instructions"><strong>Shown to owners:</strong> ${esc(r.payment_instructions)}</p>` : `<p class="pf-instructions warn">Shops cannot see how to pay you yet. Add your UPI ID or bank details in the rules.</p>`}</section>
+      <dl class="pf-rules"><div><dt>Free start for new shops</dt><dd>${plural(r.trial_days, "day")} on ${esc(planById(r.trial_plan_id).name)} limits</dd></div><div><dt>Extra pack</dt><dd>${count(r.extra_orders)} orders and ${count(r.extra_pages)} pages for ${rupees(r.extra_price_paise)}</dd></div><div><dt>Warn the owner at</dt><dd>${r.warn_percent}% used</dd></div><div><dt>Pause new orders at</dt><dd>${r.pause_percent}% used</dd></div><div><dt>New shops</dt><dd>${r.signups_open ? "Can sign up by themselves" : "Added only by you"}</dd></div><div><dt>Your UPI ID</dt><dd>${esc(r.upi_id || "Not set")}</dd></div><div><dt>Late payment</dt><dd>Keeps the plan for ${plural(r.grace_days, "day")}</dd></div></dl>
+      ${r.upi_id && !r.payment_instructions ? "" : r.payment_instructions ? `<p class="pf-instructions"><strong>Shown to owners:</strong> ${esc(r.payment_instructions)}</p>` : `<p class="pf-instructions warn">Shops cannot see how to pay you yet. Add your UPI ID or bank details in the rules.</p>`}</section>
       <section class="pf-card">${head("Payments from shops", `${rupees(b.totals.income_total_paise)} received in total.${b.payments.length === 200 ? " Showing the latest 200; the CSV has all of them." : ""}`, b.payments.length ? `<a class="btn secondary small" href="/api/super-admin/payments.csv" download>Download CSV</a>` : "")}
       ${b.payments.length ? paymentTable(ui.allPayments ? b.payments : b.payments.slice(0, 20)) + (b.payments.length > 20 && !ui.allPayments ? `<button type="button" class="pf-link" data-all-payments="1">Show ${count(b.payments.length - 20)} more</button>` : "") : `<p class="pf-empty">No payments yet. When a shop pays you, choose Record payment.</p>`}</section>`;
   }
@@ -352,23 +354,37 @@ window.PlatformConsole = (() => {
     const r = billing().rules, input = (name, label, min, max, value = r[name], step = 1) => `<label class="field"><span>${label}</span><input name="${name}" type="number" min="${min}" max="${max}" step="${step}" value="${value}" required></label>`;
     showModal("Billing rules", `<form class="settings-form" data-rules-form><div class="field-row three">${input("extra_orders", "Extra pack orders", 1, 100000)}${input("extra_pages", "Extra pack pages", 1, 10000000)}${input("extra_price", "Extra pack price (₹)", 0, 1000000, r.extra_price_paise / 100, .01)}</div>
       <div class="field-row">${input("trial_days", "Free days for new shops", 0, 365)}${input("grace_days", "Late payment days", 0, 60)}</div><div class="field-row">${input("warn_percent", "Warn owner at (% used)", 1, 100)}${input("pause_percent", "Pause new orders at (% used)", 100, 1000)}</div>
-      <label class="field"><span>How shops pay you</span><textarea name="payment_instructions" maxlength="500" placeholder="For example: pay by UPI to your-id@bank, then send the reference on WhatsApp.">${esc(r.payment_instructions)}</textarea></label>${formEnd("Save rules")}</form>`);
+      <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(r.upi_id)}" placeholder="yourname@okaxis"><small class="micro">Shops that ask for a plan see a UPI QR with the exact amount.</small></label>
+      <label class="checkbox-line"><input name="signups_open" type="checkbox" ${r.signups_open ? "checked" : ""}> Let new shops sign up by themselves. You approve each one.</label>
+      <label class="field"><span>Payment note for shops (optional)</span><textarea name="payment_instructions" maxlength="500" placeholder="For example: pay by UPI to your-id@bank, then send the reference on WhatsApp.">${esc(r.payment_instructions)}</textarea></label>${formEnd("Save rules")}</form>`);
     submitForm(document.querySelector("[data-rules-form]"), values => send("billing-rules", "PATCH", {
       ...Object.fromEntries(["trial_days", "extra_orders", "extra_pages", "warn_percent", "pause_percent", "grace_days"].map(name => [name, Number(values.get(name))])),
       extra_price_paise: toPaise(values.get("extra_price")), payment_instructions: values.get("payment_instructions"),
+      upi_id: values.get("upi_id").trim(), signups_open: values.has("signups_open"),
     }), "Rules saved.");
   }
 
   function openShop(id) {
     const shop = shopList().find(item => item.id === id), p = shop.plan, payments = billing().payments.filter(item => item.shop_id === id);
     const line = p.status === "trial" ? `Free month on ${p.plan_name} limits until ${fullDay(p.ends_at)}` : p.status === "due" ? `${p.plan_name} is unpaid. It drops to Free on ${fullDay(p.ends_at)}` : p.status === "active" ? `${p.plan_name} is paid until ${fullDay(p.ends_at)}` : p.lapsed_plan_id ? `Free. ${planById(p.lapsed_plan_id).name} was not renewed` : "Free plan";
+    const waiting = !shop.approved_at && shop.status === "active";
+    const contact = `<dl class="pf-rules"><div><dt>Owner</dt><dd>${esc(shop.owner_name || "Not given")}</dd></div><div><dt>Phone</dt><dd>${shop.phone ? `<a href="tel:${esc(shop.phone)}">${esc(shop.phone)}</a>` : "Not given"}</dd></div><div><dt>Address</dt><dd>${esc(shop.address || "Not given")}</dd></div></dl>`;
+    if (waiting) {
+      showModal(shop.name, `<div class="pf-drawer-body"><p class="pf-drawer-plan">${planBadge(shop)} <span>Signed up on ${fullDay(shop.created_at)}.</span></p>
+        <p>Call the owner and check that this is a real print shop. Customers will send it private documents.</p>${contact}
+        <div class="detail-actions"><button type="button" class="btn accent" data-approve="${esc(id)}">Approve shop</button><button type="button" class="btn secondary" data-status="${esc(id)}">Reject</button></div>
+        <p class="micro">Approving opens the order page and starts the ${plural(billing().rules.trial_days, "free day")}. Rejecting suspends the shop.</p></div>`);
+      state.modal.classList.add("pf-drawer");
+      return;
+    }
     showModal(shop.name, `<div class="pf-drawer-body"><p class="pf-drawer-plan">${planBadge(shop)} <span>${esc(line)}.</span></p>${p.next_plan_id ? `<p class="micro">${esc(planById(p.next_plan_id).name)} is paid and starts on ${fullDay(p.next_starts_at)}.</p>` : ""}
       ${p.requested_plan_id ? `<p class="pf-instructions">The owner asked for ${esc(requestName(p.requested_plan_id))} on ${day(p.requested_at)}.</p>` : ""}
       <section><h3>Used this period</h3><div class="pf-usage"><div><span>Orders</span>${meter(p, "order")}</div><div><span>Pages</span>${meter(p, "page")}</div></div><p class="micro">${p.extra_orders ? `Includes ${count(p.extra_orders)} extra orders and ${count(p.extra_pages)} extra pages. ` : ""}New orders pause at ${billing().rules.pause_percent}% of either limit. Resets ${fullDay(p.resets_at)}.</p></section>
       <div class="detail-actions"><button type="button" class="btn accent" data-pay="${esc(id)}" data-plan="${esc(requestPay(p).plan_id || (p.plan_id === "free" ? "" : p.plan_id))}">Record payment</button><button type="button" class="btn secondary" data-pay="${esc(id)}" data-kind="extra">Add extra orders</button></div>
       <section><h3>Shop</h3><dl class="pf-rules"><div><dt>Joined</dt><dd>${fullDay(shop.created_at)}</dd></div><div><dt>Lifetime orders</dt><dd>${count(shop.order_count)}</dd></div><div><dt>Last order</dt><dd>${shop.last_order_at ? fullDay(shop.last_order_at) : "None yet"}</dd></div><div><dt>Collected from customers</dt><dd>${rupees(shop.net_paise)}</dd></div></dl></section>
+      <section><h3>Contact</h3>${contact}</section>
       <section><h3>Payments</h3>${payments.length ? paymentTable(payments, false) : `<p class="pf-empty">No payments from this shop yet.</p>`}</section>
-      <section class="pf-drawer-end"><button type="button" class="btn secondary" data-workspace="${esc(id)}">Open shop workspace</button><button type="button" class="btn ${shop.status === "active" ? "danger" : "secondary"}" data-status="${esc(id)}">${shop.status === "active" ? "Suspend shop" : "Activate shop"}</button><p class="micro">Opening the workspace is recorded in the audit trail.</p></section></div>`);
+      <section class="pf-drawer-end"><button type="button" class="btn secondary" data-workspace="${esc(id)}">Open shop workspace</button><button type="button" class="btn secondary" data-owner-link="${esc(id)}">Owner password link</button><button type="button" class="btn ${shop.status === "active" ? "danger" : "secondary"}" data-status="${esc(id)}">${shop.status === "active" ? "Suspend shop" : "Activate shop"}</button><p class="micro">Opening the workspace is recorded in the audit trail.</p></section></div>`);
     state.modal.classList.add("pf-drawer");
   }
   function openStatus(id) {
@@ -397,6 +413,18 @@ window.PlatformConsole = (() => {
     catch (error) { button.disabled = false; toast(error.message, "error"); }
   }
 
+  async function approve(id, button) {
+    button.disabled = true;
+    try { await send(`shops/${encodeURIComponent(id)}/approve`, "POST", {}); closeModal(); toast("Shop approved. Customers can order now.", "success"); await load(); }
+    catch (error) { button.disabled = false; toast(error.message, "error"); }
+  }
+  async function ownerLink(id, button) {
+    const shop = shopList().find(item => item.id === id);
+    button.disabled = true;
+    try { window.AccountPages.showResetLink(await send(`shops/${encodeURIComponent(id)}/owner-reset-link`, "POST", {}), shop.owner_name || "the shop owner", shop.phone); }
+    catch (error) { button.disabled = false; toast(error.message, "error"); }
+  }
+
   // One delegated handler covers the page, the drawer and every re-render.
   const ACTIONS = {
     platformView: v => go(v), go: v => go(v), platformRefresh: () => void load(), platformLogout: (_, b) => void signOut(b), changePassword: () => showChangePassword(),
@@ -404,7 +432,7 @@ window.PlatformConsole = (() => {
     filter: v => { ui.filter = v; render(); document.querySelector(`[data-filter="${v}"]`)?.focus({ preventScroll: true }); },
     allPayments: () => { ui.allPayments = true; render(); },
     shopOpen: v => openShop(v), pay: (v, b) => openPayment(v, b.dataset.plan, b.dataset.kind), void: v => openVoid(v), editPlan: v => openPlan(v), editRules: () => openRules(),
-    workspace: (v, b) => void openWorkspace(v, b), status: v => openStatus(v), createShopOpen: () => openCreateShop(),
+    workspace: (v, b) => void openWorkspace(v, b), status: v => openStatus(v), approve: (v, b) => void approve(v, b), ownerLink: (v, b) => void ownerLink(v, b), createShopOpen: () => openCreateShop(),
   };
   document.addEventListener("click", event => {
     const button = event.target.closest?.("button");
@@ -449,5 +477,5 @@ window.PlatformConsole = (() => {
     } finally { ui.busy = false; refresh?.classList.remove("spinning"); }
   }
 
-  return { renderShell, load };
+  return { renderShell, load, refreshView: render };
 })();

@@ -10,6 +10,8 @@ Build the mobile-first QR ordering and shop operations system described in the u
 - This workspace is empty and the adjacent Rent Mate project is unrelated; do not import its code or data.
 - Runtime available here is Python 3.13 with the standard library and SQLite; Node, PostgreSQL, and Docker are absent. Use a dependency-free Python HTTP service and SQLite for a runnable single-instance installation. All business records are tenant-scoped. The database module is an explicit seam for a PostgreSQL adapter before multi-instance/higher-concurrency deployment.
 - Razorpay is real and credential-gated: no test success is fabricated. Counter payment is available when enabled. Payment state changes only after server-side verification or an authorized staff record.
+- Direct UPI has no gateway or callback. A customer's "I have paid" is a claim that alerts the shop and never changes payment state. Only the shop owner can change the shop's UPI ID, and each change is audited.
+- New shops stay closed to customers until a platform administrator approves them, because they receive private documents.
 - Customer tracking uses a random, unguessable bearer secret in addition to the human-readable ticket. Customers never receive private document URLs in public status responses.
 - CUPS/Linux printing uses installed OS commands. Windows printing uses a configured local PDF print bridge and must be hardware-validated on the target machine.
 - DOC/DOCX conversion is only enabled when LibreOffice is installed; otherwise the upload fails clearly. Page estimates that cannot be verified are flagged for staff review.

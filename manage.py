@@ -19,6 +19,7 @@ from smarth_xerox import config
 from smarth_xerox.accounts import create_super_admin, log_action, normalized_email, setup_shop
 from smarth_xerox.db import atomic, connect, migrate
 from smarth_xerox.security import password_hash
+from smarth_xerox.signin import clear_two_step
 
 BUNDLE_VERSION = 1
 BUNDLE_DB = "database.sqlite3"
@@ -310,6 +311,7 @@ def reset_user_password(conn: sqlite3.Connection, email: str, password: str) -> 
         if user["disabled"]:
             raise ValueError("This user is disabled. Review their account status; offline recovery does not bypass suspension.")
         conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hashed, user["id"]))
+        clear_two_step(conn, user["id"])  # recovery also covers a lost phone
         revoked = conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],)).rowcount
         log_action(conn, None, None, "account.password_reset_offline", "user", user["id"],
                    {"sessions_revoked": revoked})
@@ -327,7 +329,7 @@ def _offline_recovery(service_stopped: bool) -> None:
     password = _prompt_password("New password (12–256 characters): ")
     with closing(connect()) as conn:
         revoked = reset_user_password(conn, email, password)
-    print(f"Password replaced; {revoked} existing session(s) revoked. The account's role and status are unchanged.")
+    print(f"Password replaced; {revoked} existing session(s) revoked and two-step sign-in turned off. The account's role and status are unchanged.")
 
 
 def _account_command(command: str) -> None:

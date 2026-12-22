@@ -1328,3 +1328,62 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
 }
 @media(prefers-reduced-motion:no-preference) { .workspace-enter .usage-fill { transform-origin:left; animation:usage-grow .55s .1s cubic-bezier(.22,1,.36,1) both; } }
 @keyframes usage-grow { from { transform:scaleX(0); } }
+
+/* Sign-up, password links, UPI payment and first-run setup */
+.account-card { width: min(100%, 620px); margin: 32px auto; padding: clamp(22px, 5vw, 40px); }
+.account-card h1 { margin: 0 0 6px; font-size: clamp(27px, 5vw, 36px); font-weight: 720; letter-spacing: -.035em; }
+.account-card > p { color: var(--ink-soft); }
+.account-card form { margin-top: 24px; }
+.account-card .checkbox-line span { flex: 1; }
+.form-error { margin: 0; color: #a13a2c; font-size: 14px; }
+.form-error:empty { display: none; }
+.login-help { margin-top: 18px; font-size: 14px; }
+.login-help summary { cursor: pointer; color: var(--accent-hover); min-height: 28px; }
+.login-help p { margin: 6px 0 0; color: var(--ink-soft); }
+.security-row { display: flex; gap: 14px; align-items: center; justify-content: space-between; padding: 14px 16px; margin-bottom: 22px; border-radius: 14px; background: var(--surface-soft); }
+.security-row h3 { margin: 0; font-size: 15px; }
+.security-row p { margin: 4px 0 0; }
+.security-row .btn { flex: none; }
+.pay-qr { display: block; margin: 14px auto; border-radius: 8px; }
+.recovery-codes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 18px; }
+.upi-panel { margin: 20px 0; padding: 20px; border: 1px solid var(--line-strong); border-radius: 16px; }
+.upi-panel h2 { margin: 0 0 14px; font-size: 20px; text-align: center; }
+.upi-panel form { display: grid; gap: 12px; margin-top: 16px; }
+.upi-id { margin: 0; text-align: center; overflow-wrap: anywhere; }
+/* A phone cannot scan its own screen, and a computer has no UPI app to open. */
+.upi-open { display: none; }
+@media (hover: none) and (pointer: coarse) { .upi-open { display: inline-flex; } .upi-panel .pay-qr, .plan-pay .pay-qr { display: none; } }
+.plan-pay { display: flex; gap: 20px; align-items: center; margin-top: 14px; }
+.plan-pay .pay-qr { margin: 0; }
+.setup-card h2 { margin: 0; font-size: 21px; letter-spacing: -.02em; }
+.setup-card > p { margin: 4px 0 0; color: var(--muted); }
+.setup-card ol { list-style: none; margin: 14px 0 0; padding: 0; }
+.setup-card li { display: flex; gap: 14px; align-items: center; padding: 13px 0; border-top: 1px solid var(--line); }
+.setup-card li > div { flex: 1; min-width: 0; }
+.setup-card small { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; }
+.setup-card .btn { flex: none; }
+.setup-mark { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border: 1.5px solid var(--line-strong); border-radius: 50%; }
+.setup-card .done { color: var(--muted); }
+.setup-card .done strong { font-weight: 500; }
+.setup-card .done .setup-mark { border-color: transparent; background: var(--success-soft); color: var(--success); }
+.setup-mark .icon { width: 15px; height: 15px; }
+.alert-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.poster { padding: 26px 20px; border: 1px solid var(--line); border-radius: 14px; background: #fff; color: #000; text-align: center; }
+.poster-shop { margin: 0; font-size: 22px; font-weight: 650; }
+.poster h3 { margin: 4px 0 12px; font-size: 42px; font-weight: 800; letter-spacing: -.04em; line-height: 1.05; }
+.poster img { width: min(100%, 250px); height: auto; }
+.poster ol { display: inline-grid; gap: 6px; margin: 14px 0; padding-left: 22px; text-align: left; font-size: 16px; }
+.poster-link { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.poster-brand { margin: 12px 0 0; font-size: 12px; color: #444; }
+@media (max-width: 480px) { .plan-pay { display: block; } .setup-card li { flex-wrap: wrap; } .setup-card li .btn { margin-left: 38px; } .security-row { display: block; } .security-row .btn { margin-top: 12px; } }
+@media print {
+  body.printing-poster > :not(.modal-backdrop), .printing-poster .modal-head, .printing-poster .detail-actions { display: none !important; }
+  .printing-poster .modal-backdrop { position: static; padding: 0; background: none; }
+  .printing-poster .modal { width: 100%; max-width: none; max-height: none; padding: 0; border: 0; box-shadow: none; overflow: visible; }
+  .printing-poster .poster { border: 0; padding: 10mm 0 0; }
+  .printing-poster .poster-shop { font-size: 34pt; }
+  .printing-poster .poster h3 { font-size: 66pt; }
+  .printing-poster .poster img { width: 118mm; }
+  .printing-poster .poster ol { font-size: 20pt; }
+  .printing-poster .poster-link { font-size: 14pt; }
+}

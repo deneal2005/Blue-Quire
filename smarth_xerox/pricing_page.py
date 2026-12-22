@@ -33,7 +33,8 @@ def render_pricing_html(template: bytes) -> bytes:
     finally:
         conn.close()
     email = os.getenv("SMX_SUPPORT_EMAIL", "").strip()
-    contact = f"mailto:{escape(email, quote=True)}?subject=Blue%20Quire%20for%20my%20shop" if _EMAIL.fullmatch(email) else "/legal#support"
+    support = f"mailto:{escape(email, quote=True)}?subject=Blue%20Quire%20for%20my%20shop" if _EMAIL.fullmatch(email) else "/legal#support"
+    contact = "/signup" if policy["signups_open"] else support
     values = {
         "PLANS": "".join(_card(plan, policy["trial_plan_id"], contact) for plan in catalog.values()),
         "CONTACT": contact,

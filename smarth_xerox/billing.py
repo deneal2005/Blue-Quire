@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from .accounts import log_action, notify
 from .db import atomic_operation, now_iso
+from .upi import clean_upi_id, payment_request
 
 IST = ZoneInfo("Asia/Kolkata")
 MONTH_CHOICES = (1, 3, 6, 12)
@@ -66,12 +67,14 @@ def plans(conn) -> dict[str, dict]:
 def rules(conn) -> dict:
     row = dict(conn.execute("SELECT * FROM billing_rules WHERE id = 1").fetchone())
     row.pop("id")
+    row["signups_open"] = bool(row["signups_open"])
     return row
 
 
 def start_trial(conn, shop_id: str) -> None:
     now = datetime.now(timezone.utc)
-    conn.execute("INSERT INTO shop_billing(shop_id, trial_started_at, trial_ends_at) VALUES (?, ?, ?)",
+    conn.execute("INSERT INTO shop_billing(shop_id, trial_started_at, trial_ends_at) VALUES (?, ?, ?) "
+                 "ON CONFLICT(shop_id) DO UPDATE SET trial_started_at = excluded.trial_started_at, trial_ends_at = excluded.trial_ends_at",
                  (shop_id, _iso(now), _iso(now + timedelta(days=rules(conn)["trial_days"]))))
 
 
@@ -155,7 +158,9 @@ def shop_state(conn, shop_id: str, now: datetime | None = None, catalog: dict | 
 
 
 def accepting_orders(conn, shop_id: str) -> bool:
-    return shop_state(conn, shop_id)["level"] != "paused"
+    """New orders need an approved shop that is within its plan."""
+    approved = conn.execute("SELECT approved_at FROM shops WHERE id = ?", (shop_id,)).fetchone()[0]
+    return bool(approved) and shop_state(conn, shop_id)["level"] != "paused"
 
 
 def record_order_usage(conn, shop_id: str, order_id: str) -> None:
@@ -307,6 +312,12 @@ def update_rules(conn, payload: dict, actor_id: str) -> None:
     if not isinstance(text, str) or len(text.strip()) > 500:
         raise ValueError("Payment instructions must be 500 characters or fewer.")
     values["payment_instructions"] = text.strip()
+    current = rules(conn)
+    values["upi_id"] = clean_upi_id(payload.get("upi_id", current["upi_id"]))
+    signups = payload.get("signups_open", current["signups_open"])
+    if not isinstance(signups, bool):
+        raise ValueError("Choose whether new shops can sign up.")
+    values["signups_open"] = int(signups)
     conn.execute(f"UPDATE billing_rules SET {', '.join(name + ' = ?' for name in values)} WHERE id = 1", tuple(values.values()))
     log_action(conn, None, actor_id, "billing.rules_changed", "billing_rules", "1", values)
 
@@ -324,7 +335,7 @@ def _paying_entry(entries: list[dict], stamp: str) -> dict | None:
 def platform_overview(conn, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     catalog, policy, stamp = plans(conn), rules(conn), _iso(now)
-    shops = conn.execute("SELECT id, name, created_at FROM shops").fetchall()
+    shops = conn.execute("SELECT id, name, created_at, approved_at FROM shops").fetchall()
     ledger = [dict(row) for row in conn.execute(
         "SELECT p.*, s.name AS shop_name FROM platform_payments p JOIN shops s ON s.id = p.shop_id ORDER BY p.received_on DESC, p.created_at DESC")]
     valid = [entry for entry in ledger if not entry["voided_at"]]
@@ -368,7 +379,8 @@ def platform_overview(conn, now: datetime | None = None) -> dict:
         "payments": ledger[:200],
         "totals": {
             "mrr_paise": months[-1]["mrr_paise"], "paying_shops": len(paying),
-            "trial_shops": sum(state["status"] == "trial" for state in states.values()),
+            "trial_shops": sum(states[row["id"]]["status"] == "trial" and bool(row["approved_at"]) for row in shops),
+            "waiting_shops": sum(not row["approved_at"] for row in shops),
             "income_month_paise": months[-1]["plans_paise"] + months[-1]["extras_paise"],
             "income_total_paise": sum(entry["amount_paise"] for entry in valid),
         },
@@ -376,9 +388,15 @@ def platform_overview(conn, now: datetime | None = None) -> dict:
 
 
 def owner_overview(conn, shop_id: str) -> dict:
-    policy = rules(conn)
+    policy, catalog = rules(conn), plans(conn)
+    usage = shop_state(conn, shop_id, policy=policy)
+    wanted, pay = usage["requested_plan_id"], None
+    if wanted and policy["upi_id"]:
+        slug = conn.execute("SELECT slug FROM shops WHERE id = ?", (shop_id,)).fetchone()[0]
+        price = policy["extra_price_paise"] if wanted == "extra" else catalog[wanted]["price_paise"]
+        pay = payment_request(policy["upi_id"], "Blue Quire", price, f"BQ {slug[:20]}") if price else None
     return {
-        "usage": shop_state(conn, shop_id, policy=policy), "plans": list(plans(conn).values()),
+        "usage": usage, "plans": list(catalog.values()), "pay": pay,
         "rules": {name: policy[name] for name in ("extra_orders", "extra_pages", "extra_price_paise", "pause_percent", "payment_instructions")},
         "payments": [dict(row) for row in conn.execute(
             "SELECT id, kind, plan_id, months, orders, pages, amount_paise, method, received_on, period_start, period_end "

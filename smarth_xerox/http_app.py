@@ -26,16 +26,19 @@ from .billing import (BillingNotFound, accepting_orders, count_pages, owner_over
                       update_rules, void_payment)
 from .db import atomic, connect, migrate, now_iso
 from .documents import add_document, document_path
-from .orders import (create_draft, create_order, draft_documents, find_draft,
+from .orders import (cancel_by_customer, create_draft, create_order, draft_documents, find_draft,
                      finalize_page_count_review, quote_draft, update_document_settings, tracking_order)
 from .payments import (PaymentGatewayError, create_razorpay_attempt, mark_counter_paid,
-                       create_refund, process_webhook, verify_callback)
+                       create_refund, process_webhook, report_upi_payment, upi_request, verify_callback)
 from .printing import (agent_document, authenticate_agent, claim_next_job, create_pairing_code,
                        create_print_jobs, list_agents, manual_job_state, owner_confirm_printed,
                        pair_agent, report_job, resolve_unknown_submission, update_heartbeat, update_queue_job)
 from .qrcode import svg as make_qr_svg
 from .security import (RateLimiter, SESSION_TTL_HOURS, csrf_valid, digest, has_permission,
-                       issue_session, safe_equal, session_user)
+                       issue_session, password_hash, safe_equal, session_user, verify_password)
+from .signin import (approve_shop, check_sign_up, clear_two_step, create_reset_link, enable_two_step, finish_reset,
+                     reset_user, sign_up, start_two_step, use_second_step)
+from .upi import clean_upi_id
 
 LOGGER = logging.getLogger("smarth_xerox")
 LOGIN_WINDOW_SECONDS = 900
@@ -282,6 +285,7 @@ class Application:
                     if placed:
                         recovered = tracking_order(conn, shop["id"], placed[0]["ticket"], token)
                         if recovered:
+                            recovered["upi"] = upi_request(conn, shop["id"], recovered)
                             return json_response(200, {"documents": [], "recovered_order": recovered})
                 if shop["status"] != "active":
                     raise HttpError(404, "shop_not_found", "Shop not found.")
@@ -317,6 +321,9 @@ class Application:
                 return self._create_payment(conn, segments[3], headers, body)
             if method == "GET":
                 return self._track_order(conn, segments[3], segments[5], headers)
+        if (len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "orders"
+                and segments[6] in ("cancel", "upi-paid") and method == "POST"):
+            return self._customer_order_action(conn, segments[3], segments[5], segments[6], headers, body)
         if segments == ["api", "payments", "razorpay", "verify"] and method == "POST":
             return self._verify_payment(conn, headers, body)
         if segments == ["api", "webhooks", "razorpay"] and method == "POST":
@@ -336,7 +343,7 @@ class Application:
         raise HttpError(404, "not_found", "This API route was not found.")
 
     def _default_shop(self, conn) -> Response:
-        rows = conn.execute("SELECT slug, name FROM shops WHERE status = 'active' ORDER BY name").fetchall()
+        rows = conn.execute("SELECT slug, name FROM shops WHERE status = 'active' AND approved_at IS NOT NULL ORDER BY name").fetchall()
         if not rows:
             return json_response(503, {"error": {"code": "setup_required", "message": "Initialize a shop to begin."}})
         if len(rows) == 1:
@@ -354,12 +361,6 @@ class Application:
         if config.ENV.lower() == "production":
             formats = [item for item in formats if item in ("pdf", "jpg", "jpeg", "png")]
         enabled_sizes = general.get("enabled_paper_sizes", [])
-        required = ("bw_simplex_per_side", "bw_duplex_per_sheet", "color_simplex_per_side", "color_duplex_per_sheet")
-        ready = bool(enabled_sizes) and all(
-            isinstance(pricing.get("rates", {}).get(size), dict)
-            and all(isinstance(pricing["rates"][size].get(key), int) for key in required)
-            for size in enabled_sizes
-        )
         return json_response(200, {"shop": {
             "slug": shop["slug"], "name": shop["name"], "profile": profile,
             "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - min(64 * 1024, config.MAX_REQUEST_BYTES // 4))),
@@ -368,9 +369,18 @@ class Application:
             "add_on_prices_paise": {service: pricing.get(f"{service}_per_copy_paise", 0)
                                     for service in ("binding", "stapling") if service in general.get("enabled_add_ons", [])},
             "available": profile.get("service_available", True) and accepting_orders(conn, shop["id"]),
-            "pricing_ready": ready, "cash_allowed": general.get("cash_allowed", False),
+            "approved": bool(shop["approved_at"]),
+            "pricing_ready": self._pricing_ready(settings), "cash_allowed": general.get("cash_allowed", False),
+            "upi_available": bool(general.get("upi_id")),
             "online_payment_available": config.online_checkout_allowed(shop["slug"]),
         }})
+
+    @staticmethod
+    def _pricing_ready(settings: dict) -> bool:
+        sizes, rates = settings["general"].get("enabled_paper_sizes", []), settings["pricing"].get("rates", {})
+        required = ("bw_simplex_per_side", "bw_duplex_per_sheet", "color_simplex_per_side", "color_duplex_per_sheet")
+        return bool(sizes) and all(isinstance(rates.get(size), dict)
+                                   and all(isinstance(rates[size].get(key), int) for key in required) for size in sizes)
 
     def _create_draft(self, conn, slug: str, headers) -> Response:
         shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
@@ -577,7 +587,7 @@ class Application:
         name, phone, method = payload.get("customer_name", ""), payload.get("customer_phone", ""), payload.get("payment_method", "")
         if not isinstance(name, str) or len(name) > 120 or not isinstance(phone, str) or len(phone) > 32:
             raise HttpError(400, "invalid_customer", "Customer details are invalid.")
-        if not isinstance(method, str) or method not in ("review", "counter", "razorpay"):
+        if not isinstance(method, str) or method not in ("review", "counter", "upi", "razorpay"):
             raise HttpError(400, "invalid_payment_method", "Choose an available payment method.")
         with atomic(conn):
             draft = find_draft(conn, shop["id"], token)
@@ -605,6 +615,7 @@ class Application:
                 )
             except QuoteChangedError as exc:
                 raise HttpError(409, "quote_changed", str(exc)) from exc
+            order["upi"] = upi_request(conn, shop["id"], order)
         return json_response(200 if replay else 201, {
             "order": order,
             "tracking_url": f"/track?shop={shop['slug']}&ticket={order['ticket']}#{tracking_token}",
@@ -619,7 +630,19 @@ class Application:
         order = tracking_order(conn, shop["id"], ticket, headers.get("X-Tracking-Token", ""))
         if not order:
             raise HttpError(404, "order_not_found", "Order not found.")
+        order["upi"] = upi_request(conn, shop["id"], order)
         return json_response(200, {"order": order})
+
+    def _customer_order_action(self, conn, slug, ticket, action, headers, body) -> Response:
+        shop = conn.execute("SELECT id FROM shops WHERE slug = ?", (slug,)).fetchone()
+        token = headers.get("X-Tracking-Token", "")
+        if not shop or not tracking_order(conn, shop["id"], ticket, token):
+            raise HttpError(404, "order_not_found", "Order not found.")
+        if action == "cancel":
+            cancel_by_customer(conn, shop["id"], ticket, token)
+        else:
+            report_upi_payment(conn, shop["id"], ticket, token, self._json(body).get("reference", ""))
+        return self._track_order(conn, slug, ticket, headers)
 
     def _create_payment(self, conn, slug: str, headers, body: bytes) -> Response:
         shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
@@ -666,13 +689,19 @@ class Application:
             if not self.auth_slots.acquire(blocking=False):
                 raise HttpError(429, "login_busy", "Sign-in is temporarily busy. Please try again.", {"Retry-After": "3"})
             try:
-                from .security import needs_password_upgrade, password_hash
+                from .security import needs_password_upgrade
                 user = authenticate(conn, email, password)
                 upgraded_verifier = password_hash(password) if user and needs_password_upgrade(user["password_hash"]) else None
             finally:
                 self.auth_slots.release()
             if not user:
                 raise HttpError(401, "invalid_login", "Email or password is incorrect.")
+            # Wrong codes keep counting against the account limit above.
+            if user["totp_enabled_at"]:
+                if not payload.get("code"):
+                    raise HttpError(401, "two_step_required", "Enter the 6-digit code from your authenticator app.")
+                if not use_second_step(conn, user["id"], payload["code"]):
+                    raise HttpError(401, "two_step_invalid", "That code did not work. Wait for a new one and try again.")
             self.rate_limiter.clear("login-account", account_key)
             with atomic(conn):
                 # A user might have been disabled while the password verifier ran.
@@ -683,18 +712,50 @@ class Application:
                     conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (upgraded_verifier, user["id"]))
                 conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now_iso(),))
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
-                session, csrf, expiry = issue_session(conn, user["id"])
+                session = issue_session(conn, user["id"])
                 from .accounts import log_action
                 log_action(conn, None, user["id"], "auth.login", "user", user["id"])
-            secure = "; Secure" if config.SECURE_COOKIES else ""
-            cookie_age = SESSION_TTL_HOURS * 3600
-            cookie = f"smx_session={session}; Path=/; HttpOnly; SameSite=Lax; Max-Age={cookie_age}{secure}"
-            return json_response(200, {"user": {"id": user["id"], "email": user["email"], "name": user["name"],
-                                                   "global_role": user["global_role"]}, "csrf_token": csrf,
-                                 "expires_at": expiry}, {"Set-Cookie": [
-                                     cookie,
-                                     f"smx_csrf={csrf}; Path=/; SameSite=Lax; Max-Age={cookie_age}{secure}",
-                                 ]})
+            return self._signed_in(200, user, session)
+        if segments == ["signup"] and method == "POST":
+            self._limit([("signup", remote_ip, 10, 3600), ("signup", "everyone", 100, 86400)], "signup_limited",
+                        "Too many sign-ups right now. Please try again later.")
+            details = check_sign_up(conn, payload := self._json(body))
+            verifier = self._slow_hash(payload["password"])
+            with atomic(conn):
+                _, user_id = sign_up(conn, details, verifier)
+                session = issue_session(conn, user_id)
+            return self._signed_in(201, {"id": user_id, "email": details["email"], "name": details["owner_name"],
+                                         "global_role": "shop_user"}, session)
+        if segments == ["reset"] and method == "POST":
+            self._limit([("password-reset", remote_ip, 20, LOGIN_WINDOW_SECONDS)])
+            payload = self._json(body)
+            invalid = HttpError(410, "reset_link_invalid", "This link has expired or was already used. Ask for a new one.")
+            if not reset_user(conn, payload.get("token")):
+                raise invalid
+            verifier = self._slow_hash(payload.get("new_password"))
+            if not finish_reset(conn, payload["token"], verifier):
+                raise invalid
+            return json_response(200, {"password_changed": True})
+        if len(segments) == 2 and segments[0] == "two-step" and method == "POST":
+            user = self._user(conn, headers)
+            self._csrf(user, headers)
+            self._limit([("two-step", user["id"], 10, LOGIN_WINDOW_SECONDS)])
+            payload = self._json(body)
+            if segments[1] == "enable":
+                return json_response(200, {"recovery_codes": enable_two_step(conn, user["id"], payload.get("code"))})
+            if segments[1] in ("start", "disable"):
+                verifier = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()[0]
+                if not self._slow(verify_password, payload.get("password"), verifier):
+                    raise HttpError(401, "invalid_password", "Your password is incorrect.")
+                if segments[1] == "start":
+                    return json_response(200, start_two_step(conn, user["id"]))
+                if not use_second_step(conn, user["id"], payload.get("code")):
+                    raise HttpError(401, "two_step_invalid", "That code did not work. Wait for a new one and try again.")
+                with atomic(conn):
+                    clear_two_step(conn, user["id"])
+                    from .accounts import log_action
+                    log_action(conn, None, user["id"], "auth.two_step_disabled", "user", user["id"])
+                return json_response(200, {"two_step": False})
         if segments == ["me"] and method == "GET":
             user = self._user(conn, headers)
             rows = conn.execute(
@@ -703,8 +764,9 @@ class Application:
             ).fetchall()
             shops = [{"slug": row["slug"], "name": row["name"], "status": row["status"], "role": row["role"],
                       "permissions": json.loads(row["permissions_json"] or "{}")} for row in rows]
+            two_step = conn.execute("SELECT totp_enabled_at FROM users WHERE id = ?", (user["id"],)).fetchone()[0]
             return json_response(200, {"user": {"id": user["id"], "email": user["email"], "name": user["name"],
-                                                  "global_role": user["global_role"]}, "shops": shops,
+                                                  "global_role": user["global_role"], "two_step": bool(two_step)}, "shops": shops,
                                  "csrf_token": self._csrf_for_session(conn, headers)})
         if segments == ["logout"] and method == "POST":
             user = self._user(conn, headers)
@@ -733,7 +795,6 @@ class Application:
             if not self.auth_slots.acquire(blocking=False):
                 raise HttpError(429, "login_busy", "Account service is temporarily busy. Please try again.", {"Retry-After": "3"})
             try:
-                from .security import password_hash, verify_password
                 row = conn.execute("SELECT password_hash, disabled FROM users WHERE id = ?", (user["id"],)).fetchone()
                 if not row or row["disabled"] or not verify_password(current, row["password_hash"]):
                     raise HttpError(401, "invalid_password", "Current password is incorrect.")
@@ -756,6 +817,26 @@ class Application:
                 f"smx_csrf=; Path=/; SameSite=Lax; Max-Age=0{secure}",
             ]})
         raise HttpError(404, "not_found", "This authentication route was not found.")
+
+    def _slow(self, function, *args):
+        """Run memory-heavy password work without letting many run at once."""
+        if not self.auth_slots.acquire(blocking=False):
+            raise HttpError(429, "account_busy", "Account service is temporarily busy. Please try again.", {"Retry-After": "3"})
+        try:
+            return function(*args)
+        finally:
+            self.auth_slots.release()
+
+    def _slow_hash(self, password) -> str:
+        return self._slow(password_hash, password)
+
+    @staticmethod
+    def _signed_in(status: int, user: dict, session: tuple[str, str, str]) -> Response:
+        token, csrf, expiry = session
+        attributes = f"Path=/; SameSite=Lax; Max-Age={SESSION_TTL_HOURS * 3600}" + ("; Secure" if config.SECURE_COOKIES else "")
+        return json_response(status, {
+            "user": {key: user[key] for key in ("id", "email", "name", "global_role")}, "csrf_token": csrf, "expires_at": expiry,
+        }, {"Set-Cookie": [f"smx_session={token}; HttpOnly; {attributes}", f"smx_csrf={csrf}; {attributes}"]})
 
     @staticmethod
     def _csrf_for_session(conn, headers) -> str:
@@ -893,6 +974,7 @@ class Application:
         rows = conn.execute(
             "SELECT o.id, o.ticket, o.customer_name, o.customer_phone, o.status, o.payment_status, o.payment_method, "
             "o.subtotal_paise, o.tax_paise, o.total_paise, o.created_at, o.updated_at, "
+            "EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.claimed_at IS NOT NULL AND p.status = 'pending') AS payment_claimed, "
             "(SELECT count(*) FROM documents d WHERE d.shop_id = o.shop_id AND d.order_id = o.id) AS document_count, "
             "(SELECT coalesce(sum(d.page_count), 0) FROM documents d WHERE d.shop_id = o.shop_id AND d.order_id = o.id) AS pages "
             f"FROM orders o WHERE {where} ORDER BY o.created_at DESC LIMIT ? OFFSET ?",
@@ -911,6 +993,7 @@ class Application:
         order["automatic_printing_enabled"] = bool(current_settings["printing"].get("automatic_enabled"))
         order["available_payment_methods"] = {
             "counter": bool(current_settings["general"].get("cash_allowed")),
+            "upi": bool(current_settings["general"].get("upi_id")),
             "razorpay": bool(shop and config.online_checkout_allowed(shop["slug"])),
         }
         order["pricing_snapshot"] = json.loads(order.pop("pricing_snapshot_json"))
@@ -933,7 +1016,7 @@ class Application:
                 doc["file_available"] = False
             order["documents"].append(doc)
         order["payments"] = [dict(item) for item in conn.execute(
-            "SELECT id, provider, provider_order_id, provider_payment_id, amount_paise, status, created_at, updated_at, paid_at "
+            "SELECT id, provider, method, customer_reference, claimed_at, provider_order_id, provider_payment_id, amount_paise, status, created_at, updated_at, paid_at "
             "FROM payments WHERE shop_id = ? AND order_id = ? ORDER BY created_at DESC", (shop_id, order_id))]
         order["refunds"] = [dict(item) for item in conn.execute(
             "SELECT id, payment_id, amount_paise, provider_refund_id, status, reason, created_at, processed_at "
@@ -950,7 +1033,7 @@ class Application:
         if segments == ["payments"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "reports.view")
             rows = conn.execute(
-                "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.provider_order_id, "
+                "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.method, p.customer_reference, p.provider_order_id, "
                 "p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
                 "FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
                 "WHERE p.shop_id = ? ORDER BY p.created_at DESC LIMIT 250", (shop["id"],),
@@ -994,6 +1077,15 @@ class Application:
                     dashboard.pop(key, None)
             if has_permission(user, member, "settings.manage"):
                 dashboard["plan_usage"] = shop_state(conn, shop["id"])
+                settings = shop_settings(conn, shop["id"])
+                dashboard["setup"] = {
+                    "profile": bool(settings["profile"].get("address") and settings["profile"].get("phone")),
+                    "prices": self._pricing_ready(settings),
+                    "payments": bool(settings["general"].get("cash_allowed") or settings["general"].get("upi_id")
+                                     or config.online_checkout_allowed(shop["slug"])),
+                    "upi": bool(settings["general"].get("upi_id")),
+                    "approved": bool(shop["approved_at"]),
+                }
             return json_response(200, {"dashboard": dashboard})
         if segments == ["billing"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "settings.manage")
@@ -1042,7 +1134,7 @@ class Application:
             user, shop, _ = self._admin_context(conn, headers, "payments.manage")
             self._csrf(user, headers)
             with atomic(conn):
-                result = mark_counter_paid(conn, shop["id"], segments[1], user["id"])
+                result = mark_counter_paid(conn, shop["id"], segments[1], user["id"], self._json(body).get("method"))
             # Return only operational fields; internal token digests and request IDs
             # are not part of a payment confirmation response.
             for key in ("tracking_token_hash", "request_hash", "idempotency_key", "source_draft_id"):
@@ -1151,7 +1243,16 @@ class Application:
             self._admin_context(conn, headers, required[key])
             self._csrf(user, headers)
             cleaned = self._validate_setting(key, value, settings)
+            old_upi, new_upi = settings["general"].get("upi_id", ""), cleaned.get("upi_id", "") if key == "general" else None
+            if new_upi is not None and new_upi != old_upi:
+                # Customers' money follows this ID, so staff and support cannot redirect it.
+                member = membership(conn, user["id"], shop["id"])
+                if not member or member["role"] != "owner":
+                    raise HttpError(403, "owner_only", "Only the shop owner can change the UPI ID.")
             with atomic(conn):
+                if new_upi is not None and new_upi != old_upi:
+                    from .accounts import log_action
+                    log_action(conn, shop["id"], user["id"], "settings.upi_id_changed", "shop_setting", "upi_id", {"from": old_upi, "to": new_upi})
                 save_setting(conn, shop["id"], key, cleaned, user["id"], tuple(DEFAULT_SETTINGS))
                 if key == "profile":
                     conn.execute("UPDATE shops SET name = ? WHERE id = ?", (cleaned.get("name", shop["name"]), shop["id"]))
@@ -1169,6 +1270,13 @@ class Application:
         if segments == ["payments.csv"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "reports.view")
             return self._payment_report_csv(conn, shop["id"])
+        if segments == ["notifications", "read-all"] and method == "POST":
+            user, shop, _ = self._admin_context(conn, headers, "orders.view")
+            self._csrf(user, headers)
+            with atomic(conn):
+                conn.execute("UPDATE notifications SET read_at = ? WHERE shop_id = ? AND audience = 'owner' AND read_at IS NULL",
+                             (now_iso(), shop["id"]))
+            return json_response(200, {"read": True})
         if segments == ["notifications"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "orders.view")
             rows = conn.execute("SELECT * FROM notifications WHERE shop_id = ? AND audience = 'owner' "
@@ -1208,7 +1316,6 @@ class Application:
             user, shop, actor_member = self._shop_context(conn, headers, "staff.manage")
             self._csrf(user, headers)
             payload = self._json(body)
-            from .security import password_hash
             name, email, password = payload.get("name", ""), payload.get("email", ""), payload.get("password", "")
             permissions = self._clean_permissions(payload.get("permissions", {}))
             if not isinstance(name, str) or not name.strip() or len(name) > 120 or not isinstance(email, str) or not isinstance(password, str):
@@ -1233,6 +1340,15 @@ class Application:
                 from .accounts import log_action
                 log_action(conn, shop["id"], user["id"], "staff.created", "user", member_id)
             return json_response(201, {"staff": {"id": member_id, "email": clean_email, "name": name.strip(), "permissions": permissions}})
+        if len(segments) == 3 and segments[0] == "staff" and segments[2] == "reset-link" and method == "POST":
+            user, shop, actor_member = self._shop_context(conn, headers, "staff.manage")
+            self._csrf(user, headers)
+            target = conn.execute("SELECT permissions_json FROM shop_members WHERE shop_id = ? AND user_id = ? AND role = 'staff'",
+                                  (shop["id"], segments[1])).fetchone()
+            if not target or segments[1] == user["id"]:
+                raise HttpError(404, "staff_not_found", "Staff member not found.")
+            self._check_grant_scope(user, actor_member, json.loads(target["permissions_json"] or "{}"))
+            return self._reset_link(conn, segments[1], user["id"], shop["id"])
         if len(segments) == 2 and segments[0] == "staff" and method == "PATCH":
             user, shop, actor_member = self._shop_context(conn, headers, "staff.manage")
             self._csrf(user, headers)
@@ -1269,6 +1385,12 @@ class Application:
                 log_action(conn, shop["id"], user["id"], "staff.updated", "user", segments[1])
             return json_response(200, {"updated": True})
         raise HttpError(404, "not_found", "This dashboard route was not found.")
+
+    @staticmethod
+    def _reset_link(conn, user_id: str, actor_id: str, shop_id: str) -> Response:
+        token, expires = create_reset_link(conn, user_id, actor_id, shop_id)
+        # After the #, so the secret never reaches a server log.
+        return json_response(201, {"url": f"{config.PUBLIC_BASE_URL}/reset#{token}", "expires_at": expires})
 
     @staticmethod
     def _clean_permissions(value: dict) -> dict:
@@ -1342,6 +1464,7 @@ class Application:
                     raise HttpError(400, "invalid_general", f"{setting.replace('_', ' ').title()} is outside the allowed range.")
             if not isinstance(value.get("cash_allowed"), bool):
                 raise HttpError(400, "invalid_general", "Counter payment must be enabled or disabled.")
+            value["upi_id"] = clean_upi_id(value.get("upi_id", ""))
             if value.get("currency") != "INR" or value.get("timezone") != "Asia/Kolkata":
                 raise HttpError(400, "invalid_general", "V1 supports INR and Asia/Kolkata time only.")
             formats = value.get("formats")
@@ -1478,7 +1601,8 @@ class Application:
             SELECT
                 coalesce(sum(CASE WHEN status IN ('captured','paid') THEN amount_paise ELSE 0 END),0) AS revenue_paise,
                 coalesce(sum(CASE WHEN status IN ('captured','paid') AND provider = 'razorpay' THEN amount_paise ELSE 0 END),0) AS online_paise,
-                coalesce(sum(CASE WHEN status IN ('captured','paid') AND provider = 'counter' THEN amount_paise ELSE 0 END),0) AS counter_paise,
+                coalesce(sum(CASE WHEN status IN ('captured','paid') AND provider = 'counter' AND coalesce(method,'cash') = 'cash' THEN amount_paise ELSE 0 END),0) AS counter_paise,
+                coalesce(sum(CASE WHEN status IN ('captured','paid') AND method = 'upi' THEN amount_paise ELSE 0 END),0) AS upi_paise,
                 coalesce(sum(CASE WHEN status IN ('failed','amount_mismatch','duplicate_captured') THEN 1 ELSE 0 END),0) AS failed_count,
                 coalesce(sum(CASE WHEN status = 'creation_unknown' THEN 1 ELSE 0 END),0) AS unknown_creation_count,
                 coalesce(sum(CASE WHEN status = 'duplicate_captured' THEN amount_paise ELSE 0 END),0) AS payment_exception_paise,
@@ -1515,6 +1639,8 @@ class Application:
         local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
         start_utc = Application._ist_midnight(local_now.date())
         end_utc = Application._ist_midnight(local_now.date() + timedelta(days=1))
+        claims = conn.execute("SELECT count(DISTINCT p.order_id) FROM payments p JOIN orders o ON o.id = p.order_id WHERE p.shop_id = ? "
+                              "AND p.claimed_at IS NOT NULL AND p.status = 'pending' AND o.status = 'awaiting_payment'", (shop["id"],)).fetchone()[0]
         today_orders = conn.execute("SELECT count(*) FROM orders WHERE shop_id = ? AND created_at >= ? AND created_at < ?",
                                     (shop["id"], start_utc, end_utc)).fetchone()[0]
         total_orders = conn.execute("SELECT count(*) FROM orders WHERE shop_id = ?", (shop["id"],)).fetchone()[0]
@@ -1540,7 +1666,7 @@ class Application:
             printed["color_pages" if settings_doc.get("color") == "color" else "bw_pages"] += pages
         agents = conn.execute("SELECT count(*) FROM print_agents WHERE shop_id = ? AND revoked_at IS NULL AND status = 'online' AND last_heartbeat_at >= ?",
                               (shop["id"], Application._minutes_ago(1))).fetchone()[0]
-        return {"today_orders": today_orders, "total_orders": total_orders, "order_status_counts": counts,
+        return {"today_orders": today_orders, "upi_claims": claims, "total_orders": total_orders, "order_status_counts": counts,
                 "pending_orders": sum(counts.get(key, 0) for key in ("payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing")),
                 "printing_orders": counts.get("printing", 0) + counts.get("partially_completed", 0),
                 "completed_orders": counts.get("completed", 0), "failed_orders": counts.get("failed", 0),
@@ -1577,9 +1703,9 @@ class Application:
         writer = csv.writer(output)
         writer.writerow(("Type", "Ticket", "Provider", "Reference", "Amount (paise)", "Status", "Reason", "Created at (UTC)", "Confirmed at (UTC)"))
         rows = conn.execute(
-            "SELECT 'payment' AS entry_type, o.ticket, p.provider, coalesce(p.provider_payment_id,p.provider_order_id,''), "
+            "SELECT 'payment' AS entry_type, o.ticket, CASE WHEN p.method = 'upi' THEN 'upi' ELSE p.provider END, coalesce(p.provider_payment_id,p.provider_order_id,p.customer_reference,''), "
             "p.amount_paise, p.status, '', p.created_at, p.paid_at FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
-            "WHERE p.shop_id = ? UNION ALL SELECT 'refund', o.ticket, p.provider, coalesce(r.provider_refund_id,''), "
+            "WHERE p.shop_id = ? UNION ALL SELECT 'refund', o.ticket, CASE WHEN p.method = 'upi' THEN 'upi' ELSE p.provider END, coalesce(r.provider_refund_id,''), "
             "r.amount_paise, r.status, r.reason, r.created_at, r.processed_at FROM refunds r JOIN payments p ON p.id = r.payment_id AND p.shop_id = r.shop_id "
             "JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id WHERE r.shop_id = ? ORDER BY 8 DESC",
             (shop_id, shop_id),
@@ -1630,6 +1756,18 @@ class Application:
                 from .accounts import log_action
                 log_action(conn, shop_id, user["id"], "platform.shop_created", "shop", shop_id)
             return json_response(201, {"shop": {"id": shop_id, "owner_id": owner_id}})
+        if len(segments) == 3 and segments[0] == "shops" and segments[2] == "approve" and method == "POST":
+            self._csrf(user, headers)
+            if not approve_shop(conn, segments[1], user["id"]):
+                raise HttpError(409, "not_waiting", "This shop is not waiting for approval.")
+            return json_response(200, {"approved": True})
+        if len(segments) == 3 and segments[0] == "shops" and segments[2] == "owner-reset-link" and method == "POST":
+            self._csrf(user, headers)
+            owner = conn.execute("SELECT user_id FROM shop_members WHERE shop_id = ? AND role = 'owner' AND is_active = 1 "
+                                 "ORDER BY created_at LIMIT 1", (segments[1],)).fetchone()
+            if not owner:
+                raise HttpError(404, "owner_not_found", "This shop has no active owner account.")
+            return self._reset_link(conn, owner["user_id"], user["id"], segments[1])
         if len(segments) == 3 and segments[0] == "shops" and segments[2] in ("suspend", "activate") and method == "POST":
             self._csrf(user, headers)
             status = "suspended" if segments[2] == "suspend" else "active"

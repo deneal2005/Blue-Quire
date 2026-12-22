@@ -39,7 +39,10 @@ def shop_rollups(conn):
         ), m AS (
           SELECT shop_id, count(*) member_count FROM shop_members WHERE is_active = 1 GROUP BY shop_id
         )
-        SELECT s.id,s.slug,s.name,s.status,s.created_at,
+        SELECT s.id,s.slug,s.name,s.status,s.created_at,s.approved_at,
+          (SELECT json_extract(value_json,'$.phone') FROM shop_settings x WHERE x.shop_id=s.id AND x.setting_key='profile') phone,
+          (SELECT json_extract(value_json,'$.address') FROM shop_settings x WHERE x.shop_id=s.id AND x.setting_key='profile') address,
+          (SELECT u.name FROM shop_members x JOIN users u ON u.id=x.user_id WHERE x.shop_id=s.id AND x.role='owner' ORDER BY x.created_at LIMIT 1) owner_name,
           coalesce(o.order_count,0) order_count,coalesce(o.today_orders,0) today_orders,
           coalesce(o.open_orders,0) open_orders,coalesce(o.failed_orders,0) failed_orders,o.last_order_at,
           coalesce(p.gross_paise,0) gross_paise,coalesce(p.today_collected_paise,0) today_collected_paise,coalesce(p.undated_collected_paise,0) undated_collected_paise,

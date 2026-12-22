@@ -225,6 +225,16 @@ async function select(selector,value) {
   await until("document.documentElement.scrollWidth<=window.innerWidth+2","mobile platform no horizontal overflow");
   await cdp("Page.navigate",{url:base+"/pricing"});
   await until("document.querySelectorAll('.plan').length===4 && document.body.innerText.includes('2,500 pages') && document.documentElement.scrollWidth<=window.innerWidth+2","public pricing page follows the saved plans");
+  await cdp("Page.navigate",{url:base+"/signup"});
+  await until("document.querySelector('[data-signup-form]') && document.documentElement.scrollWidth<=window.innerWidth+2","shop sign-up form");
+  await evaluate("Object.entries({shop_name:'Third CI Shop',address:'Synthetic address',owner_name:'CI Owner',phone:'9876543210',email:'third@example.test',password:'synthetic-signup-123'}).forEach(([k,v])=>{document.querySelector(`[name=${k}]`).value=v});document.querySelector('[name=accept_terms]').checked=true;document.querySelector('[data-signup-form]').requestSubmit()");
+  await until("document.querySelector('.setup-card')?.textContent.includes('Wait for our call')","new owner lands on the setup checklist");
+  await evaluate("window.AccountPages.showPoster()");
+  await until("document.querySelector('.poster img')?.naturalWidth>0 && document.documentElement.scrollWidth<=window.innerWidth+2","counter poster with its QR");
+  await cdp("Page.navigate",{url:base+"/?shop=third-ci-shop"});
+  await until("document.body.innerText.includes('getting ready')","an unapproved shop takes no customer files");
+  await cdp("Page.navigate",{url:base+"/reset"});
+  await until("document.body.innerText.includes('Link not complete')","reset page needs a full link");
   await cdp("Page.navigate",{url:base+"/legal"});
   await until("document.title.includes('Blue Quire') && document.body.innerText.includes('Blue Quire')","branded legal and trust centre");
   assert.deepEqual(exceptions,[],"uncaught browser exceptions");
