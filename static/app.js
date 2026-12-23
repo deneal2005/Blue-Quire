@@ -731,11 +731,13 @@ function perSheetLabel(settings) {
   const n = Number(settings.pages_per_sheet) || 1;
   return `${n} page${n === 1 ? "" : "s"} per sheet${n > 1 && settings.sides === "double" ? ", on each side" : ""}`;
 }
-// Explains the blank part of a sheet when a file is too short to fill it.
+// Explains repeated or blank places when a file is too short to fill the sheet.
 function emptyPlacesHint(doc) {
   const settings = doc?.settings || {}, n = Number(settings.pages_per_sheet) || 1, pages = doc?.page_count;
-  if (!pages || pages >= n || !["", "all"].includes(String(settings.page_selection || "all").trim().toLowerCase())) return "";
-  return `This file has only ${pages} page${pages === 1 ? "" : "s"}, so ${n - pages} place${n - pages === 1 ? "" : "s"} on the sheet will stay empty. `;
+  const selection = String(settings.page_selection || "all").trim().toLowerCase();
+  if (n > 1 && (/^\d+$/.test(selection) || (pages === 1 && ["", "all"].includes(selection)))) return `Your one page is repeated ${n} times to fill the sheet. `;
+  if (!pages || pages >= n || !["", "all"].includes(selection)) return "";
+  return `This file has only ${pages} pages, so ${n - pages} place${n - pages === 1 ? "" : "s"} on the sheet will stay empty. `;
 }
 
 async function openUploadedPreview(id) {

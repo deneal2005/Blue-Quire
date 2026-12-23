@@ -29,7 +29,7 @@ class LayoutTests(unittest.TestCase):
                             pdf, sides = imposed_pdf(source, settings)
                             reader = PdfReader(io.BytesIO(pdf))
                             self.assertEqual(sides, math.ceil(selected/n))
-                            self.assertEqual(' '.join(p.extract_text() for p in reader.pages).split(), [f'Page{i+1}' for i in range(selected)])
+                            self.assertEqual(' '.join(p.extract_text() for p in reader.pages).split(), ['Page1'] * n if selected == 1 else [f'Page{i+1}' for i in range(selected)])
                             first = reader.pages[0]
                             self.assertEqual(float(first.mediabox.width) > float(first.mediabox.height), orientation == 'landscape' or (orientation == 'auto' and n == 2))
                             for duplex in ('single', 'double'):
@@ -100,22 +100,32 @@ class LayoutTests(unittest.TestCase):
             self.assertTrue(max(center) - min(center) <= 2, center)
             self.assertTrue(0 < center[0] < 255, center)
 
-    def test_preview_marks_empty_places_but_the_print_file_does_not(self):
+    def test_short_files_repeat_one_page_and_mark_other_empty_places(self):
         from PIL import Image
+
+        def quarters(png):
+            image = Image.open(io.BytesIO(png)).convert("L")
+            w, h = image.width // 2, image.height // 2
+            return [image.crop((x, y, x + w, y + h)).getextrema()[0] for y in (0, h) for x in (0, w)]
+
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "one.pdf"
-            writer = PdfWriter(); writer.add_blank_page(595, 842); writer.write(source)
+            photo = Path(directory) / "photo.png"
+            Image.new("RGB", (595, 842), "black").save(photo)
             settings = dict(pages_per_sheet=4, orientation="auto", color="color", paper_size="A4", page_selection="all")
-            image = Image.open(io.BytesIO(render_document(source, settings, 1, 1)[0])).convert("L")
-            self.assertGreater(image.height, image.width)
-            half_w, half_h = image.width // 2, image.height // 2
-            quarters = [image.crop((x, y, x + half_w, y + half_h)).getextrema()[0] for y in (0, half_h) for x in (0, half_w)]
-            self.assertEqual(quarters[0], 255)
-            self.assertTrue(all(darkest < 200 for darkest in quarters[1:]), quarters)
-            printed = Image.open(io.BytesIO(preview_png(render_document(source, settings, 1)[0], 1))).convert("L")
+            preview, sides = render_document(photo, settings, 1, 1)
+            self.assertEqual(sides, 1)
+            self.assertTrue(all(darkest < 50 for darkest in quarters(preview)), quarters(preview))
+            printed = preview_png(render_document(photo, settings, 1)[0], 1)
+            self.assertTrue(all(darkest < 50 for darkest in quarters(printed)), quarters(printed))
+            three = Path(directory) / "three.pdf"
+            writer = PdfWriter()
+            for _ in range(3): writer.add_blank_page(595, 842)
+            writer.write(three)
+            marked = quarters(render_document(three, settings, 3, 1)[0])
+            self.assertEqual(marked[:3], [255, 255, 255])
+            self.assertLess(marked[3], 200)
+            printed = Image.open(io.BytesIO(preview_png(render_document(three, settings, 3)[0], 1))).convert("L")
             self.assertEqual(printed.getextrema(), (255, 255))
-            settings["pages_per_sheet"] = 1
-            self.assertEqual(Image.open(io.BytesIO(render_document(source, settings, 1, 1)[0])).convert("L").getextrema(), (255, 255))
 
     def test_invalid_settings(self):
         for settings in ({'pages_per_sheet': True}, {'pages_per_sheet': 3}, {'margin_mm': -1}, {'gap_mm': float('nan')}, {'orientation': 'sideways'}):

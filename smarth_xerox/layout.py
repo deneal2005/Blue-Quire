@@ -107,6 +107,9 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
             if not 1 <= preview_side <= total:
                 raise ValueError('Preview side is outside this document.')
             indices = indices[(preview_side - 1) * n:preview_side * n]
+        # A single page (a photo or an ID card) fills every place on the sheet.
+        if len(indices) == 1:
+            indices = indices * n
         writer = PdfWriter()
         for offset in range(0, len(indices), n):
             sheet = writer.add_blank_page(w, h)
@@ -235,6 +238,6 @@ if __name__ == '__main__':
         shown = payload['settings']
         n = shown.get('pages_per_sheet', 1)
         selected = len(page_numbers(shown.get('page_selection', 'all'), payload['expected_pages']))
-        pdf = mark_empty_places(preview_png(pdf, 1), shown, min(n, selected - (payload['preview_side'] - 1) * n))
+        pdf = mark_empty_places(preview_png(pdf, 1), shown, n if selected == 1 else min(n, selected - (payload['preview_side'] - 1) * n))
     (root / 'result').write_bytes(pdf)
     (root / 'count').write_text(str(count))
