@@ -380,6 +380,16 @@ class SecurityTests(unittest.TestCase):
             self.assertIn(b" 400 ", raw(malformed).split(b"\r\n", 1)[0])
         with patch.multiple(config, ENV="production", PUBLIC_BASE_URL="https://copera.example.test"):
             self.assertIn(b" 421 ", raw(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n").split(b"\r\n", 1)[0])
+            with patch.object(config, "VERCEL", True):
+                moved = raw(b"GET /?shop=demo HTTP/1.1\r\nHost: blue-quire-abc.vercel.app\r\n\r\n")
+                self.assertIn(b" 307 ", moved.split(b"\r\n", 1)[0])
+                self.assertIn(b"\r\nLocation: https://copera.example.test/?shop=demo\r\n", moved)
+                for request in (b"GET /api/public/default-shop", b"POST /"):
+                    refused = raw(request + b" HTTP/1.1\r\nHost: blue-quire-abc.vercel.app\r\n\r\n")
+                    self.assertIn(b" 421 ", refused.split(b"\r\n", 1)[0])
+                    self.assertNotIn(b"Location:", refused)
+                same = raw(b"GET /?shop=demo HTTP/1.1\r\nHost: copera.example.test\r\n\r\n")
+                self.assertIn(b" 200 ", same.split(b"\r\n", 1)[0])
             result = raw(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             self.assertIn(b" 200 ", result.split(b"\r\n", 1)[0])
             self.assertIn(b'"status":"ok"', result)
