@@ -19,7 +19,12 @@ const context = vm.createContext({
   URLSearchParams,
   location: { pathname: "/", origin: "http://127.0.0.1:8080" },
 });
-const app = fs.readFileSync(path.join(__dirname, "../static/app.js"), "utf8");
+const script = name => fs.readFileSync(path.join(__dirname, "../static", name), "utf8");
+// Staff pages load workspace.js before app.js. Customer pages load only app.js.
+assert.doesNotMatch(script("index.html"), /workspace\.js|account\.js/);
+assert.match(script("workspace.html"), /account\.js[\s\S]*workspace\.js[\s\S]*app\.js/);
+assert.match(script("platform.html"), /account\.js[\s\S]*workspace\.js[\s\S]*app\.js/);
+const app = script("workspace.js") + script("app.js");
 assert.match(app, /startApplication\(\);\s*$/);
 vm.runInContext(app.replace(/startApplication\(\);\s*$/, ""), context);
 const evaluate = (source) => vm.runInContext(source, context);
@@ -43,7 +48,7 @@ assert.equal(evaluate('stageTransition("checkout", "ticket")'),"forward");
 // the legacy session key tested below so saved customer tickets survive the rebrand.
 assert.match(evaluate('wordmark("Shop workspace")'), /Blue Quire/);
 assert.match(evaluate('wordmark("Shop workspace")'), /\/static\/brand-192\.png/);
-for (const name of ['index.html','legal.html']) {
+for (const name of ['index.html','workspace.html','legal.html']) {
   const html=fs.readFileSync(path.join(__dirname,'../static',name),'utf8');
   assert.match(html, /Blue Quire/);
   assert.doesNotMatch(html, /Copera|Smart Xerox/);

@@ -51,6 +51,9 @@ python3 manage.py create-super-admin
 # Existing automated suite:
 python3 -m unittest discover -s tests -v
 
+# Local load test with invented data (never point it at a live site):
+python3 tests/load.py --seconds 3
+
 # Complete coordinated DB + file backup, only with all writers stopped:
 python3 manage.py backup-bundle --output /secure/backups/copera-unique --service-stopped
 python3 manage.py verify-backup --input /secure/backups/copera-unique
@@ -152,7 +155,8 @@ Without it the app uses SQLite and local files, as before.
 - Vercel limits a request or response to about 4.5 MB. Browsers and the Print Agent send and fetch larger files in pieces.
 - Vercel calls `/api/maintenance` daily to delete files that are due. Each shop may hold 150 MB unless
   `SMX_MAX_SHOP_STORAGE_BYTES` says otherwise.
-- `manage.py` backups cover SQLite only. Use Supabase backups or `pg_dump` here.
+- Back up with `manage.py backup-postgres`. See [speed, safety and running it](docs/performance-and-reliability.md)
+  for restore, monitoring, measurements and known limits.
 
 Run the tests on a throwaway local PostgreSQL with
 `SMX_TEST_POSTGRES=postgresql://postgres@127.0.0.1:5432/postgres python tests/run_on_postgres.py`.

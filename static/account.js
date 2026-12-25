@@ -74,7 +74,7 @@ window.AccountPages = (() => {
         state.owner.user.two_step = true;
         showModal("Save your recovery codes", `<p>Two-step sign-in is on. If you lose your phone, each of these codes signs you in once. Write them down now, because they are not shown again.</p><div class="code-box recovery-codes">${result.recovery_codes.map(code => `<span>${esc(code)}</span>`).join("")}</div>
           <div class="detail-actions"><button type="button" class="btn secondary" data-copy-codes>Copy codes</button><button type="button" class="btn accent" data-modal-close>I have saved them</button></div>`);
-        document.querySelector("[data-copy-codes]").addEventListener("click", () => void copy(result.recovery_codes.join("\n"), "Codes copied."));
+        document.querySelector("[data-copy-codes]").addEventListener("click", () => void copyText(result.recovery_codes.join("\n"), "Codes copied."));
         window.PlatformConsole?.refreshView?.();
       });
     });
@@ -90,10 +90,6 @@ window.AccountPages = (() => {
 
   /* ---------- Links to share ---------- */
 
-  async function copy(text, message) {
-    try { await navigator.clipboard.writeText(text); toast(message, "success"); }
-    catch { toast("Could not copy. Select the text and copy it.", "error"); }
-  }
   // India only, like the rest of the product. Anything unusual gets no link.
   function whatsappUrl(phone, text) {
     const digits = String(phone || "").replace(/\D/g, "").replace(/^(?:0|91)(?=\d{10}$)/, "");
@@ -103,7 +99,7 @@ window.AccountPages = (() => {
     const chat = whatsappUrl(phone, `Use this link to choose a new Blue Quire password. It works once, for 24 hours: ${link.url}`);
     showModal("Password link ready", `<p>Send this only to ${esc(name)}. Anyone who opens it can choose the password for that account. It works once and ends on ${esc(dateTime(link.expires_at))}.</p><p class="micro">Using it also turns off two-step sign-in, in case the phone was lost.</p>
       <div class="code-box" data-reset-url>${esc(link.url)}</div><div class="detail-actions"><button type="button" class="btn accent" data-copy-link>Copy link</button>${chat ? `<a class="btn secondary" href="${esc(chat)}" target="_blank" rel="noopener">Send on WhatsApp</a>` : ""}</div>`);
-    document.querySelector("[data-copy-link]").addEventListener("click", () => void copy(link.url, "Link copied."));
+    document.querySelector("[data-copy-link]").addEventListener("click", () => void copyText(link.url, "Link copied."));
   }
 
   /* ---------- Counter poster ---------- */
@@ -158,5 +154,5 @@ window.AccountPages = (() => {
   }
   document.addEventListener?.("visibilitychange", () => { if (!document.hidden) document.title = document.title.replace(/^\(\d+\) /, ""); });
 
-  return { renderSignup, renderReset, twoStepRow, bindTwoStep, copy, whatsappUrl, showResetLink, showPoster, soundOn, setSound, freshAlerts, announce };
+  return { renderSignup, renderReset, twoStepRow, bindTwoStep, whatsappUrl, showResetLink, showPoster, soundOn, setSound, freshAlerts, announce };
 })();

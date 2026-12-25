@@ -94,7 +94,7 @@ async function select(selector,value) {
   await cdp("Emulation.setDeviceMetricsOverride",{width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await cdp("Page.navigate",{url:base+"/?shop=browser-ci"});
   await until("document.querySelector('#file-picker') && !document.querySelector('#file-picker').disabled","customer upload");
-  await until("document.title.includes('Blue Quire') && document.querySelector('.wordmark-text strong')?.textContent==='Blue Quire' && document.querySelector('.wordmark-mark')?.naturalWidth===192","customer brand and icon");
+  await until("document.title.includes('Blue Quire') && document.querySelector('.wordmark-text strong')?.textContent==='Blue Quire' && document.querySelector('.wordmark-mark')?.naturalWidth===144","customer brand and icon");
   assert(await evaluate("fetch('/static/brand-512.png').then(r=>r.ok&&r.headers.get('Content-Type')==='image/png')"),"install icon is served with its declared MIME type");
   const {root}=await cdp("DOM.getDocument");
   const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:"#file-picker"});

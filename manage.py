@@ -9,6 +9,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import warnings
 from contextlib import closing
@@ -355,6 +356,58 @@ def _account_command(command: str) -> None:
             print(f"Platform admin created ({admin_id[:8]}).")
 
 
+def _postgres_tool(tool: str, *arguments: str) -> None:
+    from psycopg.conninfo import conninfo_to_dict
+    details = conninfo_to_dict(config.DATABASE_URL)
+    names = {"host": "PGHOST", "port": "PGPORT", "user": "PGUSER", "password": "PGPASSWORD", "dbname": "PGDATABASE", "sslmode": "PGSSLMODE", "options": "PGOPTIONS"}
+    # Passed as environment, because a command line is visible to other programs.
+    connection = {names[key]: str(value) for key, value in details.items() if key in names}
+    try:
+        result = subprocess.run([tool, *arguments], env=os.environ | connection, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise ValueError(f"{tool} is not installed. Install the PostgreSQL client, the same version as the server or newer.") from None
+    if result.returncode:
+        raise ValueError(f"{tool} failed: {result.stderr.strip()[-600:]}")
+
+
+def _postgres_counts() -> tuple[str, dict[str, int]]:
+    with closing(connect()) as conn:
+        schema = conn.execute("SELECT current_schema()").fetchone()[0]
+        tables = [row[0] for row in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = ? "
+                                                 "AND table_type = 'BASE TABLE' ORDER BY table_name", (schema,)).fetchall()]
+        return schema, {table: conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] for table in tables}
+
+
+def backup_postgres(output: Path) -> int:
+    """One file with every record and uploaded document. Safe while the site is running."""
+    output = output.expanduser().absolute()
+    if output.exists():
+        raise ValueError("The output already exists. Choose a new file name.")
+    schema, counts = _postgres_counts()
+    if "orders" not in counts:
+        raise ValueError("This database holds no Blue Quire tables.")
+    partial = output.with_name(output.name + ".partial")
+    try:
+        _postgres_tool("pg_dump", "--format=custom", "--no-owner", "--no-privileges", f"--schema={schema}", f"--file={partial}")
+        _postgres_tool("pg_restore", f"--file={os.devnull}", str(partial))  # Reads the whole file, so damage shows now.
+        partial.rename(output)
+    finally:
+        partial.unlink(missing_ok=True)
+    return output.stat().st_size
+
+
+def restore_postgres(source: Path) -> dict[str, int]:
+    """Only into a database without Blue Quire tables. All of it is restored, or nothing."""
+    if not _regular_file(source):
+        raise ValueError("The backup file was not found.")
+    if config.DATABASE_URL and _postgres_counts()[1]:
+        raise ValueError("The target database already has tables. Restore into a new, empty database.")
+    from psycopg.conninfo import conninfo_to_dict
+    _postgres_tool("pg_restore", "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges",
+                   f"--dbname={conninfo_to_dict(config.DATABASE_URL)['dbname']}", str(source))
+    return _postgres_counts()[1]
+
+
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Blue Quire maintenance commands")
@@ -373,14 +426,35 @@ def main() -> None:
     restore_parser = subparsers.add_parser("restore-bundle", help="verify and restore into a new isolated data directory")
     restore_parser.add_argument("--input", required=True, type=Path, help="existing backup bundle")
     restore_parser.add_argument("--output", required=True, type=Path, help="new data directory (never overwritten)")
+    pg_backup = subparsers.add_parser("backup-postgres", help="back up a PostgreSQL site, uploaded documents included, to one file")
+    pg_backup.add_argument("--output", required=True, type=Path, help="new backup file (not overwritten)")
+    pg_restore = subparsers.add_parser("restore-postgres", help="restore that file into a new, empty PostgreSQL database")
+    pg_restore.add_argument("--input", required=True, type=Path, help="existing backup file")
+    subparsers.add_parser("latency", help="read the app's log lines and print P50, P95 and P99 for each route")
     args = parser.parse_args()
-    if config.DATABASE_URL and args.command not in ("setup", "create-super-admin"):
-        parser.error("This command is for a local SQLite installation. Back up PostgreSQL with its own tools.")
+    if args.command == "latency":
+        from smarth_xerox.telemetry import latency_report
+        print(f"{'Route':<64}{'Requests':>9}{'5xx':>6}{'P50 ms':>9}{'P95 ms':>9}{'P99 ms':>9}")
+        for row in latency_report(sys.stdin):
+            print(f"{row['route']:<64}{row['requests']:>9}{row['errors']:>6}{row['p50']:>9.0f}{row['p95']:>9.0f}{row['p99']:>9.0f}")
+        return
+    postgres = args.command in ("backup-postgres", "restore-postgres")
+    if postgres and not config.DATABASE_URL:
+        parser.error("Set SMX_DATABASE_URL to the PostgreSQL database first.")
+    if postgres and ":6543/" in config.DATABASE_URL:
+        parser.error("Port 6543 is Supabase's transaction pooler, which cannot make a backup. Use the session pooler address, port 5432.")
+    if config.DATABASE_URL and not postgres and args.command not in ("setup", "create-super-admin"):
+        parser.error("This command is for a local SQLite installation. Use backup-postgres and restore-postgres.")
     try:
         if args.command in ("setup", "create-super-admin"):
             _account_command(args.command)
         elif args.command == "reset-password":
             _offline_recovery(args.service_stopped)
+        elif args.command == "backup-postgres":
+            print(f"Backup written and read back: {args.output} ({backup_postgres(args.output) / 1024 ** 2:.1f} MB).")
+        elif args.command == "restore-postgres":
+            counts = restore_postgres(args.input)
+            print(f"Restored {len(counts)} tables: " + ", ".join(f"{counts.get(name, 0)} {name}" for name in ("shops", "orders", "documents", "payments")) + ".")
         elif args.command == "backup":
             output = _safe_output(args.output)
             _backup_database(config.DATABASE, output)
