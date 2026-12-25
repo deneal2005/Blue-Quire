@@ -79,12 +79,17 @@ def analytics(conn):
             "billing":platform_overview(conn)}
 
 
-def activity(conn):
+def activity(conn, limit: int = 100, cursor: tuple[str, str] | None = None):
     # Only administrator actions. Do not return arbitrary audit payloads, user emails, or personal data.
-    return [dict(row) for row in conn.execute("""
+    clauses = ["u.global_role='super_admin'"]
+    params: list[object] = []
+    if cursor is not None:
+        clauses.append("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))")
+        params.extend([cursor[0], cursor[0], cursor[1]])
+    return [dict(row) for row in conn.execute(f"""
         SELECT l.id,l.action,l.created_at,coalesce(s.name,'Platform') shop_name,coalesce(u.name,'Former administrator') actor_name,
           CASE WHEN l.action IN ('shop.active','shop.suspended','billing.payment_voided') AND json_valid(l.details_json) THEN json_extract(l.details_json,'$.reason') ELSE NULL END reason
         FROM audit_log l LEFT JOIN shops s ON s.id=l.shop_id JOIN users u ON u.id=l.actor_id
-        WHERE u.global_role='super_admin'
-        ORDER BY l.created_at DESC,l.id DESC LIMIT 100
-    """)]
+        WHERE {' AND '.join(clauses)}
+        ORDER BY l.created_at DESC,l.id DESC LIMIT ?
+    """, (*params, limit))]

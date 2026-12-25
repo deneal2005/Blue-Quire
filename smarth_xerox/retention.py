@@ -95,6 +95,9 @@ def cleanup_expired(conn=None) -> dict[str, int]:
                                             (shop_id, candidate.name)).fetchone():
                             candidate.unlink(missing_ok=True)
                             orphans += 1
+                if abandoned or drafts or expired or orphans:
+                    from .cache import invalidate_shop
+                    invalidate_shop(shop_id)
                 if drafts or expired or orphans:
                     log_action(conn, shop_id, None, "documents.retention_cleanup", "documents", None,
                                {"expired_drafts": len(drafts), "expired_order_files": len(expired),

@@ -36,7 +36,7 @@ USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["sh", "-c", "umask 077; exec \"$@\"", "--"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "from urllib.request import urlopen; import json; r=urlopen('http://127.0.0.1:8080/api/health', timeout=3); assert r.status==200 and json.load(r).get('status')=='ok'"]
+    CMD ["python", "-c", "from urllib.request import urlopen; import json; r=urlopen('http://127.0.0.1:8080/api/health/ready', timeout=3); assert r.status==200 and json.load(r).get('ready') is True"]
 CMD ["python", "app.py"]
 
 FROM base AS test

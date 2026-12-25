@@ -11,17 +11,25 @@ import uuid
 from . import config
 from .accounts import log_action, notify, shop_settings
 from .billing import record_order_usage
+from .cache import invalidate_shop
 from .db import atomic, atomic_operation, now_iso
+from .observability import SpanKind, emit_alert, trace_span
 from .printing import create_print_jobs
 from .pricing import selected_page_count
+from .resilience import CircuitBreaker, CircuitOpenError, retry_with_backoff
 from .upi import payment_request
 from .security import digest, verify_razorpay_callback, verify_razorpay_webhook
 
 RAZORPAY_API = "https://api.razorpay.com/v1"
+_RAZORPAY_BREAKER = CircuitBreaker("razorpay", failure_threshold=5, recovery_seconds=30.0)
 
 
 class PaymentGatewayError(Exception):
     pass
+
+
+class _GatewayTransientError(PaymentGatewayError):
+    """Temporary gateway or network error eligible for breaker tracking and idempotent retry."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -40,24 +48,41 @@ def _razorpay_request(method: str, path: str, payload: dict | None = None,
         raise PaymentGatewayError("Online payment is not configured for this installation.")
     auth = base64.b64encode(f"{config.RAZORPAY_KEY_ID}:{config.RAZORPAY_KEY_SECRET}".encode()).decode()
     body = json.dumps(payload, separators=(",", ":")).encode() if payload is not None else None
-    request = urllib.request.Request(
-        f"{RAZORPAY_API}{path}", data=body, method=method,
-        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json", **(extra_headers or {})},
-    )
-    try:
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
-            result = json.loads(response.read(1024 * 1024))
-    except urllib.error.HTTPError as exc:
+    headers = {"Authorization": f"Basic {auth}", "Content-Type": "application/json", **(extra_headers or {})}
+    # Only retry safe reads or requests protected by a provider idempotency key.
+    is_idempotent = method.upper() == "GET" or bool(extra_headers and "X-Refund-Idempotency" in extra_headers)
+
+    def _once() -> dict:
+        request = urllib.request.Request(f"{RAZORPAY_API}{path}", data=body, method=method, headers=headers)
         try:
-            detail = json.loads(exc.read(65536)).get("error", {}).get("description", "")
-        except Exception:
-            detail = ""
-        raise PaymentGatewayError(detail[:200] or "The payment provider could not process this request.") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise PaymentGatewayError("The payment provider could not confirm this request. Check the payment status before retrying.") from exc
-    if not isinstance(result, dict):
-        raise PaymentGatewayError("The payment provider returned an invalid response.")
-    return result
+            with urllib.request.build_opener(_NoRedirect()).open(request, timeout=15) as response:
+                result = json.loads(response.read(1024 * 1024))
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read(65536)).get("error", {}).get("description", "")
+            except Exception:
+                detail = ""
+            err_cls = _GatewayTransientError if exc.code >= 500 or exc.code == 429 else PaymentGatewayError
+            raise err_cls(detail[:200] or "The payment provider could not process this request.") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise _GatewayTransientError("The payment provider could not confirm this request. Check the payment status before retrying.") from exc
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PaymentGatewayError("The payment provider could not confirm this request. Check the payment status before retrying.") from exc
+        if not isinstance(result, dict):
+            raise PaymentGatewayError("The payment provider returned an invalid response.")
+        return result
+
+    with trace_span("razorpay.request", kind=SpanKind.CLIENT, attributes={"http.method": method, "url.path": path}):
+        try:
+            if is_idempotent:
+                return _RAZORPAY_BREAKER.call(
+                    lambda: retry_with_backoff(_once, attempts=3, base_delay=0.2, max_delay=1.5, retry_on=(_GatewayTransientError,)),
+                    count_failure=lambda exc: isinstance(exc, _GatewayTransientError),
+                )
+            return _RAZORPAY_BREAKER.call(_once, count_failure=lambda exc: isinstance(exc, _GatewayTransientError))
+        except CircuitOpenError as exc:
+            emit_alert("razorpay_circuit_open", "error", {"method": method, "path": path})
+            raise PaymentGatewayError("The payment provider is temporarily unavailable. Please retry shortly.") from exc
 
 
 def create_razorpay_attempt(conn: sqlite3.Connection, shop_id: str, order_id: str,
@@ -205,12 +230,14 @@ def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id
                      (now_iso(), payment["shop_id"], payment["order_id"]))
         notify(conn, payment["shop_id"], "owner", "Payment received for a closed order",
                "A payment completed after this ticket stopped accepting payments. Review the payment and refund if appropriate.", payment["order_id"])
+        invalidate_shop(payment["shop_id"])
         return "paid_cancelled"
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (now_iso(), payment["shop_id"], payment["order_id"]))
     record_order_usage(conn, payment["shop_id"], payment["order_id"])
     notify(conn, payment["shop_id"], "owner", "Payment received", "A print order has been paid and is ready for review.", payment["order_id"])
     _queue_automatic_if_allowed(conn, payment["shop_id"], payment["order_id"])
+    invalidate_shop(payment["shop_id"])
     return "paid"
 
 
@@ -221,16 +248,23 @@ def _queue_automatic_if_allowed(conn: sqlite3.Connection, shop_id: str, order_id
     printing = settings["printing"]
     if printing.get("mode") != "automatic" or not printing.get("automatic_enabled") or printing.get("manual_approval", True):
         return
-    documents = conn.execute("SELECT page_count, settings_json FROM documents WHERE shop_id = ? AND order_id = ?",
+    documents = conn.execute("SELECT page_count, needs_review, settings_json FROM documents WHERE shop_id = ? AND order_id = ?",
                              (shop_id, order_id)).fetchall()
+    from .layout import artifact_page_count, side_count
     try:
-        requires_review = any(
-            (json.loads(row["settings_json"]).get("color") == "color" and printing.get("approve_color", True))
-            or (((selected_page_count(json.loads(row["settings_json"]).get("page_selection", "all"), row["page_count"]) or 0) *
-                 json.loads(row["settings_json"]).get("copies", 1)) >= printing.get("large_job_pages", 100)
-                and printing.get("approve_large_jobs", True))
-            for row in documents
-        )
+        if any(row["needs_review"] or row["page_count"] is None for row in documents):
+            return
+        requires_review = False
+        for row in documents:
+            doc_cfg = json.loads(row["settings_json"])
+            if doc_cfg.get("color") == "color" and printing.get("approve_color", True):
+                requires_review = True
+                break
+            pages = selected_page_count(doc_cfg.get("page_selection", "all"), row["page_count"]) or 0
+            output_pages = artifact_page_count(side_count(pages, doc_cfg), doc_cfg) * doc_cfg.get("copies", 1)
+            if output_pages >= printing.get("large_job_pages", 100) and printing.get("approve_large_jobs", True):
+                requires_review = True
+                break
         if requires_review:
             notify(conn, shop_id, "owner", "Print approval required",
                    "A paid order has color or high-page-count print settings that need owner approval before automatic printing.", order_id)
@@ -452,7 +486,9 @@ def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, act
     log_action(conn, shop_id, actor_id, "payment.counter_received", "order", order_id, {"method": method})
     notify(conn, shop_id, "owner", "UPI payment recorded" if method == "upi" else "Counter payment recorded", f"{order['ticket']} is now paid.", order_id)
     _queue_automatic_if_allowed(conn, shop_id, order_id)
-    return {**dict(order), "payment_status": "paid", "status": "confirmed"}
+    invalidate_shop(shop_id)
+    refreshed_status = conn.execute("SELECT status FROM orders WHERE shop_id = ? AND id = ?", (shop_id, order_id)).fetchone()["status"]
+    return {**dict(order), "payment_status": "paid", "status": refreshed_status}
 
 
 def upi_request(conn: sqlite3.Connection, shop_id: str, order: dict) -> dict | None:
@@ -543,6 +579,7 @@ def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_
             refund = dict(conn.execute("SELECT * FROM refunds WHERE id = ?", (refund_id,)).fetchone())
             if payment["provider"] == "counter":
                 _refresh_refund_total(conn, payment["id"])
+                invalidate_shop(shop_id)
         if payment["provider"] == "counter" or refund["status"] != "processing" or refund["provider_refund_id"]:
             return refund
     # The provider key is unique across our whole installation, not just one
@@ -570,5 +607,6 @@ def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_
                          "WHERE id = ? AND shop_id = ?", (remote["id"], remote["status"],
                           now_iso() if remote["status"] == "processed" else None, refund["id"], shop_id))
         _refresh_refund_total(conn, payment["id"])
+        invalidate_shop(shop_id)
         return dict(conn.execute("SELECT * FROM refunds WHERE id = ? AND shop_id = ?",
                                  (refund["id"], shop_id)).fetchone())

@@ -1,0 +1,134 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-blue_quire}
+      POSTGRES_USER: ${POSTGRES_USER:-blue_quire}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-before-production}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-blue_quire} -d ${POSTGRES_DB:-blue_quire}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - backend
+
+  app:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    env_file:
+      - .env
+    environment:
+      SMX_HOST: 0.0.0.0
+      SMX_PORT: "8080"
+      SMX_DATABASE_URL: postgresql://${POSTGRES_USER:-blue_quire}:${POSTGRES_PASSWORD:-change-me-before-production}@postgres:5432/${POSTGRES_DB:-blue_quire}
+      SMX_REDIS_URL: redis://redis:6379/0
+      SMX_INLINE_WORKER: "false"
+      SMX_LOG_FORMAT: json
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 1G
+          cpus: "2.0"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev,noexec
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; import json; r=urlopen('http://127.0.0.1:8080/api/health/ready', timeout=3); assert r.status==200 and json.load(r).get('ready') is True"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    networks:
+      - backend
+
+  worker:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    command: ["python", "manage.py", "worker"]
+    env_file:
+      - .env
+    environment:
+      SMX_DATABASE_URL: postgresql://${POSTGRES_USER:-blue_quire}:${POSTGRES_PASSWORD:-change-me-before-production}@postgres:5432/${POSTGRES_DB:-blue_quire}
+      SMX_REDIS_URL: redis://redis:6379/0
+      SMX_INLINE_WORKER: "false"
+      SMX_LOG_FORMAT: json
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev,noexec
+    networks:
+      - backend
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/blue-quire.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:80/nginx-health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    networks:
+      - backend
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  pg-data:
+  redis-data:

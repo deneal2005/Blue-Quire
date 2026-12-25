@@ -71,6 +71,7 @@ window.AccountPages = (() => {
         <p class="micro">Cannot scan? Enter this key in the app:</p><div class="code-box">${esc(setup.secret.match(/.{1,4}/g).join(" "))}</div>${codeField("6-digit code from the app")}${formError}<button class="btn accent" type="submit">Turn on</button></form>`);
       onSubmit(document.querySelector("[data-step-form]"), "Checking…", async codes => {
         const result = await api("/api/auth/two-step/enable", { method: "POST", body: { code: codes.get("code") } });
+        if (result.csrf_token) state.csrf = result.csrf_token;
         state.owner.user.two_step = true;
         showModal("Save your recovery codes", `<p>Two-step sign-in is on. If you lose your phone, each of these codes signs you in once. Write them down now, because they are not shown again.</p><div class="code-box recovery-codes">${result.recovery_codes.map(code => `<span>${esc(code)}</span>`).join("")}</div>
           <div class="detail-actions"><button type="button" class="btn secondary" data-copy-codes>Copy codes</button><button type="button" class="btn accent" data-modal-close>I have saved them</button></div>`);
@@ -82,7 +83,8 @@ window.AccountPages = (() => {
   function turnOff() {
     showModal("Turn off two-step sign-in", `<form class="settings-form" data-step-form><p>Your account will need only a password.</p>${passwordField}${codeField("6-digit code or a recovery code")}${formError}<button class="btn danger" type="submit">Turn off</button></form>`);
     onSubmit(document.querySelector("[data-step-form]"), "Checking…", async values => {
-      await api("/api/auth/two-step/disable", { method: "POST", body: Object.fromEntries(values) });
+      const result = await api("/api/auth/two-step/disable", { method: "POST", body: Object.fromEntries(values) });
+      if (result.csrf_token) state.csrf = result.csrf_token;
       state.owner.user.two_step = false;
       closeModal(); toast("Two-step sign-in is off.", "success");
     });

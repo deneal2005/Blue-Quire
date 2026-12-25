@@ -61,21 +61,40 @@ def indian(number: int) -> str:
 
 
 def plans(conn) -> dict[str, dict]:
-    return {row["id"]: dict(row) for row in conn.execute("SELECT * FROM plans ORDER BY sort_order")}
+    from .cache import CACHE
+    from .db import db_cache_stamp
+    ver = CACHE.version("platform")
+    cache_key = f"billing:plans:v{ver}:{db_cache_stamp(conn)}"
+    cached = CACHE.get_json(cache_key)
+    if cached is not None:
+        return cached
+    data = {row["id"]: dict(row) for row in conn.execute("SELECT * FROM plans ORDER BY sort_order")}
+    CACHE.set_json(cache_key, data, ttl_seconds=120)
+    return data
 
 
 def rules(conn) -> dict:
+    from .cache import CACHE
+    from .db import db_cache_stamp
+    ver = CACHE.version("platform")
+    cache_key = f"billing:rules:v{ver}:{db_cache_stamp(conn)}"
+    cached = CACHE.get_json(cache_key)
+    if cached is not None:
+        return cached
     row = dict(conn.execute("SELECT * FROM billing_rules WHERE id = 1").fetchone())
     row.pop("id")
     row["signups_open"] = bool(row["signups_open"])
+    CACHE.set_json(cache_key, row, ttl_seconds=120)
     return row
 
 
 def start_trial(conn, shop_id: str) -> None:
+    from .cache import invalidate_shop
     now = datetime.now(timezone.utc)
     conn.execute("INSERT INTO shop_billing(shop_id, trial_started_at, trial_ends_at) VALUES (?, ?, ?) "
                  "ON CONFLICT(shop_id) DO UPDATE SET trial_started_at = excluded.trial_started_at, trial_ends_at = excluded.trial_ends_at",
                  (shop_id, _iso(now), _iso(now + timedelta(days=rules(conn)["trial_days"]))))
+    invalidate_shop(shop_id)
 
 
 def count_pages(snapshot: dict) -> int:
@@ -99,13 +118,7 @@ def _payments(conn, shop_id: str) -> list[dict]:
         "SELECT * FROM platform_payments WHERE shop_id = ? AND voided_at IS NULL ORDER BY period_start, created_at", (shop_id,))]
 
 
-def shop_state(conn, shop_id: str, now: datetime | None = None, catalog: dict | None = None,
-               policy: dict | None = None) -> dict:
-    """Current plan, billing window and usage for one shop."""
-    now = now or datetime.now(timezone.utc)
-    catalog, policy, stamp = catalog or plans(conn), policy or rules(conn), _iso(now)
-    billing = conn.execute("SELECT * FROM shop_billing WHERE shop_id = ?", (shop_id,)).fetchone()
-    ledger = _payments(conn, shop_id)
+def _compute_shop_window(billing, ledger: list[dict], now: datetime, catalog: dict, policy: dict, stamp: str) -> dict:
     paid = [entry for entry in ledger if entry["kind"] == "plan"]
     current = max((entry for entry in paid if entry["period_start"] <= stamp < entry["period_end"]),
                   key=lambda entry: (catalog[entry["plan_id"]]["price_paise"], entry["created_at"]), default=None)
@@ -136,25 +149,47 @@ def shop_state(conn, shop_id: str, now: datetime | None = None, catalog: dict | 
         lapsed = ended["plan_id"] if ended else None
     extras = [entry for entry in ledger if entry["kind"] == "extra" and entry["period_start"] <= stamp < entry["period_end"]]
     extra_orders, extra_pages = (sum(entry[name] for entry in extras) for name in ("orders", "pages"))
-    orders, pages = conn.execute(
-        "SELECT count(*), coalesce(sum(u.pages), 0) FROM order_usage u JOIN orders o ON o.id = u.order_id "
-        "WHERE u.shop_id = ? AND u.counted_at >= ? AND u.counted_at < ? AND o.status != 'cancelled'",
-        (shop_id, start, end)).fetchone()
-    order_limit = catalog[plan_id]["monthly_orders"] + extra_orders
-    page_limit = catalog[plan_id]["monthly_pages"] + extra_pages
-    measures = [(orders, order_limit), (pages, page_limit)]
     upcoming = min((entry for entry in paid if entry["period_start"] > stamp), key=lambda entry: entry["period_start"], default=None)
     return {
-        "status": status, "plan_id": plan_id, "plan_name": catalog[plan_id]["name"], "ends_at": ends_at,
-        "period_start": start, "resets_at": end, "orders": orders, "order_limit": order_limit,
-        "pages": pages, "page_limit": page_limit, "extra_orders": extra_orders, "extra_pages": extra_pages,
+        "status": status, "plan_id": plan_id, "ends_at": ends_at,
+        "start": start, "end": end, "lapsed": lapsed,
+        "extra_orders": extra_orders, "extra_pages": extra_pages,
+        "upcoming": upcoming,
+    }
+
+
+def _build_shop_state(billing, window: dict, orders: int, pages: int, catalog: dict, policy: dict) -> dict:
+    plan_id = window["plan_id"]
+    order_limit = catalog[plan_id]["monthly_orders"] + window["extra_orders"]
+    page_limit = catalog[plan_id]["monthly_pages"] + window["extra_pages"]
+    measures = [(orders, order_limit), (pages, page_limit)]
+    upcoming = window["upcoming"]
+    return {
+        "status": window["status"], "plan_id": plan_id, "plan_name": catalog[plan_id]["name"], "ends_at": window["ends_at"],
+        "period_start": window["start"], "resets_at": window["end"], "orders": orders, "order_limit": order_limit,
+        "pages": pages, "page_limit": page_limit, "extra_orders": window["extra_orders"], "extra_pages": window["extra_pages"],
         "order_percent": orders * 100 // order_limit, "page_percent": pages * 100 // page_limit,
         "level": _level(measures, policy),
         "next_plan_id": upcoming["plan_id"] if upcoming else None, "next_starts_at": upcoming["period_start"] if upcoming else None,
-        "lapsed_plan_id": lapsed,
+        "lapsed_plan_id": window["lapsed"],
         "requested_plan_id": billing["requested_plan_id"] if billing else None,
         "requested_at": billing["requested_at"] if billing else None,
     }
+
+
+def shop_state(conn, shop_id: str, now: datetime | None = None, catalog: dict | None = None,
+               policy: dict | None = None) -> dict:
+    """Current plan, billing window and usage for one shop."""
+    now = now or datetime.now(timezone.utc)
+    catalog, policy, stamp = catalog or plans(conn), policy or rules(conn), _iso(now)
+    billing = conn.execute("SELECT * FROM shop_billing WHERE shop_id = ?", (shop_id,)).fetchone()
+    ledger = _payments(conn, shop_id)
+    window = _compute_shop_window(billing, ledger, now, catalog, policy, stamp)
+    orders, pages = conn.execute(
+        "SELECT count(*), coalesce(sum(u.pages), 0) FROM order_usage u JOIN orders o ON o.id = u.order_id "
+        "WHERE u.shop_id = ? AND u.counted_at >= ? AND u.counted_at < ? AND o.status != 'cancelled'",
+        (shop_id, window["start"], window["end"])).fetchone()
+    return _build_shop_state(billing, window, orders, pages, catalog, policy)
 
 
 def accepting_orders(conn, shop_id: str) -> bool:
@@ -165,6 +200,7 @@ def accepting_orders(conn, shop_id: str) -> bool:
 
 def record_order_usage(conn, shop_id: str, order_id: str) -> None:
     """Count an order against the plan once, inside the transaction that marks it paid."""
+    from .cache import invalidate_shop
     policy = rules(conn)
     snapshot = json.loads(conn.execute("SELECT pricing_snapshot_json FROM orders WHERE shop_id = ? AND id = ?",
                                        (shop_id, order_id)).fetchone()[0])
@@ -172,6 +208,7 @@ def record_order_usage(conn, shop_id: str, order_id: str) -> None:
     if not conn.execute("INSERT OR IGNORE INTO order_usage(order_id, shop_id, pages, counted_at) VALUES (?, ?, ?, ?)",
                         (order_id, shop_id, pages, now_iso())).rowcount:
         return
+    invalidate_shop(shop_id)
     usage = shop_state(conn, shop_id, policy=policy)
     before = _level([(usage["orders"] - 1, usage["order_limit"]), (usage["pages"] - pages, usage["page_limit"])], policy)
     levels = ("ok", "warning", "full", "paused")
@@ -188,11 +225,13 @@ def record_order_usage(conn, shop_id: str, order_id: str) -> None:
 
 @atomic_operation
 def request_plan(conn, shop_id: str, plan_id: str, actor_id: str) -> None:
+    from .cache import invalidate_shop
     plan = plans(conn).get(plan_id) if isinstance(plan_id, str) else None
     if plan_id != "extra" and (not plan or not plan["price_paise"]):
         raise ValueError("Choose a paid plan or an extra pack.")
     conn.execute("UPDATE shop_billing SET requested_plan_id = ?, requested_at = ? WHERE shop_id = ?", (plan_id, now_iso(), shop_id))
     log_action(conn, shop_id, actor_id, "billing.plan_requested", "plan", plan_id)
+    invalidate_shop(shop_id)
 
 
 @atomic_operation
@@ -264,6 +303,8 @@ def record_payment(conn, shop_id: str, payload: dict, actor_id: str) -> dict:
     notify(conn, shop_id, "owner", "Plan updated" if kind == "plan" else "Extra orders added",
            f"{catalog[plan_id]['name']} is paid until {finish.astimezone(IST):%d %b %Y}." if kind == "plan"
            else f"{indian(orders)} extra orders and {indian(pages)} extra pages were added to your current period.")
+    from .cache import invalidate_shop
+    invalidate_shop(shop_id)
     return row
 
 
@@ -284,6 +325,8 @@ def void_payment(conn, payment_id: str, reason: str, actor_id: str) -> None:
     conn.execute("UPDATE platform_payments SET voided_at = ?, void_reason = ? WHERE id = ?", (now_iso(), reason.strip(), payment_id))
     log_action(conn, entry["shop_id"], actor_id, "billing.payment_voided", "platform_payment", payment_id,
                {"reason": reason.strip(), "amount_paise": entry["amount_paise"]})
+    from .cache import invalidate_shop
+    invalidate_shop(entry["shop_id"])
 
 
 @atomic_operation
@@ -303,6 +346,8 @@ def update_plan(conn, plan_id: str, payload: dict, actor_id: str) -> None:
                  (price, orders, pages, tagline.strip(), plan_id))
     log_action(conn, None, actor_id, "billing.plan_changed", "plan", plan_id,
                {"from": [plan["price_paise"], plan["monthly_orders"], plan["monthly_pages"]], "to": [price, orders, pages]})
+    from .cache import invalidate_platform
+    invalidate_platform()
 
 
 @atomic_operation
@@ -320,6 +365,8 @@ def update_rules(conn, payload: dict, actor_id: str) -> None:
     values["signups_open"] = int(signups)
     conn.execute(f"UPDATE billing_rules SET {', '.join(name + ' = ?' for name in values)} WHERE id = 1", tuple(values.values()))
     log_action(conn, None, actor_id, "billing.rules_changed", "billing_rules", "1", values)
+    from .cache import invalidate_platform
+    invalidate_platform()
 
 
 def _paying_entry(entries: list[dict], stamp: str) -> dict | None:
@@ -336,13 +383,17 @@ def platform_overview(conn, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     catalog, policy, stamp = plans(conn), rules(conn), _iso(now)
     shops = conn.execute("SELECT id, name, created_at, approved_at FROM shops").fetchall()
+    billings = {row["shop_id"]: row for row in conn.execute("SELECT * FROM shop_billing")}
     ledger = [dict(row) for row in conn.execute(
         "SELECT p.*, s.name AS shop_name FROM platform_payments p JOIN shops s ON s.id = p.shop_id ORDER BY p.received_on DESC, p.created_at DESC")]
     valid = [entry for entry in ledger if not entry["voided_at"]]
     by_shop: dict[str, list] = {}
+    ledger_by_shop: dict[str, list] = {}
     for entry in valid:
         if entry["kind"] == "plan":
             by_shop.setdefault(entry["shop_id"], []).append(entry)
+    for entry in sorted(valid, key=lambda item: (item["period_start"], item["created_at"])):
+        ledger_by_shop.setdefault(entry["shop_id"], []).append(entry)
 
     def recurring(at: str) -> dict[str, dict]:
         found = {shop_id: _paying_entry(entries, at) for shop_id, entries in by_shop.items()}
@@ -365,8 +416,33 @@ def platform_overview(conn, now: datetime | None = None) -> dict:
             "new_shops": sum(_iso(start) <= row["created_at"] < _iso(end) for row in shops),
         })
     paying = recurring(stamp)
-    states = {row["id"]: {**shop_state(conn, row["id"], now, catalog, policy),
-                          "mrr_paise": monthly_value([paying[row["id"]]]) if row["id"] in paying else 0} for row in shops}
+    windows = {
+        row["id"]: _compute_shop_window(billings.get(row["id"]), ledger_by_shop.get(row["id"], []), now, catalog, policy, stamp)
+        for row in shops
+    }
+    usage_by_shop: dict[str, list[tuple[str, int]]] = {}
+    if windows:
+        min_start = min(w["start"] for w in windows.values())
+        max_end = max(w["end"] for w in windows.values())
+        for row in conn.execute(
+            "SELECT u.shop_id, u.counted_at, u.pages FROM order_usage u JOIN orders o ON o.id = u.order_id "
+            "WHERE u.counted_at >= ? AND u.counted_at < ? AND o.status != 'cancelled'",
+            (min_start, max_end),
+        ):
+            usage_by_shop.setdefault(row["shop_id"], []).append((row["counted_at"], row["pages"]))
+    states = {}
+    for row in shops:
+        sid = row["id"]
+        w = windows[sid]
+        orders_count, pages_sum = 0, 0
+        for counted_at, pages in usage_by_shop.get(sid, ()):
+            if w["start"] <= counted_at < w["end"]:
+                orders_count += 1
+                pages_sum += pages
+        states[sid] = {
+            **_build_shop_state(billings.get(sid), w, orders_count, pages_sum, catalog, policy),
+            "mrr_paise": monthly_value([paying[sid]]) if sid in paying else 0,
+        }
     mix = [{"plan_id": plan_id, "name": plan["name"],
             "shops": sum(state["plan_id"] == plan_id and state["status"] != "trial" for state in states.values()),
             "mrr_paise": monthly_value([entry for entry in paying.values() if entry["plan_id"] == plan_id])}

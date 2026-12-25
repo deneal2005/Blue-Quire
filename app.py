@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import gzip
+import hashlib
 import ipaddress
 import logging
 import re
 import signal
 import socket
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+import brotli
 
 from smarth_xerox import config
+from smarth_xerox.cache import CACHE
+from smarth_xerox.db import close_pools
 from smarth_xerox.http_app import Application, Response, json_response
+from smarth_xerox.jobs import acquire_leader_lock, worker_loop
+from smarth_xerox.observability import METRICS, configure_logging
 from smarth_xerox.retention import cleanup_expired
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -30,6 +39,7 @@ ASSETS = {
     "/legal": ("legal.html", "text/html; charset=utf-8"),
     "/static/legal.css": ("legal.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/admin.js": ("admin.js", "text/javascript; charset=utf-8"),
     "/static/account.js": ("account.js", "text/javascript; charset=utf-8"),
     "/static/platform.js": ("platform.js", "text/javascript; charset=utf-8"),
     "/static/platform.css": ("platform.css", "text/css; charset=utf-8"),
@@ -39,10 +49,53 @@ ASSETS = {
     "/static/brand-64.png": ("brand-64.png", "image/png"),
     "/static/brand-192.png": ("brand-192.png", "image/png"),
     "/static/brand-512.png": ("brand-512.png", "image/png"),
+    "/static/brand-64.webp": ("brand-64.webp", "image/webp"),
+    "/static/brand-192.webp": ("brand-192.webp", "image/webp"),
+    "/static/brand-512.webp": ("brand-512.webp", "image/webp"),
     "/static/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
 }
+COMPRESSIBLE_TYPES = frozenset({
+    "text/html", "text/css", "text/javascript", "application/javascript",
+    "application/json", "application/manifest+json", "image/svg+xml", "text/plain",
+})
+_STATIC_MEM_CACHE: dict[str, dict] = {}
+_STATIC_MEM_LOCK = threading.Lock()
+_UUID_OR_HEX_RE = re.compile(r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|/[0-9a-f]{16,}")
 application: Application | None = None
 LOGGER = logging.getLogger("copera.http")
+
+
+def _route_label(path: str) -> str:
+    if path in ASSETS:
+        return path if not path.startswith("/static/") else "/static/*"
+    if path.startswith("/api/public/shops/"):
+        parts = path.strip("/").split("/")
+        if len(parts) >= 5:
+            return f"/api/public/shops/:slug/{'/'.join(':id' if '-' in p and len(p) >= 16 else p for p in parts[4:])}"
+    return _UUID_OR_HEX_RE.sub("/:id", path)
+
+
+def _load_static_asset(name: str, path: Path, content_type: str) -> dict:
+    st = path.stat()
+    key = name
+    with _STATIC_MEM_LOCK:
+        cached = _STATIC_MEM_CACHE.get(key)
+        if cached and cached["mtime_ns"] == st.st_mtime_ns and cached["size"] == st.st_size:
+            return cached
+    raw = path.read_bytes()
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    ct_base = content_type.split(";", 1)[0].strip().lower()
+    br_bytes = gz_bytes = None
+    if ct_base in COMPRESSIBLE_TYPES and len(raw) >= 512:
+        br_bytes = brotli.compress(raw, quality=5)
+        gz_bytes = gzip.compress(raw, compresslevel=6)
+    entry = {
+        "mtime_ns": st.st_mtime_ns, "size": st.st_size,
+        "raw": raw, "br": br_bytes, "gz": gz_bytes, "etag": etag,
+    }
+    with _STATIC_MEM_LOCK:
+        _STATIC_MEM_CACHE[key] = entry
+    return entry
 
 
 def _ip(value):
@@ -83,7 +136,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, server_address, handler_class):
         self._workers = threading.BoundedSemaphore(config.MAX_HTTP_WORKERS)
@@ -117,6 +170,33 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self._workers.release()
 
 
+def _negotiate_encoding(headers) -> str:
+    raw = headers.get("Accept-Encoding", "") if headers else ""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    tokens = {part.split(";", 1)[0].strip().lower() for part in raw.split(",")}
+    if "br" in tokens:
+        return "br"
+    if "gzip" in tokens:
+        return "gzip"
+    return ""
+
+
+def _csp_header() -> str:
+    cdn = ""
+    raw_cdn = getattr(config, "CDN_BASE_URL", "").strip().rstrip("/")
+    if raw_cdn:
+        parsed = urlsplit(raw_cdn)
+        if parsed.scheme in ("https", "http") and parsed.netloc:
+            cdn = f" {parsed.scheme}://{parsed.netloc}"
+    return (
+        f"default-src 'self'; img-src 'self'{cdn} data: blob:; style-src 'self'{cdn}; "
+        f"script-src 'self'{cdn} https://checkout.razorpay.com; connect-src 'self' https://api.razorpay.com; "
+        "frame-src blob: https://api.razorpay.com https://checkout.razorpay.com; object-src 'none'; "
+        "base-uri 'self'; frame-ancestors 'none'; form-action 'self' https://api.razorpay.com"
+    )
+
+
 class RequestHandler(BaseHTTPRequestHandler):
     server_version = "BlueQuire"
     sys_version = ""
@@ -140,7 +220,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             else:
                 parts = path.strip("/").split("/")
                 if len(parts) >= 2 and parts[0] == "api" and parts[1] in (
-                    "public", "auth", "admin", "super-admin", "agent", "payments", "webhooks", "health"
+                    "public", "auth", "admin", "super-admin", "agent", "payments", "webhooks", "health", "metrics"
                 ):
                     route = f"api/{parts[1]}"
         except (ValueError, AttributeError):
@@ -206,13 +286,15 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise RequestRejected(400, "invalid_host", "The request Host header is invalid.")
         # Plain loopback health checks remain usable in production. All user-facing
         # routes use the public canonical host, even when incoming TLS terminates at a proxy.
-        health = path == "/api/health" and self.command in ("GET", "HEAD")
+        health = path in ("/api/health", "/api/health/live", "/api/health/ready") and self.command in ("GET", "HEAD")
         if config.is_public() and not health:
             if host_origin != config.origin_tuple(config.PUBLIC_BASE_URL):
                 raise RequestRejected(421, "invalid_host", "Use the configured public Blue Quire address.")
         return path
 
     def _serve(self, method: str) -> None:
+        started = time.perf_counter()
+        route = getattr(self, "path", "/")
         try:
             route = self._validate_target()
             length = self._body_length(method, route)
@@ -222,16 +304,39 @@ class RequestHandler(BaseHTTPRequestHandler):
                 path = STATIC / name
                 if not path.is_file():
                     response = json_response(503, {"error": {"code": "ui_unavailable", "message": "Application files are missing."}})
-                else:
+                elif route in ("/legal", "/pricing"):
                     content = path.read_bytes()
                     if route == "/legal":
                         from smarth_xerox.legal import render_legal_html
                         content = render_legal_html(content)
-                    elif route == "/pricing":
+                    else:
                         from smarth_xerox.pricing_page import render_pricing_html
                         content = render_pricing_html(content)
                     response = Response(200, content, content_type, {"Cache-Control": "no-cache"})
-            elif method == "HEAD" and route != "/api/health":
+                else:
+                    entry = _load_static_asset(name, path, content_type)
+                    query_params = parse_qs(urlsplit(self.path).query)
+                    if route.startswith("/static/") and "v" in query_params:
+                        cache_control = "public, max-age=31536000, immutable"
+                    elif name.endswith((".png", ".webp", ".svg", ".webmanifest")):
+                        cache_control = "public, max-age=3600, stale-while-revalidate=86400"
+                    else:
+                        cache_control = "no-cache"
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if inm and inm == entry["etag"]:
+                        response = Response(304, b"", content_type, {
+                            "Cache-Control": cache_control, "ETag": entry["etag"], "Vary": "Accept-Encoding",
+                        })
+                    else:
+                        enc = _negotiate_encoding(self.headers) if method != "HEAD" else ""
+                        pre = entry["br"] if enc == "br" else entry["gz"] if enc == "gzip" else None
+                        headers = {"Cache-Control": cache_control, "ETag": entry["etag"], "Vary": "Accept-Encoding"}
+                        if pre is not None:
+                            headers["Content-Encoding"] = enc
+                            response = Response(200, pre, content_type, headers)
+                        else:
+                            response = Response(200, entry["raw"], content_type, headers)
+            elif method == "HEAD" and route not in ("/api/health", "/api/health/live", "/api/health/ready"):
                 # Do not turn a HEAD into a potentially state-changing agent GET.
                 response = json_response(405, {"error": {"code": "method_not_allowed", "message": "HEAD is not supported for this route."}})
             else:
@@ -242,6 +347,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
             response = json_response(503, {"error": {"code": "service_unavailable", "message": "The service is temporarily unavailable."}})
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        METRICS.observe_request(method, _route_label(route), response.status, elapsed_ms)
         self._send(response)
 
     def do_HEAD(self) -> None:
@@ -284,30 +391,55 @@ class RequestHandler(BaseHTTPRequestHandler):
             return json_response(400, {"error": {"code": "incomplete_body", "message": "The request body is incomplete."}})
         if application is None:
             return json_response(503, {"error": {"code": "not_ready", "message": "The application is starting."}})
+        if not self.headers.get("X-Request-Id"):
+            self.headers["X-Request-Id"] = self.request_id
         return application.handle(method, self.path, self.headers, body, request_client_ip(self.client_address[0], self.headers))
 
     def _send(self, response) -> None:
         try:
+            body = response.body
+            headers = dict(response.headers)
+            ct_base = response.content_type.split(";", 1)[0].strip().lower()
+            if (
+                response.status == 200
+                and self.command != "HEAD"
+                and len(body) >= 512
+                and ct_base in COMPRESSIBLE_TYPES
+                and "Content-Encoding" not in headers
+                and "Content-Range" not in headers
+            ):
+                enc = _negotiate_encoding(self.headers)
+                if enc == "br":
+                    body = brotli.compress(body, quality=4)
+                    headers["Content-Encoding"] = "br"
+                elif enc == "gzip":
+                    body = gzip.compress(body, compresslevel=5)
+                    headers["Content-Encoding"] = "gzip"
+                if enc in ("br", "gzip"):
+                    existing_vary = headers.get("Vary", "")
+                    if not existing_vary:
+                        headers["Vary"] = "Accept-Encoding"
+                    elif "accept-encoding" not in existing_vary.lower():
+                        headers["Vary"] = f"{existing_vary}, Accept-Encoding"
             self.send_response(response.status)
             self.send_header("Content-Type", response.content_type)
-            self.send_header("Content-Length", str(len(response.body)))
+            if response.status != 304:
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; "
-                             "script-src 'self' https://checkout.razorpay.com; connect-src 'self' https://api.razorpay.com; "
-                             "frame-src blob: https://api.razorpay.com https://checkout.razorpay.com; object-src 'none'; "
-                             "base-uri 'self'; frame-ancestors 'none'; form-action 'self' https://api.razorpay.com")
+            self.send_header("Content-Security-Policy", _csp_header())
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-            self.send_header("X-Request-ID", self.request_id)
-            self.send_header("Cache-Control", response.headers.get("Cache-Control", "no-store"))
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+            self.send_header("X-Request-ID", headers.get("X-Request-Id", self.request_id))
+            self.send_header("Cache-Control", headers.get("Cache-Control", "no-store"))
             if config.ENV.lower() == "trial":
                 self.send_header("X-Robots-Tag", "noindex")
             if config.SECURE_COOKIES:
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
-            for key, value in response.headers.items():
-                if key.lower() in ("cache-control", "cross-origin-resource-policy", "content-length", "content-type"):
+            for key, value in headers.items():
+                if key.lower() in ("cache-control", "cross-origin-resource-policy", "content-length", "content-type", "x-request-id"):
                     continue
                 if isinstance(value, list):
                     for item in value:
@@ -317,8 +449,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.close_connection = True
             self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(response.body)
+            if self.command != "HEAD" and response.status != 304:
+                self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             LOGGER.debug("request_id=%s connection ended before response", self.request_id)
 
@@ -331,31 +463,42 @@ class RequestRejected(Exception):
 
 def main() -> None:
     global application
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure_logging()
     config.validate_runtime()
     from smarth_xerox.legal import validate_legal_launch
     validate_legal_launch()
     application = Application()
-    if not config.VERCEL:  # There, a daily visit to /api/maintenance does this.
+    if not config.VERCEL and acquire_leader_lock("retention_cleanup_boot", ttl_seconds=300):
         cleanup_expired()
     stop_cleanup = threading.Event()
+    stop_worker = threading.Event()
 
     def cleanup_loop() -> None:
         while not stop_cleanup.wait(24 * 60 * 60):
             try:
-                cleanup_expired()
+                if acquire_leader_lock("retention_cleanup_daily", ttl_seconds=3600):
+                    cleanup_expired()
             except Exception as error:
                 logging.getLogger("copera.retention").error("Scheduled cleanup failed (%s)", type(error).__name__)
 
     threading.Thread(target=cleanup_loop, daemon=True, name="copera-retention").start()
+    worker_thread = None
+    if getattr(config, "INLINE_WORKER", True):
+        worker_thread = threading.Thread(
+            target=worker_loop, args=(stop_worker,), daemon=True, name="bluequire-worker"
+        )
+        worker_thread.start()
     server = BoundedHTTPServer((config.HOST, config.PORT), RequestHandler)
     stopping = threading.Event()
 
     def stop_server(signum, _frame):
         if not stopping.is_set():
             stopping.set()
+            if application is not None:
+                application.is_draining = True
             stop_cleanup.set()
-            LOGGER.info("Graceful shutdown requested")
+            stop_worker.set()
+            LOGGER.info("Graceful shutdown requested (signal=%s)", signum)
             # Calling shutdown from the serve_forever thread would deadlock.
             threading.Thread(target=server.shutdown, daemon=True, name="copera-shutdown").start()
 
@@ -366,7 +509,12 @@ def main() -> None:
         server.serve_forever(poll_interval=0.5)
     finally:
         stop_cleanup.set()
+        stop_worker.set()
+        if worker_thread is not None:
+            worker_thread.join(timeout=5.0)
         server.server_close()
+        close_pools()
+        CACHE.close()
 
 
 if __name__ == "__main__":

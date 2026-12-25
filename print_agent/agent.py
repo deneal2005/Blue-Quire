@@ -140,14 +140,116 @@ def api_request(config_value: dict, method: str, path: str, payload: dict | None
     return None, body
 
 
-def pair(server_url: str, device_name: str) -> dict:
+def _recommended_role(name: str, driver_name: str, color: bool | None) -> str:
+    if color is True:
+        return "color"
+    if color is False:
+        return "bw"
+    haystack = f"{name} {driver_name}".lower()
+    if any(tok in haystack for tok in ("mono", "monochrome", "b&w", "black & white", "lbp2900", "lbp6030", "m1005", "hl-l23", "1020")):
+        return "bw"
+    if any(tok in haystack for tok in ("smart tank", "hp540", "hp 540", "color", "ink tank", "pixma g", "l3110", "ecotank")):
+        return "color"
+    return "both"
+
+
+def _parse_cups_lpoptions(text: str) -> dict:
+    paper_line = next(
+        (entry for entry in text.splitlines() if entry.lower().startswith(("pagesize/", "media/"))),
+        "",
+    )
+    paper_values = paper_line.partition(":")[2]
+    paper_sizes = sorted({
+        size.upper()
+        for size in re.findall(r"\b(A4|A3|Legal|Letter)\b", paper_values, flags=re.IGNORECASE)
+    })
+
+    color: bool | None = None
+    for entry in text.splitlines():
+        key, sep, values = entry.partition(":")
+        if not sep:
+            continue
+        key_l = key.lower()
+        val_l = values.lower()
+        if any(k in key_l for k in ("cngrayscale", "grayscaleonly")):
+            if re.search(r"\b(false|off|no)\b", val_l):
+                color = True
+            elif re.search(r"\b(true|on|yes)\b", val_l):
+                color = False
+            break
+        if any(k in key_l for k in ("colormodel", "cncolormode", "colormode", "outputmode", "processcolormodel", "arcmode")) or (
+            "color" in key_l and "/" in key_l
+        ):
+            has_color = bool(re.search(r"\b(rgb|cmyk|cmy|srgb|adobergb|color|photo|true)\b", val_l))
+            has_mono = bool(re.search(r"\b(gray|grayscale|mono|monochrome|black|konly|false)\b", val_l))
+            if has_color:
+                color = True
+            elif has_mono:
+                color = False
+            break
+
+    duplex: bool | None = None
+    for entry in text.splitlines():
+        key, sep, values = entry.partition(":")
+        if not sep:
+            continue
+        key_l = key.lower()
+        val_l = values.lower()
+        if "duplex" in key_l or "2-sided" in key_l:
+            if re.search(r"\b(duplexnotumble|duplextumble|longedge|shortedge|true|both)\b", val_l):
+                duplex = True
+            elif val_l.strip():
+                duplex = False
+            break
+
+    return {"paper_sizes": paper_sizes, "color": color, "duplex": duplex}
+
+
+def _parse_windows_printers(entries: list[dict]) -> list[dict]:
+    printers = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()
+        if not name:
+            continue
+        state = str(item.get("status", "")).lower()
+        raw_sizes = item.get("paper_sizes")
+        if isinstance(raw_sizes, list):
+            sizes = [str(size).upper() for size in raw_sizes if str(size).strip()]
+        elif raw_sizes:
+            sizes = [str(raw_sizes).upper()]
+        else:
+            sizes = []
+        norm_sizes = []
+        for s in sizes:
+            for cand in ("A4", "A3", "LEGAL", "LETTER"):
+                if cand in s and cand not in norm_sizes:
+                    norm_sizes.append(cand)
+        driver_name = str(item.get("driver_name", "") or "").strip()[:120]
+        color = item.get("color") if isinstance(item.get("color"), bool) else None
+        duplex = item.get("duplex") if isinstance(item.get("duplex"), bool) else None
+        printers.append({
+            "name": name,
+            "status": "offline" if "offline" in state or "paused" in state or "error" in state else "ready",
+            "is_default": bool(item.get("is_default")),
+            "color": color,
+            "duplex": duplex,
+            "paper_sizes": norm_sizes,
+            "driver_name": driver_name,
+            "recommended_role": _recommended_role(name, driver_name, color),
+        })
+    return printers
+
+
+def pair(server_url: str, device_name: str, *, pairing_code: str | None = None) -> dict:
     server_url = _require_safe_server(server_url)
-    pairing_code = getpass.getpass("One-time pairing code from the owner dashboard: ").strip()
-    if len(pairing_code) < 20:
+    code = pairing_code.strip() if pairing_code else getpass.getpass("One-time pairing code from the owner dashboard: ").strip()
+    if len(code) < 20:
         raise ValueError("The pairing code is invalid or incomplete.")
     request = urllib.request.Request(
         server_url + "/api/agent/pair",
-        data=json.dumps({"pairing_code": pairing_code, "device_name": device_name}).encode(),
+        data=json.dumps({"pairing_code": code, "device_name": device_name}).encode(),
         method="POST", headers={"Content-Type": "application/json"},
     )
     try:
@@ -162,18 +264,36 @@ def pair(server_url: str, device_name: str) -> dict:
         raise RuntimeError("The server did not return agent credentials.")
     path = save_config(credentials)
     print(f"Paired with shop {credentials.get('shop_id', '')[:8]}. Credentials saved to {path}.")
+    try:
+        discovered = discover_printers()
+        heartbeat(credentials, discovered, None)
+        if discovered:
+            print(f"Detected {len(discovered)} driver printer(s) and sent them to Blue Quire:")
+            for p in discovered:
+                cap = "Color" if p.get("color") else "B&W" if p.get("color") is False else "Auto"
+                drv = f" · {p['driver_name']}" if p.get("driver_name") else ""
+                print(f"  - {p['name']} [{p['status']}, {cap}, suggested={p.get('recommended_role', 'both')}{drv}]")
+        else:
+            print("No local OS printers detected right now. You can add or scan printers from the dashboard.")
+    except (ConnectionError, RuntimeError, ValueError, OSError):
+        print("Paired successfully; start the worker (`python3 print_agent/agent.py run`) to report printers.")
     print("Keep this user account private. Revoke this agent from the owner dashboard if the computer is replaced.")
     return credentials
 
 
-def discover_printers() -> list[dict]:
+def discover_printers(runner=subprocess.run) -> list[dict]:
     if os.name == "nt":
-        script = ("Get-Printer | ForEach-Object { $c = Get-PrintConfiguration -PrinterName $_.Name -ErrorAction SilentlyContinue; "
-                  "[PSCustomObject]@{name=$_.Name; status=$_.PrinterStatus.ToString(); is_default=$_.Default; "
-                  "color=$c.Color; duplex=($c.DuplexingMode -and $c.DuplexingMode -ne 'OneSided'); paper_sizes=@($c.PaperSize.ToString())} } "
-                  "| ConvertTo-Json -Compress")
-        result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                                capture_output=True, text=True, timeout=20, check=False)
+        script = (
+            "Get-Printer | ForEach-Object { "
+            "$c = Get-PrintConfiguration -PrinterName $_.Name -ErrorAction SilentlyContinue; "
+            "$ps = @(); if ($c -and $c.PaperSize) { $ps = @($c.PaperSize.ToString()) }; "
+            "[PSCustomObject]@{name=$_.Name; status=$_.PrinterStatus.ToString(); is_default=$_.Default; "
+            "driver_name=$_.DriverName; color=$(if ($c) { $c.Color } else { $null }); "
+            "duplex=$(if ($c -and $c.DuplexingMode) { $c.DuplexingMode -ne 'OneSided' } else { $null }); "
+            "paper_sizes=$ps} } | ConvertTo-Json -Compress"
+        )
+        result = runner(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                        capture_output=True, text=True, timeout=20, check=False)
         if result.returncode != 0:
             return []
         try:
@@ -181,40 +301,44 @@ def discover_printers() -> list[dict]:
         except json.JSONDecodeError:
             return []
         entries = parsed if isinstance(parsed, list) else [parsed]
-        printers = []
-        for item in entries:
-            state = str(item.get("status", "")).lower()
-            printers.append({"name": str(item.get("name", "")),
-                             "status": "offline" if "offline" in state or "paused" in state else "ready",
-                             "is_default": bool(item.get("is_default")), "color": item.get("color"),
-                             "duplex": item.get("duplex"),
-                             "paper_sizes": [str(size).upper() for size in item["paper_sizes"]] if isinstance(item.get("paper_sizes"), list)
-                             else [str(item["paper_sizes"]).upper()] if item.get("paper_sizes") else []})
-        return [printer for printer in printers if printer["name"]]
+        return _parse_windows_printers(entries)
     if not shutil.which("lpstat"):
         return []
-    status = subprocess.run(["lpstat", "-p", "-d"], capture_output=True, text=True, timeout=10, check=False)
+    status = runner(["lpstat", "-p", "-d"], capture_output=True, text=True, timeout=10, check=False)
     default_match = re.search(r"system default destination:\s*(.+)", status.stdout)
     default_name = default_match.group(1).strip() if default_match else ""
+    uri_map: dict[str, str] = {}
+    uris = runner(["lpstat", "-v"], capture_output=True, text=True, timeout=10, check=False)
+    for line in uris.stdout.splitlines():
+        vm = re.match(r"device for (.+?):\s*(.+)", line)
+        if vm:
+            uri_map[vm.group(1).strip()] = vm.group(2).strip()
     discovered = []
     for line in status.stdout.splitlines():
-        match = re.match(r"printer (.+?) is (idle|printing|disabled)(?:\s|$)", line)
+        match = re.match(r"printer (.+?) (?:is (idle|printing|disabled)|now (printing)|disabled)(?:\b|[.\s]|$)", line)
         if not match:
             continue
-        name, state = match.groups()
-        options = subprocess.run(["lpoptions", "-p", name, "-l"], capture_output=True, text=True, timeout=10, check=False) if shutil.which("lpoptions") else None
-        text = options.stdout if options else ""
-        paper_line = next((entry for entry in text.splitlines() if entry.lower().startswith("pagesize/")), "")
-        paper_sizes = re.findall(r"\b(A4|A3|Legal|Letter)\b", paper_line, flags=re.IGNORECASE)
-        color_line = next((entry for entry in text.splitlines() if "color" in entry.lower() and "/" in entry), "")
-        color_supported = bool(re.search(r"\b(RGB|CMYK|Color|True)\b", color_line, flags=re.IGNORECASE))
-        duplex_line = next((entry for entry in text.splitlines() if "duplex" in entry.lower() and "/" in entry), "")
-        duplex_supported = bool(re.search(r"\b(duplexno|duplextumble|duplexnotumble|true)\b", duplex_line, flags=re.IGNORECASE))
-        discovered.append({"name": name, "status": "offline" if state == "disabled" else "ready",
-                           "is_default": name == default_name,
-                           "color": color_supported if color_line else None,
-                           "duplex": duplex_supported if duplex_line else None,
-                           "paper_sizes": sorted(set(size.upper() for size in paper_sizes))})
+        name = match.group(1)
+        state = match.group(2) or match.group(3) or "disabled"
+        options = runner(["lpoptions", "-p", name, "-l"], capture_output=True, text=True, timeout=10, check=False) if shutil.which("lpoptions") else None
+        parsed_opts = _parse_cups_lpoptions(options.stdout if options else "")
+        driver_name = ""
+        detail = runner(["lpstat", "-l", "-p", name], capture_output=True, text=True, timeout=10, check=False)
+        desc_m = re.search(r"^\s*Description:\s*(.+)$", detail.stdout, flags=re.MULTILINE)
+        if desc_m:
+            driver_name = desc_m.group(1).strip()[:120]
+        elif name in uri_map:
+            driver_name = uri_map[name][:120]
+        discovered.append({
+            "name": name,
+            "status": "offline" if state == "disabled" else "ready",
+            "is_default": name == default_name,
+            "color": parsed_opts["color"],
+            "duplex": parsed_opts["duplex"],
+            "paper_sizes": parsed_opts["paper_sizes"],
+            "driver_name": driver_name,
+            "recommended_role": _recommended_role(name, driver_name, parsed_opts["color"]),
+        })
     return discovered
 
 
@@ -509,8 +633,23 @@ def _run_agent(config_value: dict) -> None:
             backoff = min(backoff * 2, 60)
 
 
-def make_test_pdf() -> bytes:
-    stream = b"BT /F1 20 Tf 72 720 Td (Blue Quire Print Agent test page) Tj ET"
+def make_test_pdf(*, color: bool = False, printer_name: str = "") -> bytes:
+    safe_label = re.sub(r"[^A-Za-z0-9 _.-]+", "", printer_name)[:48]
+    if color:
+        stream = (
+            b"0.09 0.35 0.65 rg 72 670 110 24 re f "
+            b"0.16 0.62 0.39 rg 192 670 110 24 re f "
+            b"0.85 0.36 0.16 rg 312 670 110 24 re f "
+            b"0 0 0 rg BT /F1 18 Tf 72 720 Td (Blue Quire Color Printer Test"
+            + (f" - {safe_label}".encode("ascii") if safe_label else b"")
+            + b") Tj ET"
+        )
+    else:
+        stream = (
+            b"0 0 0 rg BT /F1 18 Tf 72 720 Td (Blue Quire B&W Print Agent Test"
+            + (f" - {safe_label}".encode("ascii") if safe_label else b"")
+            + b") Tj ET"
+        )
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -531,28 +670,38 @@ def make_test_pdf() -> bytes:
     return bytes(pdf)
 
 
-def local_test_print(config_value: dict) -> None:
+def local_test_print(config_value: dict, *, printer_name: str | None = None, color: bool = False) -> None:
     printers = discover_printers()
     if not printers:
         raise RuntimeError("No printers were discovered. Check CUPS or Windows printer settings first.")
     ready = [printer for printer in printers if printer["status"] == "ready"]
     if not ready:
         raise RuntimeError("No ready printers were found.")
-    printer = next((item for item in ready if item["is_default"]), ready[0])
-    print("Discovered printers:")
-    for index, item in enumerate(ready, start=1):
-        print(f"{index}. {item['name']}" + (" (default)" if item["is_default"] else ""))
-    answer = input(f"Send a one-page test print to {printer['name']}? Type YES to continue: ")
+    if printer_name:
+        printer = next((item for item in ready if item["name"].lower() == printer_name.strip().lower()), None)
+        if printer is None:
+            raise RuntimeError(f"Ready printer '{printer_name}' was not found among connected drivers.")
+    else:
+        print("Discovered ready printers:")
+        for index, item in enumerate(ready, start=1):
+            cap = "Color" if item.get("color") else "B&W" if item.get("color") is False else "Auto"
+            print(f"{index}. {item['name']} [{cap}, suggested={item.get('recommended_role', 'both')}]" + (" (default)" if item["is_default"] else ""))
+        if color:
+            printer = next((item for item in ready if item.get("color") is True), None) or next((item for item in ready if item["is_default"]), ready[0])
+        else:
+            printer = next((item for item in ready if item.get("color") is False), None) or next((item for item in ready if item["is_default"]), ready[0])
+    mode_label = "color" if color else "B&W"
+    answer = input(f"Send a one-page {mode_label} test print to {printer['name']}? Type YES to continue: ")
     if answer != "YES":
         print("Test print cancelled.")
         return
     with tempfile.TemporaryDirectory(prefix="smx-test-print-") as directory:
         path = Path(directory) / "smarth-xerox-test.pdf"
-        path.write_bytes(make_test_pdf())
+        path.write_bytes(make_test_pdf(color=color, printer_name=printer["name"]))
         spooler_id = print_document(config_value, printer["name"], {
-            "copies": 1, "page_selection": "all", "sides": "single", "color": "bw", "paper_size": "A4",
+            "copies": 1, "page_selection": "all", "sides": "single", "color": "color" if color else "bw", "paper_size": "A4",
         }, "TEST", path)
-    print(f"Submitted to the local print service. Spooler reference: {spooler_id or 'not returned'}.")
+    print(f"Submitted to the local print service ({printer['name']}). Spooler reference: {spooler_id or 'not returned'}.")
     print("Confirm that paper came out correctly at the shop printer.")
 
 
@@ -563,15 +712,32 @@ def main() -> None:
     pair_parser.add_argument("--url", required=True, help="shop system URL")
     pair_parser.add_argument("--name", default=platform.node() or "Shop printer computer")
     sub.add_parser("run", help="run the automatic print worker")
-    sub.add_parser("test", help="discover a printer and send a confirmed test page")
+    disc_parser = sub.add_parser("discover", help="inspect connected OS printer drivers and capabilities")
+    disc_parser.add_argument("--json", action="store_true", help="output JSON printer list")
+    test_parser = sub.add_parser("test", help="discover a printer and send a confirmed test page")
+    test_parser.add_argument("--printer", help="specific connected printer name to test")
+    test_parser.add_argument("--color", action="store_true", help="send a color test page instead of B&W")
     args = parser.parse_args()
     if args.command == "pair":
         with _single_worker_lock():
             if _read_ledger():
                 raise RuntimeError("Resolve the existing worker's pending job reports before pairing this computer again.")
             pair(args.url, args.name)
+    elif args.command == "discover":
+        printers = discover_printers()
+        if args.json:
+            print(json.dumps({"printers": printers}, indent=2))
+        elif not printers:
+            print("No OS printers detected by driver probe.")
+        else:
+            for item in printers:
+                cap = "Color" if item.get("color") else "B&W" if item.get("color") is False else "Unknown color"
+                dup = "Duplex" if item.get("duplex") else "Simplex" if item.get("duplex") is False else "Unknown duplex"
+                sizes = ",".join(item.get("paper_sizes") or []) or "A4"
+                print(f"- {item['name']} ({item['status']}, {cap}, {dup}, sizes={sizes}, role={item.get('recommended_role', 'both')})"
+                      + (" [default]" if item["is_default"] else ""))
     elif args.command == "test":
-        local_test_print(load_config())
+        local_test_print(load_config(), printer_name=args.printer, color=args.color)
     else:
         run_agent(load_config())
 

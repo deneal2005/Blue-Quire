@@ -23,6 +23,20 @@ def load_dotenv(path: Path = ROOT / ".env") -> None:
 
 load_dotenv()
 
+def _secret_env(name: str, default: str = "") -> str:
+    """Read an environment variable or its `<NAME>_FILE` secret-file counterpart."""
+    value = os.getenv(name, "").strip()
+    if value:
+        return value
+    file_path = os.getenv(f"{name}_FILE", "").strip()
+    if file_path:
+        path = Path(file_path)
+        if not path.is_file():
+            raise ValueError(f"{name}_FILE does not point to a readable file.")
+        return path.read_text(encoding="utf-8").strip()
+    return default
+
+
 # Vercel runs copies of the container on demand: no lasting disk, HTTPS in front,
 # and it chooses the port. "trial" keeps every production safeguard but serves
 # the draft policy page, marks the site as a trial and never takes online payments.
@@ -30,7 +44,12 @@ VERCEL = any(name == "VERCEL" or name.startswith("VERCEL_") for name in os.envir
 HOST = "0.0.0.0" if VERCEL else os.getenv("SMX_HOST", "127.0.0.1")
 PORT = int((os.getenv("PORT") if VERCEL else "") or os.getenv("SMX_PORT", "8080"))
 ENV = os.getenv("SMX_ENV") or ("trial" if VERCEL else "development")
-DATABASE_URL = os.getenv("SMX_DATABASE_URL", "").strip()
+DATABASE_URL = _secret_env("SMX_DATABASE_URL")
+REDIS_URL = _secret_env("SMX_REDIS_URL")
+REDIS_TIMEOUT_SECONDS = float(os.getenv("SMX_REDIS_TIMEOUT_SECONDS", "1.5"))
+DB_POOL_MAX = int(os.getenv("SMX_DB_POOL_MAX", "24"))
+DB_POOL_IDLE = int(os.getenv("SMX_DB_POOL_IDLE", "8"))
+DB_STATEMENT_TIMEOUT_MS = int(os.getenv("SMX_DB_STATEMENT_TIMEOUT_MS", "15000"))
 DATABASE = Path(os.getenv("SMX_DATABASE", "data/xerox.sqlite3"))
 if not DATABASE.is_absolute():
     DATABASE = ROOT / DATABASE
@@ -41,7 +60,9 @@ MAX_REQUEST_BYTES = int(os.getenv("SMX_MAX_REQUEST_BYTES", str(32 * 1024 * 1024)
 _VERCEL_HOST = os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "") if VERCEL else ""
 PUBLIC_BASE_URL = (os.getenv("SMX_PUBLIC_BASE_URL")
                    or (f"https://{_VERCEL_HOST}" if _VERCEL_HOST else f"http://127.0.0.1:{PORT}")).rstrip("/")
+CDN_BASE_URL = os.getenv("SMX_CDN_BASE_URL", "").strip().rstrip("/")
 SECURE_COOKIES = os.getenv("SMX_SECURE_COOKIES", "true" if VERCEL else "false").lower() == "true"
+SESSION_IDLE_MINUTES = int(os.getenv("SMX_SESSION_IDLE_MINUTES", "240"))
 # Vercel refuses larger requests and responses, so big files travel in pieces.
 TRANSFER_CHUNK_BYTES = 4_000_000
 # Forwarded client IPs are ignored unless the immediate peer is explicitly trusted.
@@ -52,11 +73,22 @@ MAX_ACTIVE_DRAFTS_PER_SHOP = int(os.getenv("SMX_MAX_ACTIVE_DRAFTS_PER_SHOP", "20
 MAX_SHOP_STORAGE_BYTES = int(os.getenv("SMX_MAX_SHOP_STORAGE_BYTES", str(150 * 1024 ** 2 if DATABASE_URL else 2 * 1024 ** 3)))
 MAX_DRAFT_BYTES = int(os.getenv("SMX_MAX_DRAFT_BYTES", str(100 * 1024 ** 2)))
 ABANDONED_ORDER_DAYS = int(os.getenv("SMX_ABANDONED_ORDER_DAYS", "30"))
-RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
-RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
-RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
+RAZORPAY_KEY_ID = _secret_env("RAZORPAY_KEY_ID")
+RAZORPAY_KEY_SECRET = _secret_env("RAZORPAY_KEY_SECRET")
+RAZORPAY_WEBHOOK_SECRET = _secret_env("RAZORPAY_WEBHOOK_SECRET")
 RAZORPAY_MERCHANT_SHOP_SLUG = os.getenv("SMX_RAZORPAY_MERCHANT_SHOP_SLUG", "").strip()
 RAZORPAY_MERCHANT_APPROVED = os.getenv("SMX_RAZORPAY_MERCHANT_APPROVED", "false").lower() == "true"
+LOG_FORMAT = os.getenv("SMX_LOG_FORMAT", "json").strip().lower()
+METRICS_TOKEN = _secret_env("SMX_METRICS_TOKEN")
+ALERT_WEBHOOK_URL = _secret_env("SMX_ALERT_WEBHOOK_URL")
+OTEL_ENDPOINT = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+OTEL_SERVICE_NAME = os.getenv("OTEL_SERVICE_NAME", "blue-quire").strip() or "blue-quire"
+BACKUP_KEY = _secret_env("SMX_BACKUP_KEY")
+INLINE_WORKER = os.getenv("SMX_INLINE_WORKER", "true").lower() == "true"
+ALLOW_LOCAL_PRINTER_SCAN = os.getenv(
+    "SMX_LOCAL_PRINTER_SCAN",
+    "true" if ENV != "production" and not VERCEL else "false",
+).lower() == "true"
 
 
 def origin_tuple(value: str) -> tuple[str, str, int] | None:
@@ -119,6 +151,12 @@ def validate_runtime() -> None:
         raise ValueError("SMX_MAX_HTTP_WORKERS must be in 1–128.")
     if not 5 <= REQUEST_TIMEOUT_SECONDS <= 120:
         raise ValueError("SMX_REQUEST_TIMEOUT_SECONDS must be in 5–120.")
+    if not 1 <= DB_POOL_MAX <= 256 or not 1 <= DB_POOL_IDLE <= DB_POOL_MAX:
+        raise ValueError("SMX_DB_POOL_MAX and SMX_DB_POOL_IDLE must be positive with idle <= max.")
+    if not 1000 <= DB_STATEMENT_TIMEOUT_MS <= 120000:
+        raise ValueError("SMX_DB_STATEMENT_TIMEOUT_MS must be in 1000–120000.")
+    if not 5 <= SESSION_IDLE_MINUTES <= 720:
+        raise ValueError("SMX_SESSION_IDLE_MINUTES must be in 5–720.")
     if not 1024 <= MAX_REQUEST_BYTES <= 128 * 1024 ** 2:
         raise ValueError("SMX_MAX_REQUEST_BYTES must be between 1 KB and 128 MB.")
     if (not 1 <= MAX_ACTIVE_DRAFTS_PER_SHOP <= 10000 or MAX_SHOP_STORAGE_BYTES < MAX_REQUEST_BYTES
@@ -130,13 +168,15 @@ def validate_runtime() -> None:
     origin = origin_tuple(PUBLIC_BASE_URL)
     if origin is None:
         raise ValueError("SMX_PUBLIC_BASE_URL must be an HTTP(S) origin without credentials, query, or path.")
+    if CDN_BASE_URL and origin_tuple(CDN_BASE_URL) is None:
+        raise ValueError("SMX_CDN_BASE_URL must be an HTTP(S) origin without credentials, query, or path.")
     if is_public():
         import importlib.util
         import shutil
         if not all(shutil.which(tool) for tool in ("pdfinfo", "pdftoppm", "gs")) or not all(
-            importlib.util.find_spec(module) for module in ("pypdf", "PIL")
+            importlib.util.find_spec(module) for module in ("pypdf", "PIL", "argon2", "brotli")
         ):
-            raise ValueError("Production print layout prerequisites are missing. Install requirements.txt, Poppler and Ghostscript.")
+            raise ValueError("Production prerequisites are missing. Install requirements.txt, Poppler and Ghostscript.")
         if origin[0] != "https" or not SECURE_COOKIES:
             raise ValueError("Production requires an HTTPS SMX_PUBLIC_BASE_URL and SMX_SECURE_COOKIES=true.")
         gateway = (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET)

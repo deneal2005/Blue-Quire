@@ -183,6 +183,32 @@ def mark_empty_places(png, settings, used):
     return output.getvalue()
 
 
+def png_to_webp(png: bytes, quality: int = 84) -> bytes:
+    """Convert rendered PNG preview bytes to lossless-alpha WebP for supported clients."""
+    from PIL import Image
+    with Image.open(io.BytesIO(png)) as image:
+        out = io.BytesIO()
+        image.save(out, format='WEBP', quality=max(50, min(95, quality)), method=4)
+        return out.getvalue()
+
+
+def _render_cache_key(path, settings, expected_pages, preview_side) -> str | None:
+    import hashlib
+    if hasattr(path, "shop_id") and hasattr(path, "name"):
+        identity = f"db:{path.shop_id}:{path.name}"
+    elif hasattr(path, "stat") and path.is_file():
+        st = path.stat()
+        identity = f"fs:{path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    else:
+        return None
+    spec = json.dumps(
+        {"id": identity, "settings": settings, "expected": expected_pages, "side": preview_side},
+        sort_keys=True, separators=(",", ":"),
+    )
+    digest = hashlib.sha256(spec.encode("utf-8")).hexdigest()[:24]
+    return f"layout:v1:{'prev' if preview_side is not None else 'pdf'}:{digest}"
+
+
 # Each request runs in a fresh bounded process, sharing no application secrets
 # in its environment. This is resource isolation, not a complete malware sandbox.
 _SLOTS = threading.BoundedSemaphore(1)
@@ -190,6 +216,8 @@ _MAX_OUTPUT = 50 * 1024 * 1024
 
 
 def render_document(path, settings, expected_pages, preview_side=None):
+    import struct
+    from .cache import CACHE
     validate_layout(settings)
     if not isinstance(expected_pages, int) or expected_pages < 1:
         raise ValueError('The shop must verify the page count before preparing a print layout.')
@@ -197,6 +225,12 @@ def render_document(path, settings, expected_pages, preview_side=None):
         selected = len(page_numbers(settings.get("page_selection", "all"), expected_pages))
         if not isinstance(preview_side, int) or not 1 <= preview_side <= side_count(selected, settings):
             raise ValueError("Preview side is outside this document.")
+    cache_key = _render_cache_key(path, settings, expected_pages, preview_side)
+    if cache_key is not None:
+        cached = CACHE.get_bytes(cache_key)
+        if cached is not None and len(cached) >= 8:
+            count = struct.unpack(">Q", cached[:8])[0]
+            return cached[8:], count
     if not _SLOTS.acquire(blocking=False):
         raise ValueError('Print layout preparation is busy. Try again shortly.')
     try:
@@ -221,7 +255,10 @@ def render_document(path, settings, expected_pages, preview_side=None):
                 raise ValueError('Unable to prepare this print layout. Export a new PDF or contact the shop.')
             if output.stat().st_size > _MAX_OUTPUT:
                 raise ValueError('The prepared document exceeds the print layout limit.')
-            return output.read_bytes(), int(count.read_text())
+            raw_bytes, total_count = output.read_bytes(), int(count.read_text())
+            if cache_key is not None and len(raw_bytes) <= 8 * 1024 * 1024:
+                CACHE.set_bytes(cache_key, struct.pack(">Q", total_count) + raw_bytes, ttl_seconds=600)
+            return raw_bytes, total_count
     finally:
         _SLOTS.release()
 

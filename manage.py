@@ -6,18 +6,29 @@ import getpass
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import signal
 import sqlite3
 import stat
 import sys
+import tarfile
+import tempfile
+import threading
 import warnings
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 from smarth_xerox import config
 from smarth_xerox.accounts import create_super_admin, log_action, normalized_email, setup_shop
-from smarth_xerox.db import atomic, connect, migrate
+from smarth_xerox.cache import CACHE
+from smarth_xerox.db import atomic, close_pools, connect, migrate
+from smarth_xerox.jobs import process_next_db_job, process_next_redis_job, worker_loop
+from smarth_xerox.observability import configure_logging
 from smarth_xerox.security import password_hash
 from smarth_xerox.signin import clear_two_step
 
@@ -25,6 +36,10 @@ BUNDLE_VERSION = 1
 BUNDLE_DB = "database.sqlite3"
 BUNDLE_DOCS = "documents"
 BUNDLE_MANIFEST = "manifest.json"
+BUNDLE_ENC = "bundle.enc"
+BUNDLE_ENC_META = "encryption.json"
+_ENC_MAGIC = b"BQENC01\x00"
+_ENC_CHUNK_BYTES = 1024 * 1024
 RESTORE_DB = "xerox.sqlite3"
 RESTORE_DOCS = "private-documents"
 
@@ -206,45 +221,148 @@ def _check_document_references(database: Path, fingerprints: dict[str, dict]) ->
                 raise ValueError("A database document is missing from storage or has a mismatched size.")
 
 
-def backup_bundle(output: Path, *, service_stopped: bool) -> dict:
-    """Copy a coordinated DB + filesystem snapshot from a quiesced application."""
-    if not service_stopped:
-        raise ValueError("Stop all Blue Quire instances and writers first, then use --service-stopped.")
-    destination = _safe_output(output)
-    if config.STORAGE.resolve().is_relative_to(destination.resolve()):
-        raise ValueError("The backup destination must not contain the source storage directory.")
-    destination = _new_directory(destination)
-    try:
-        db_path = destination / BUNDLE_DB
-        doc_path = destination / BUNDLE_DOCS
-        _backup_database(config.DATABASE, db_path)
-        _copy_storage(config.STORAGE, doc_path, allow_missing=True)
-        files = _inventory(db_path, doc_path)
-        _check_document_references(db_path, files)
-        manifest = {
-            "format": "copera-backup",
-            "version": BUNDLE_VERSION,
-            "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "consistency": "operator-confirmed-service-stopped",
-            "files": files,
-        }
-        # A manifest is written last; partial bundles are never considered valid.
-        manifest_path = destination / BUNDLE_MANIFEST
-        with os.fdopen(os.open(manifest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
-            json.dump(manifest, out, sort_keys=True, indent=2)
-            out.write("\n")
+def _resolve_backup_key() -> str:
+    key = os.getenv("SMX_BACKUP_KEY", "").strip()
+    if not key:
+        file_path = os.getenv("SMX_BACKUP_KEY_FILE", "").strip()
+        if file_path:
+            key = Path(file_path).read_text(encoding="utf-8").strip()
+    if not key:
+        key = config.BACKUP_KEY.strip()
+    if len(key) < 16:
+        raise ValueError("Encrypted backup operations require SMX_BACKUP_KEY (at least 16 characters).")
+    return key
+
+
+def _derive_backup_aes_key(passphrase: str, salt: bytes) -> bytes:
+    return hashlib.scrypt(
+        passphrase.encode("utf-8"),
+        salt=salt,
+        n=32768,
+        r=8,
+        p=1,
+        dklen=32,
+        maxmem=64 * 1024 * 1024,
+    )
+
+
+def _encrypt_tar_stream(src_archive: Path, dst_enc: Path, passphrase: str) -> None:
+    salt = secrets.token_bytes(16)
+    nonce_prefix = secrets.token_bytes(8)
+    aes = AESGCM(_derive_backup_aes_key(passphrase, salt))
+    with os.fdopen(os.open(dst_enc, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(_ENC_MAGIC)
+        out.write(salt)
+        out.write(nonce_prefix)
+        with src_archive.open("rb") as src:
+            idx = 0
+            current = src.read(_ENC_CHUNK_BYTES)
+            while True:
+                nxt = src.read(_ENC_CHUNK_BYTES)
+                flags = 1 if not nxt else 0
+                nonce = nonce_prefix + idx.to_bytes(4, "big")
+                aad = _ENC_MAGIC + idx.to_bytes(4, "big") + bytes([flags])
+                ciphertext = aes.encrypt(nonce, current, aad)
+                out.write(bytes([flags]))
+                out.write(len(ciphertext).to_bytes(4, "big"))
+                out.write(ciphertext)
+                if flags == 1:
+                    break
+                current = nxt
+                idx += 1
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _decrypt_tar_stream(src_enc: Path, dst_archive: Path, passphrase: str) -> None:
+    if not _regular_file(src_enc):
+        raise ValueError("Encrypted backup payload is missing or not a regular file.")
+    fd = os.open(src_enc, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as handle:
+        header = handle.read(len(_ENC_MAGIC) + 24)
+        if len(header) != len(_ENC_MAGIC) + 24 or header[:len(_ENC_MAGIC)] != _ENC_MAGIC:
+            raise ValueError("Invalid encrypted backup header.")
+        salt = header[len(_ENC_MAGIC):len(_ENC_MAGIC) + 16]
+        nonce_prefix = header[len(_ENC_MAGIC) + 16:]
+        aes = AESGCM(_derive_backup_aes_key(passphrase, salt))
+        with os.fdopen(os.open(dst_archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            idx = 0
+            saw_final = False
+            while not saw_final:
+                meta = handle.read(5)
+                if len(meta) != 5:
+                    raise ValueError("Encrypted backup stream is truncated.")
+                flags = meta[0]
+                if flags not in (0, 1):
+                    raise ValueError("Invalid encrypted backup frame flags.")
+                ct_len = int.from_bytes(meta[1:5], "big")
+                if ct_len < 16 or ct_len > _ENC_CHUNK_BYTES + 64:
+                    raise ValueError("Invalid encrypted backup frame size.")
+                ciphertext = handle.read(ct_len)
+                if len(ciphertext) != ct_len:
+                    raise ValueError("Encrypted backup frame is incomplete.")
+                nonce = nonce_prefix + idx.to_bytes(4, "big")
+                aad = _ENC_MAGIC + idx.to_bytes(4, "big") + bytes([flags])
+                try:
+                    plaintext = aes.decrypt(nonce, ciphertext, aad)
+                except InvalidTag as exc:
+                    raise ValueError("Backup decryption failed: wrong key or corrupted ciphertext.") from exc
+                out.write(plaintext)
+                saw_final = flags == 1
+                idx += 1
+            if handle.read(1):
+                raise ValueError("Encrypted backup contains unexpected trailing bytes.")
             out.flush()
-            os.fsync(out.fileno())
-        return verify_bundle(destination)
-    except Exception:
-        shutil.rmtree(destination)
-        raise
 
 
-def verify_bundle(source: Path) -> dict:
-    source = source.expanduser().absolute()
-    if not _real_directory(source):
-        raise ValueError("Backup source must be an actual directory, not a symlink.")
+def _safe_extract_tar(archive: Path, destination: Path) -> None:
+    root = destination.resolve()
+    with tarfile.open(archive, "r:gz") as tf:
+        for member in tf.getmembers():
+            rel = Path(member.name)
+            if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                raise ValueError("Encrypted backup archive contains an unsafe path.")
+            target = (root / rel).resolve()
+            if not target.is_relative_to(root):
+                raise ValueError("Encrypted backup archive escapes destination directory.")
+            if member.isdir():
+                target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ValueError("Unable to read archived backup member.")
+                with extracted, os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+                    shutil.copyfileobj(extracted, out, length=1024 * 1024)
+            else:
+                raise ValueError("Encrypted backup archive contains unsupported special file or symlink.")
+
+
+def _write_plain_bundle(destination: Path) -> dict:
+    db_path = destination / BUNDLE_DB
+    doc_path = destination / BUNDLE_DOCS
+    _backup_database(config.DATABASE, db_path)
+    _copy_storage(config.STORAGE, doc_path, allow_missing=True)
+    files = _inventory(db_path, doc_path)
+    _check_document_references(db_path, files)
+    manifest = {
+        "format": "copera-backup",
+        "version": BUNDLE_VERSION,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "consistency": "operator-confirmed-service-stopped",
+        "files": files,
+    }
+    # A manifest is written last; partial bundles are never considered valid.
+    manifest_path = destination / BUNDLE_MANIFEST
+    with os.fdopen(os.open(manifest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
+        json.dump(manifest, out, sort_keys=True, indent=2)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    return _verify_plain_bundle(destination)
+
+
+def _verify_plain_bundle(source: Path) -> dict:
     if {p.name for p in source.iterdir()} != {BUNDLE_DB, BUNDLE_DOCS, BUNDLE_MANIFEST}:
         raise ValueError("Backup is incomplete or contains unexpected top-level files.")
     manifest_path = source / BUNDLE_MANIFEST
@@ -262,19 +380,91 @@ def verify_bundle(source: Path) -> dict:
     return manifest
 
 
-def restore_bundle(source: Path, output: Path) -> dict:
-    """Restore into a *new* data directory; never overwrite a live installation."""
-    source = source.expanduser().absolute()
-    manifest = verify_bundle(source)
+def _is_encrypted_bundle(source: Path) -> bool:
+    return {p.name for p in source.iterdir()} == {BUNDLE_ENC, BUNDLE_ENC_META}
+
+
+def _decrypt_bundle_into(source: Path, dest_dir: Path) -> Path:
+    meta_path = source / BUNDLE_ENC_META
+    if not _regular_file(meta_path):
+        raise ValueError("Encrypted backup metadata is missing or invalid.")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if (not isinstance(meta, dict) or meta.get("format") != "copera-backup-encrypted"
+            or meta.get("version") != BUNDLE_VERSION or meta.get("cipher") != "AES-256-GCM"):
+        raise ValueError("Unsupported or invalid encrypted backup metadata.")
+    archive = dest_dir / "decrypted.tar.gz"
+    plain_dir = dest_dir / "plain"
+    plain_dir.mkdir(mode=0o700)
+    _decrypt_tar_stream(source / BUNDLE_ENC, archive, _resolve_backup_key())
+    _safe_extract_tar(archive, plain_dir)
+    return plain_dir
+
+
+def backup_bundle(output: Path, *, service_stopped: bool, encrypt: bool = False) -> dict:
+    """Copy a coordinated DB + filesystem snapshot from a quiesced application."""
+    if not service_stopped:
+        raise ValueError("Stop all Blue Quire instances and writers first, then use --service-stopped.")
+    passphrase = _resolve_backup_key() if encrypt else ""
     destination = _safe_output(output)
-    if destination.resolve().is_relative_to(source.resolve()) or source.resolve().is_relative_to(destination.resolve()):
+    if config.STORAGE.resolve().is_relative_to(destination.resolve()):
+        raise ValueError("The backup destination must not contain the source storage directory.")
+    destination = _new_directory(destination)
+    try:
+        if not encrypt:
+            return _write_plain_bundle(destination)
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".bq-backup-") as stage_tmp:
+            os.chmod(stage_tmp, 0o700)
+            stage_root = Path(stage_tmp)
+            plain_dir = stage_root / "plain"
+            plain_dir.mkdir(mode=0o700)
+            _write_plain_bundle(plain_dir)
+            archive = stage_root / "bundle.tar.gz"
+            with tarfile.open(archive, "w:gz") as tf:
+                tf.add(plain_dir / BUNDLE_DB, arcname=BUNDLE_DB, recursive=False)
+                tf.add(plain_dir / BUNDLE_DOCS, arcname=BUNDLE_DOCS, recursive=True)
+                tf.add(plain_dir / BUNDLE_MANIFEST, arcname=BUNDLE_MANIFEST, recursive=False)
+            _encrypt_tar_stream(archive, destination / BUNDLE_ENC, passphrase)
+        meta = {
+            "format": "copera-backup-encrypted",
+            "version": BUNDLE_VERSION,
+            "cipher": "AES-256-GCM",
+            "kdf": "scrypt-32768-8-1",
+            "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        with os.fdopen(os.open(destination / BUNDLE_ENC_META, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
+            json.dump(meta, out, sort_keys=True, indent=2)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        return verify_bundle(destination)
+    except Exception:
+        shutil.rmtree(destination)
+        raise
+
+
+def verify_bundle(source: Path) -> dict:
+    source = source.expanduser().absolute()
+    if not _real_directory(source):
+        raise ValueError("Backup source must be an actual directory, not a symlink.")
+    if _is_encrypted_bundle(source):
+        with tempfile.TemporaryDirectory(prefix=".bq-verify-") as tmp:
+            os.chmod(tmp, 0o700)
+            plain_dir = _decrypt_bundle_into(source, Path(tmp))
+            return _verify_plain_bundle(plain_dir)
+    return _verify_plain_bundle(source)
+
+
+def _restore_plain_bundle(plain_source: Path, output: Path) -> dict:
+    manifest = _verify_plain_bundle(plain_source)
+    destination = _safe_output(output)
+    if destination.resolve().is_relative_to(plain_source.resolve()) or plain_source.resolve().is_relative_to(destination.resolve()):
         raise ValueError("The restore destination must be separate from the backup source.")
     destination = _new_directory(destination)
     try:
         db_path = destination / RESTORE_DB
         doc_path = destination / RESTORE_DOCS
-        _copy_private_file(source / BUNDLE_DB, db_path)
-        _copy_storage(source / BUNDLE_DOCS, doc_path)
+        _copy_private_file(plain_source / BUNDLE_DB, db_path)
+        _copy_storage(plain_source / BUNDLE_DOCS, doc_path)
         files = _inventory(db_path, doc_path)
         if files != manifest["files"]:
             raise ValueError("Restored files do not match the backup manifest.")
@@ -283,6 +473,22 @@ def restore_bundle(source: Path, output: Path) -> dict:
     except Exception:
         shutil.rmtree(destination)
         raise
+
+
+def restore_bundle(source: Path, output: Path) -> dict:
+    """Restore into a *new* data directory; never overwrite a live installation."""
+    source = source.expanduser().absolute()
+    if not _real_directory(source):
+        raise ValueError("Backup source must be an actual directory, not a symlink.")
+    destination = _safe_output(output)
+    if destination.resolve().is_relative_to(source.resolve()) or source.resolve().is_relative_to(destination.resolve()):
+        raise ValueError("The restore destination must be separate from the backup source.")
+    if _is_encrypted_bundle(source):
+        with tempfile.TemporaryDirectory(prefix=".bq-restore-") as tmp:
+            os.chmod(tmp, 0o700)
+            plain_dir = _decrypt_bundle_into(source, Path(tmp))
+            return _restore_plain_bundle(plain_dir, destination)
+    return _restore_plain_bundle(source, destination)
 
 
 def _prompt_password(label: str) -> str:
@@ -355,6 +561,31 @@ def _account_command(command: str) -> None:
             print(f"Platform admin created ({admin_id[:8]}).")
 
 
+def _run_worker(*, once: bool = False, poll_interval: float = 1.0) -> int:
+    configure_logging()
+    migrate()
+    stop_event = threading.Event()
+    processed = 0
+
+    def _stop(_signum, _frame):
+        stop_event.set()
+
+    previous_sigterm = signal.signal(signal.SIGTERM, _stop)
+    previous_sigint = signal.signal(signal.SIGINT, _stop)
+    try:
+        if once:
+            while process_next_redis_job(timeout_seconds=1) or process_next_db_job("cli-once"):
+                processed += 1
+        else:
+            worker_loop(stop_event, poll_interval=max(0.1, poll_interval))
+        return processed
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+        signal.signal(signal.SIGINT, previous_sigint)
+        close_pools()
+        CACHE.close()
+
+
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Blue Quire maintenance commands")
@@ -368,13 +599,17 @@ def main() -> None:
     bundle_parser = subparsers.add_parser("backup-bundle", help="back up the database and all private document files")
     bundle_parser.add_argument("--output", required=True, type=Path, help="new destination directory")
     bundle_parser.add_argument("--service-stopped", action="store_true", help="confirm all application writers are stopped")
-    verify_parser = subparsers.add_parser("verify-backup", help="verify a complete backup bundle")
+    bundle_parser.add_argument("--encrypt", action="store_true", help="encrypt bundle using AES-256-GCM via SMX_BACKUP_KEY")
+    verify_parser = subparsers.add_parser("verify-backup", help="verify a complete backup bundle (plain or encrypted)")
     verify_parser.add_argument("--input", required=True, type=Path, help="existing backup bundle")
     restore_parser = subparsers.add_parser("restore-bundle", help="verify and restore into a new isolated data directory")
-    restore_parser.add_argument("--input", required=True, type=Path, help="existing backup bundle")
+    restore_parser.add_argument("--input", required=True, type=Path, help="existing backup bundle (plain or encrypted)")
     restore_parser.add_argument("--output", required=True, type=Path, help="new data directory (never overwritten)")
+    worker_parser = subparsers.add_parser("worker", help="run background job queue worker")
+    worker_parser.add_argument("--once", action="store_true", help="drain queued jobs and exit")
+    worker_parser.add_argument("--poll-interval", type=float, default=1.0, help="seconds to wait between queue checks")
     args = parser.parse_args()
-    if config.DATABASE_URL and args.command not in ("setup", "create-super-admin"):
+    if config.DATABASE_URL and args.command not in ("setup", "create-super-admin", "worker"):
         parser.error("This command is for a local SQLite installation. Back up PostgreSQL with its own tools.")
     try:
         if args.command in ("setup", "create-super-admin"):
@@ -386,8 +621,9 @@ def main() -> None:
             _backup_database(config.DATABASE, output)
             print(f"Database-only backup written to {output}. Private document bytes are not included.")
         elif args.command == "backup-bundle":
-            manifest = backup_bundle(args.output, service_stopped=args.service_stopped)
-            print(f"Verified complete backup written to {args.output} ({len(manifest['files'])} files).")
+            manifest = backup_bundle(args.output, service_stopped=args.service_stopped, encrypt=args.encrypt)
+            label = "Encrypted verified backup" if args.encrypt else "Verified complete backup"
+            print(f"{label} written to {args.output} ({len(manifest['files'])} files).")
         elif args.command == "verify-backup":
             manifest = verify_bundle(args.input)
             print(f"Backup verified ({len(manifest['files'])} files, including the database).")
@@ -395,6 +631,10 @@ def main() -> None:
             manifest = restore_bundle(args.input, args.output)
             print(f"Restored and verified {len(manifest['files'])} files in the new directory {args.output}.")
             print("The live installation has not been changed. Follow docs/operations.md before switching data.")
+        elif args.command == "worker":
+            processed = _run_worker(once=args.once, poll_interval=args.poll_interval)
+            if args.once:
+                print(f"Worker drained {processed} job(s).")
     except sqlite3.IntegrityError as exc:
         raise SystemExit("Could not complete setup or maintenance: integrity constraint failed.") from exc
     except (OSError, ValueError, sqlite3.Error) as exc:

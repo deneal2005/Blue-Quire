@@ -1,0 +1,69 @@
+groups:
+  - name: blue-quire-reliability
+    rules:
+      - alert: BlueQuireHighServerErrorRate
+        expr: |
+          (
+            rate(blue_quire_http_errors_5xx_total[5m])
+            / clamp_min(rate(blue_quire_http_requests_total[5m]), 0.001)
+          ) > 0.02
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Blue Quire 5xx error ratio above 2%"
+          description: "5xx responses exceeded 2% of requests for 3 minutes."
+
+      - alert: BlueQuireHighP95Latency
+        expr: blue_quire_http_latency_ms{quantile="0.95"} > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blue Quire P95 latency exceeds 500ms"
+          description: "Application P95 HTTP response latency exceeded 500ms for 5 minutes."
+
+      - alert: BlueQuireHighP99Latency
+        expr: blue_quire_http_latency_ms{quantile="0.99"} > 1500
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Blue Quire P99 latency exceeds 1500ms"
+          description: "Application P99 HTTP response latency exceeded 1500ms for 5 minutes."
+
+      - alert: BlueQuireDatabasePoolSaturation
+        expr: blue_quire_db_pool_in_use >= 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blue Quire DB pool approaching capacity"
+          description: "In-use DB connections stayed >= 20 for 2 minutes."
+
+      - alert: BlueQuireBackgroundQueueBacklog
+        expr: blue_quire_jobs_queued > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blue Quire background job backlog growing"
+          description: "More than 100 background jobs remained queued/running for 5 minutes."
+
+      - alert: BlueQuireBackgroundJobsFailing
+        expr: increase(blue_quire_jobs_failed_total[10m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blue Quire background job failures detected"
+          description: "More than 5 background jobs failed over the past 10 minutes."
+
+      - alert: BlueQuireCircuitBreakerTripped
+        expr: increase(blue_quire_breaker_open_razorpay_total[5m]) > 0 or increase(blue_quire_breaker_open_redis_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dependency circuit breaker opened"
+          description: "Razorpay or Redis circuit breaker entered OPEN state."

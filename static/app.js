@@ -19,10 +19,15 @@ const state = {
   ownerOrders: [],
   ownerFilters: { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 },
   orderFiltersExpanded: false,
+  orderSearchTimer: null,
+  ordersAbort: null,
+  queueInventory: null,
   queueFilter: "work",
   selectedOrder: null,
   settings: null,
   agents: [],
+  printerData: null,
+  orderPrinterOverrides: {},
   settingsTab: "profile",
   settingError: "",
   notifications: [],
@@ -101,7 +106,7 @@ async function api(path, options = {}) {
     headers.set("X-CSRF-Token", state.csrf);
   }
   const response = await fetch(path, {
-    method, headers, credentials: "same-origin",
+    method, headers, credentials: "same-origin", signal: options.signal,
     body: options.body === undefined ? undefined : options.body instanceof FormData ? options.body : JSON.stringify(options.body),
     cache: "no-store",
   });
@@ -114,6 +119,28 @@ async function api(path, options = {}) {
     throw error;
   }
   return result;
+}
+
+const _loadedScripts = new Map();
+function ensureScript(src) {
+  if (_loadedScripts.has(src)) return _loadedScripts.get(src);
+  if (typeof document === "undefined" || !document.createElement || !document.head) return Promise.resolve();
+  const existing = document.querySelector(`script[src="${src}"]`);
+  if (existing) {
+    const done = Promise.resolve();
+    _loadedScripts.set(src, done);
+    return done;
+  }
+  const pending = new Promise((resolve, reject) => {
+    const tag = document.createElement("script");
+    tag.src = src;
+    tag.defer = true;
+    tag.onload = () => { tag.dataset.loaded = "1"; resolve(); };
+    tag.onerror = () => { _loadedScripts.delete(src); reject(new Error(`Unable to load ${src}`)); };
+    document.head.append(tag);
+  });
+  _loadedScripts.set(src, pending);
+  return pending;
 }
 
 const paths = {
@@ -147,7 +174,7 @@ function icon(name) {
 }
 
 function brandMark() {
-  return '<img class="wordmark-mark" src="/static/brand-192.png" alt="">';
+  return '<picture><source srcset="/static/brand-192.webp" type="image/webp"><img class="wordmark-mark" src="/static/brand-192.png" alt="" width="36" height="36" decoding="async"></picture>';
 }
 
 function printerArt() {
@@ -649,14 +676,16 @@ async function saveDocumentSetting(id, key, value) {
   if (state.customerBusy || state.uploadXhr || state.restoreError) return;
   const doc = state.documents.find((entry) => entry.id === id);
   if (!doc) return;
-  const focusId = document.activeElement.id;
+  const focusId = document.activeElement?.id;
+  const prevSettings = structuredClone(doc.settings);
+  const prevQuote = state.quote ? structuredClone(state.quote) : null;
   const settings = { ...doc.settings, [key]: value };
   let saved = false;
-  const main = document.querySelector(".customer-main");
+  doc.settings = settings;
   state.customerBusy = true;
-  main.inert = true;
-  main.setAttribute("aria-busy", "true");
-  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; button.textContent = "Updating price…"; button.classList.add("action-pending"); });
+  renderCustomerOrder();
+  document.getElementById(focusId)?.focus({ preventScroll: true });
+  document.querySelectorAll("[data-go-checkout]").forEach((button) => { button.disabled = true; button.textContent = "Updating price…"; button.classList.add("action-pending"); });
   try {
     const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/settings`, {
       method: "PATCH", headers: { "X-Order-Draft": state.draftToken }, body: { settings },
@@ -666,6 +695,8 @@ async function saveDocumentSetting(id, key, value) {
     state.quoteError = "";
     saved = true;
   } catch (error) {
+    doc.settings = prevSettings;
+    state.quote = prevQuote;
     state.quoteError = error.message;
     if (!error.status || error.status >= 500) { state.quote = null; await restoreDraft(); }
     toast(error.message, "error");
@@ -783,11 +814,12 @@ async function openUploadedPreview(id) {
     setBusy(true);
     try {
       const response = await fetch(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/preview?page=${page}`, {
-        headers: {"X-Order-Draft": state.draftToken}, signal: controller.signal, cache: "no-store",
+        headers: {"X-Order-Draft": state.draftToken, "Accept": "image/webp,image/png"}, signal: controller.signal, cache: "no-store",
       });
       if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error?.message || "Preview unavailable."); }
       const count = Number(response.headers.get("X-Preview-Pages"));
-      if (!Number.isInteger(count) || count < page || response.headers.get("Content-Type")?.split(";")[0] !== "image/png") throw new Error("Invalid print preview response.");
+      const contentType = response.headers.get("Content-Type")?.split(";")[0];
+      if (!Number.isInteger(count) || count < page || !["image/png", "image/webp"].includes(contentType)) throw new Error("Invalid print preview response.");
       const blob = await response.blob();
       if (!modal.isConnected || controller !== requestController) return;
       pendingUrl = URL.createObjectURL(blob);
@@ -1136,14 +1168,14 @@ function trackingTimeline(status) {
 const OWNER_NAV = [
   ["overview", "Overview"], ["orders", "Orders"], ["queue", "Print queue"],
   ["payments", "Payments & reports"], ["settings", "Shop settings"],
-  ["agent", "Print Agent"], ["staff", "Staff access"], ["billing", "Plan & usage"],
+  ["agent", "Printers & Agents"], ["staff", "Staff access"], ["billing", "Plan & usage"],
 ];
 const ORDER_STATUSES = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing",
   "printing", "partially_completed", "ready_for_collection", "completed", "cancelled", "failed"];
 const STAFF_PERMISSIONS = ["orders.view", "orders.download", "orders.manage", "printing.approve",
   "payments.manage", "reports.view", "prices.manage", "settings.manage", "staff.manage"];
 const VIEW_PERMISSIONS = { overview: ["orders.view"], orders: ["orders.view"], queue: ["orders.view"],
-  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve"], staff: ["staff.manage"], billing: ["settings.manage"] };
+  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve", "settings.manage"], staff: ["staff.manage"], billing: ["settings.manage"] };
 function ownerCan(permission) {
   return !!(state.owner?.user?.global_role === "super_admin" || (state.owner?.shop?.role === "owner") ||
     state.owner?.shop?.permissions?.[permission] === true);
@@ -1232,7 +1264,11 @@ function renderOwnerLogin(message = "", success = false, email = "") {
 
 async function startOwner() {
   try {
-    const result = await api("/api/auth/me");
+    const [, , result] = await Promise.all([
+      ensureScript("/static/account.js"),
+      ensureScript("/static/admin.js"),
+      api("/api/auth/me"),
+    ]);
     state.csrf = result.csrf_token;
     const user = result.user;
     if (location.pathname === "/platform") {
@@ -1286,7 +1322,7 @@ const OWNER_VIEW_COPY = {
     queue: ["Print queue", "Review jobs waiting for a printer or staff action."],
     payments: ["Payments & reports", "Review receipts, pending amounts, and refunds."],
     settings: ["Shop settings", "Manage your public profile, prices, and print rules."],
-    agent: ["Local Print Agent", "Connect this shop computer to the secure print queue."],
+    agent: ["Printers & Automation", "Auto-detect connected B&W and color drivers, set routing rules, and manage Print Agents."],
     billing: ["Plan & usage", "Your Blue Quire plan and how much of it you have used."],
     staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
     platform: ["Platform", "Manage registered shops and platform activity."],
@@ -1305,7 +1341,7 @@ function renderOwnerShell() {
   const shopSelect = showShopSelect ? `<label class="sidebar-shop-select"><span>WORKSPACE</span><select data-shop-select aria-label="Choose shop workspace">${shopOptions}</select></label>` :
     `<div class="sidebar-shop"><span>WORKSPACE</span><strong>${esc(owner.shop?.name || "Platform administration")}</strong><small>${esc(owner.shop ? `/${owner.shop.slug}` : "All registered shops")}</small></div>`;
   const navButtons = groupedWorkspaceNav(nav, ([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`);
-  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", billing: "Plan", platform: "Platform" };
+  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printers", staff: "Staff", billing: "Plan", platform: "Platform" };
   const primaryMobile = nav.filter(([id]) => ["overview", "orders", "queue"].includes(id));
   const shortcuts = primaryMobile.length ? primaryMobile : nav.slice(0, 3);
   const mobileNav = shortcuts.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
@@ -1408,6 +1444,7 @@ async function loadOwnerView() {
     if (state.ownerView === "platform") { location.assign("/platform"); return; }
     if (state.ownerView === "overview") return await loadOverview();
     if (state.ownerView === "orders") return await loadOrders();
+    await ensureScript("/static/admin.js");
     if (state.ownerView === "queue") return await loadQueue();
     if (state.ownerView === "payments") return await loadPayments();
     if (state.ownerView === "settings") return await loadSettings();
@@ -1478,11 +1515,12 @@ function openOrderLane(status) {
 }
 function setupChecklist(d) {
   const s = d.setup;
-  if (!s || (s.profile && s.prices && s.payments && s.approved && d.total_orders)) return "";
+  if (!s || (s.profile && s.prices && s.payments && s.printers && s.approved && d.total_orders)) return "";
   const steps = [
     [s.profile, "Add your address and phone", "Customers see these on your order page.", "profile", "Add details"],
     [s.prices, "Set your prices", "Every quote is worked out from these.", "pricing", "Set prices"],
     [s.upi, "Add your UPI ID", "Get paid before customers arrive. Skip this if you only take cash.", "general", "Add UPI"],
+    [s.printers, "Set up your printers", "Auto-detect connected B&W and color drivers or add printers manually.", "printers", "Configure printers"],
     [s.approved, "Wait for our call", "We check every new shop before customers can send files.", "", ""],
     [d.total_orders > 0, "Put your QR on the counter", s.approved ? "Print the poster and place your first test order." : "Print the poster now. It works as soon as you are approved.", "poster", "Print poster"],
   ];
@@ -1503,6 +1541,9 @@ function renderCounterBrief(d, recent) {
       ["Print complete", periodCount(d.completed_orders), "Completed tickets · all dates", "check"],
   ];
   const printerDetail = Number.isSafeInteger(d.print_agents_online) ? (d.print_agents_online === 0 ? "No recent agent heartbeat" : periodCount(d.print_agents_online) + " reporting online") : "Connection count unavailable";
+  const printerRoutingNote = ownerCan("printing.approve")
+    ? (d.printer_summary ? `<small class="floor-printer-summary">${esc(d.printer_summary)}${d.automatic_enabled ? " · Auto-route on" : ""}</small>` : (d.printers_configured === 0 ? `<small class="floor-printer-summary">No B&amp;W or color printers configured yet.</small>` : ""))
+    : "";
   const recentSection = recent === null ? `<div class="inline-fetch-error" role="status"><strong>Tickets couldn’t load</strong><span>Other overview totals are still available.</span><button class="btn secondary small" type="button" data-retry-overview>Try again</button></div>`
     : recent.length ? counterTicketRows(recent, true) : emptyState("No tickets yet", "Customer tickets will appear here as orders arrive.");
   return `<div class="counter-board">${setupChecklist(d)}<section class="shift-brief" aria-labelledby="shift-title"><div class="brief-meta"><span>${icon("shop")} Counter brief</span><span>${esc(date)}</span></div><div class="brief-main"><div><h2 id="shift-title">${esc(focus.copy[0])}</h2><p>${esc(focus.copy[1])}</p></div>${a}</div></section>
@@ -1510,7 +1551,7 @@ function renderCounterBrief(d, recent) {
     <div class="counter-columns"><section class="surface counter-panel" aria-labelledby="lane-title"><div class="counter-panel-head"><div><span class="counter-kicker">Work by stage</span><h2 id="lane-title">Action inbox</h2><p>Open a stage to see its tickets across all dates.</p></div></div><div class="lane-stack">${actionList}</div></section>
     <section class="surface counter-panel" aria-labelledby="recent-title"><div class="counter-panel-head"><div><span class="counter-kicker">Ticket register</span><h2 id="recent-title">Recent orders</h2><p>Newest submissions first.</p></div><button type="button" class="counter-link" data-order-lane="">All orders ${icon("arrow")}</button></div>${recentSection}</section></div>
     <section aria-labelledby="floor-title" class="surface counter-panel counter-floor"><div class="counter-panel-head"><div><span class="counter-kicker">On the floor</span><h2 id="floor-title">Print production</h2></div><button type="button" class="counter-link" data-counter-view="queue">Print queue ${icon("arrow")}</button></div><dl class="floor-facts">
-    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
+    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${printerRoutingNote}${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
     ${ownerCan("reports.view") ? `<details class="surface counter-panel finance-fold"><summary><span class="counter-kicker">Cashbook</span><strong>Collection breakdown</strong></summary><dl class="floor-facts"><div><dt>Net collected today</dt><dd>${periodMoney(d.today_net_collected_paise)}</dd><small>Verified receipts less processed refunds · IST</small></div><div><dt>Refunds today</dt><dd>${periodMoney(d.today_refunds_paise)}</dd><small>Processed refunds · IST</small></div><div><dt>Pending collection</dt><dd>${periodMoney(d.pending_amount_paise)}</dd><small>Open unpaid tickets · all dates</small></div></dl><button type="button" class="counter-link" data-counter-view="payments">Payments & reports ${icon("arrow")}</button></details>` : ""}
     <div class="counter-refresh"><span>Snapshot checked ${esc(new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }))} IST. Refresh for changes.</span><button type="button" class="counter-link" data-retry-overview>${icon("refresh")} Refresh overview</button></div>
     ${ownerCan("reports.view") && d.unknown_paid_time_paise ? ownerNotice("Older receipts totalling " + money(d.unknown_paid_time_paise) + " have no verified payment date and are excluded from today’s collections.") : ""}</div>`;
@@ -1532,6 +1573,7 @@ async function loadOverview() {
   document.querySelectorAll("[data-counter-view]").forEach(b => b.addEventListener("click", () => setOwnerView(b.dataset.counterView)));
   document.querySelectorAll("[data-setup]").forEach(b => b.addEventListener("click", () => {
     if (b.dataset.setup === "poster") return void window.AccountPages.showPoster();
+    if (b.dataset.setup === "printers") return void setOwnerView("agent");
     state.settingsTab = b.dataset.setup; setOwnerView("settings");
   }));
   document.querySelectorAll("[data-retry-overview]").forEach(b => b.addEventListener("click", () => { b.disabled = true; b.textContent = "Refreshing…"; void loadOwnerView(); }));
@@ -1573,6 +1615,7 @@ function setOwnerView(view) {
   if (!availableOwnerNav().some(([key]) => key === view)) { toast("Your account does not have access to this tool.", "error"); return; }
   if (view === "platform") { location.assign("/platform"); return; }
   clearTimeout(state.orderSearchTimer);
+  state.ordersAbort?.abort();
   state.ownerView = view;
   state.selectedOrder = null;
   updateOwnerViewChrome();
@@ -1591,7 +1634,18 @@ async function loadOrders() {
   const filters = { ...state.ownerFilters };
   const params = new URLSearchParams({ limit: "25", offset: String(filters.offset || 0) });
   for (const key of ["search", "status", "payment_status", "from", "to"]) if (filters[key]) params.set(key, filters[key]);
-  const result = await api(`/api/admin/orders?${params}`);
+  state.ordersAbort?.abort();
+  const controller = new AbortController();
+  state.ordersAbort = controller;
+  let result;
+  try {
+    result = await api(`/api/admin/orders?${params}`, { signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    throw error;
+  } finally {
+    if (state.ordersAbort === controller) state.ordersAbort = null;
+  }
   if (!viewCurrent(ctx) || state.selectedOrder || JSON.stringify(filters) !== JSON.stringify(state.ownerFilters)) return;
   const captions = orderFilterCaption(filters), active = activeOrderFilterCount(filters);
   const quick = [["", "All"], ["payment_verification", "Price review"], ["awaiting_payment", "Awaiting payment"], ["confirmed", "Confirmed"], ["failed", "Failed"]];
@@ -1618,6 +1672,7 @@ async function loadOrders() {
     if (state.viewEpoch === currentEpoch && state.ownerView === "orders" && !state.selectedOrder && JSON.stringify(state.ownerFilters) === expectedFilters && focusResults) document.querySelector("[data-register-result]")?.focus({ preventScroll: true });
   };
   const applyForm = (button, preferredStatus) => {
+    clearTimeout(state.orderSearchTimer);
     const fields = new FormData(form);
     const from = fields.get("from") || "", to = fields.get("to") || "";
     if (from && to && from > to) {
@@ -1627,16 +1682,34 @@ async function loadOrders() {
       payment_status: fields.get("payment_status") || "", from, to, offset: 0 };
     void refresh(button);
   };
+  const searchInput = form.querySelector('[data-filter="search"]');
+  searchInput?.addEventListener("input", () => {
+    clearTimeout(state.orderSearchTimer);
+    const nextSearch = searchInput.value.trim();
+    if (nextSearch === state.ownerFilters.search) return;
+    state.orderSearchTimer = setTimeout(() => {
+      state.ownerFilters = { ...state.ownerFilters, search: nextSearch, offset: 0 };
+      void refresh(null, false).then(() => {
+        const currentInput = document.querySelector('[data-filter="search"]');
+        if (currentInput && document.activeElement !== currentInput) {
+          currentInput.focus({ preventScroll: true });
+          const len = currentInput.value.length;
+          try { currentInput.setSelectionRange(len, len); } catch {}
+        }
+      });
+    }, 350);
+  });
   ["from", "to"].forEach(k => form.elements[k].addEventListener("input", () => form.elements.to.setCustomValidity("")));
   form.addEventListener("submit", event => { event.preventDefault(); applyForm(event.submitter); });
   document.querySelectorAll("[data-quick-stage]").forEach(b => b.addEventListener("click", () => applyForm(b, b.dataset.quickStage)));
-  document.querySelector("[data-clear-filters]")?.addEventListener("click", e => { state.ownerFilters = cleanOrderFilters(); void refresh(e.currentTarget); });
-  document.querySelectorAll("[data-page]").forEach(b => b.addEventListener("click", () => { state.ownerFilters.offset = Math.max(0, result.offset + (b.dataset.page === "next" ? 25 : -25)); void refresh(b); }));
+  document.querySelector("[data-clear-filters]")?.addEventListener("click", e => { clearTimeout(state.orderSearchTimer); state.ownerFilters = cleanOrderFilters(); void refresh(e.currentTarget); });
+  document.querySelectorAll("[data-page]").forEach(b => b.addEventListener("click", () => { clearTimeout(state.orderSearchTimer); state.ownerFilters.offset = Math.max(0, result.offset + (b.dataset.page === "next" ? 25 : -25)); void refresh(b); }));
 }
 
 function openOrder(orderId) {
   clearTimeout(state.orderSearchTimer);
   if (state.ownerView !== "orders") { state.ownerView = "orders"; updateOwnerViewChrome(); }
+  state.orderPrinterOverrides = {};
   state.selectedOrder = orderId;
   void loadOwnerView();
 }
@@ -1665,10 +1738,21 @@ async function loadOrderDetail(orderId) {
   const result = await api(`/api/admin/orders/${encodeURIComponent(orderId)}`);
   if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
   const order = result.order;
+  const printerChoices = order.available_printers || order.configured_printers || [];
+  const roleTag = (role) => role === "bw" ? "B&W" : role === "color" ? "Color" : "Color + B&W";
+  const printable = order.payment_status === "paid" && order.status !== "cancelled" && order.documents.length > 0 && !order.documents.some(d => d.file_available === false) && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
     const opts = `${esc(pretty(settings.color))}, ${esc(pretty(settings.sides))}, ${esc(settings.paper_size)}, ${esc(settings.copies)} ${settings.copies === 1 ? "copy" : "copies"}, ${esc(settings.page_selection || "all pages")}, ${perSheetLabel(settings)}`;
-    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small></div>
+    const hasCompleted = order.print_jobs.some(j => j.document_id === doc.id && j.status === "completed");
+    const picked = state.orderPrinterOverrides[doc.id] || "";
+    const routeText = doc.recommended_printer
+      ? `Auto printer: ${doc.recommended_printer}${doc.routing_reason ? ` (${doc.routing_reason})` : ""}`
+      : (doc.routing_reason || "");
+    const picker = printable && order.automatic_printing_enabled === true && !hasCompleted && printerChoices.length
+      ? `<label class="inline-printer-pick"><span>Printer</span><select data-doc-printer="${esc(doc.id)}" aria-label="Select printer for ${esc(doc.original_name)}"><option value="">Auto (${esc(doc.recommended_printer || "Match at print")})</option>${printerChoices.map(p => `<option value="${esc(p.name)}" ${picked === p.name ? "selected" : ""}>${esc(p.display_name || p.name)} (${roleTag(p.role)})</option>`).join("")}</select></label>`
+      : "";
+    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small>${routeText ? `<small class="printer-route-note ${doc.routing_warning ? "warning" : ""}">${esc(routeText)}</small>` : ""}${picker}</div>
       ${doc.file_available === false ? '<small class="micro">File expired under shop retention.</small>' : `<button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">${settings.pages_per_sheet ? "Print PDF" : "Download"}</button><button class="btn subtle small" data-doc-original="${esc(doc.id)}">Original</button>`}</div>`;
   }).join("");
   const payable = Object.values(order.available_payment_methods || {}).some(Boolean);
@@ -1678,14 +1762,19 @@ async function loadOrderDetail(orderId) {
     <button class="btn" type="submit" ${payable ? "" : "disabled"}>Confirm count and final price</button></form>
     ${payable ? "" : ownerNotice("Turn on counter or UPI payment in Customer orders settings before confirming a price.", "error")}</section>` : "";
   const needsBinding = job => bindingRequired(order.documents.find(doc => doc.id === job.document_id)?.settings);
-  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small>${needsBinding(job) ? '<small class="binding-required">Binding required before completion</small>' : ""}</div>${statusBadge(job.status)}
+  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => {
+    const jobPrinter = job.target_printer || job.predicted_printer || "";
+    const jobPrinterControl = job.method === "automatic" && ["queued", "paused"].includes(job.status) && ownerCan("printing.approve") && printerChoices.length
+      ? `<select class="job-printer-select" data-job-printer-change="${esc(job.id)}" aria-label="Change printer for ${esc(job.original_name)}"><option value="" ${!job.target_printer ? "selected" : ""}>Auto (${esc(job.predicted_printer || "Match on claim")})</option>${printerChoices.map(p => `<option value="${esc(p.name)}" ${job.target_printer === p.name ? "selected" : ""}>${esc(p.display_name || p.name)} (${roleTag(p.role)})</option>`).join("")}</select>`
+      : "";
+    return `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}${jobPrinter ? ` · Printer: ${esc(jobPrinter)}` : ""}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small>${job.routing_reason ? `<small class="micro">${esc(job.routing_reason)}</small>` : ""}${needsBinding(job) ? '<small class="binding-required">Binding required before completion</small>' : ""}</div>${jobPrinterControl}${statusBadge(job.status)}
     ${job.status === "queued" && job.method === "manual" ? `<button class="btn secondary small" data-manual-start="${job.id}">Mark printing</button>` : ""}
     ${["printing", "queued"].includes(job.status) && job.method === "manual" ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Mark printed"}</button>` : ""}
     ${job.status === "failed" ? `<button class="btn secondary small" data-retry-method="${job.method}" data-retry-job="${job.id}">Retry ${job.method}</button>` : ""}
     ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="printed" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm printed"}</button><button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="not_printed">Confirm not printed</button>` : ""}
-    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm physical print"}</button>` : ""}</div>`).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
+    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm physical print"}</button>` : ""}</div>`;
+  }).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
   const statuses = permittedTicketStages(order).map(status => `<option value="${status}">${esc(orderStateLabel(status))}</option>`).join("");
-  const printable = order.payment_status === "paid" && order.status !== "cancelled" && order.documents.length > 0 && !order.documents.some(d => d.file_available === false) && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
   const jobsStarted = order.print_jobs.some((job) => ["claimed", "downloading", "submitting", "submitted", "spooler_reported", "printing", "completed"].includes(job.status));
   const canCancel = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing", "failed"].includes(order.status) && !jobsStarted;
   const claim = order.status === "awaiting_payment" && order.payments.find(payment => payment.claimed_at && payment.status === "pending");
@@ -1707,6 +1796,13 @@ async function loadOrderDetail(orderId) {
       <section class="surface detail-section"><h2>Ticket price breakdown</h2>${priceReceipt(order.pricing_snapshot)}</section></aside></div>`);
   document.querySelector("[data-back-orders]")?.addEventListener("click", () => { state.selectedOrder = null; void loadOwnerView(); });
   document.querySelector("[data-refresh-order]")?.addEventListener("click", () => void loadOwnerView());
+  document.querySelectorAll("[data-doc-printer]").forEach((select) => select.addEventListener("change", () => {
+    if (select.value) state.orderPrinterOverrides[select.dataset.docPrinter] = select.value;
+    else delete state.orderPrinterOverrides[select.dataset.docPrinter];
+  }));
+  document.querySelectorAll("[data-job-printer-change]").forEach((select) => select.addEventListener("change", () => {
+    void mutateOrder(`/api/admin/print-jobs/${select.dataset.jobPrinterChange}/printer`, "POST", { printer: select.value || null }, select.value ? `Printer set to ${select.value}.` : "Printer returned to automatic routing.");
+  }));
   document.querySelectorAll("[data-counter-paid]").forEach(button => button.addEventListener("click", () => {
     if (button.dataset.counterPaid === "upi" && !confirm(`Is ${money(order.total_paise)} in your UPI account? Only confirm after you have seen it in your own UPI app.`)) return;
     void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", { method: button.dataset.counterPaid }, "Payment recorded.");
@@ -1742,7 +1838,7 @@ async function loadOrderDetail(orderId) {
     event.preventDefault();
     void mutateOrder(`/api/admin/orders/${orderId}`, "PATCH", { status: new FormData(event.currentTarget).get("status") }, "Order status updated.");
   });
-  document.querySelector("[data-refund-order]")?.addEventListener("click", () => void startRefund(order));
+  document.querySelector("[data-refund-order]")?.addEventListener("click", () => void ensureScript("/static/admin.js").then(() => startRefund(order)));
   document.querySelector("[data-page-review]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget, values = Object.fromEntries([...form.querySelectorAll("[data-review-pages]")].map((input) => [input.dataset.reviewPages, Number(input.value)]));
@@ -1775,7 +1871,8 @@ async function createPrintJobs(orderId, method, reprintConfirmed = false, retryC
   if (!confirm(text)) return;
   state.adminMutation = true;
   try {
-    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed, confirm_retry: retryConfirmed } });
+    const overrides = method === "automatic" && Object.keys(state.orderPrinterOverrides || {}).length ? state.orderPrinterOverrides : undefined;
+    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed, confirm_retry: retryConfirmed, printer_overrides: overrides } });
     toast(`${result.jobs.length} print job${result.jobs.length === 1 ? "" : "s"} queued.`, "success");
     if (viewCurrent(ctx)) await loadOwnerView();
   } catch (error) { toast(error.message, "error"); }
@@ -1813,72 +1910,10 @@ async function openAdminDocument(orderId, documentId, preview, original = false)
   } catch (error) { toast(error.message, "error"); }
 }
 
-const queueGroups = [
-  ["work", "Worklist"], ["check", "Needs a check"], ["history", "History"], ["all", "All jobs"],
-];
 function jobInGroup(job, group) {
   if (group === "history") return ["completed", "cancelled"].includes(job.status);
   if (group === "check") return ["failed", "paused", "submitting", "submitted", "spooler_reported"].includes(job.status);
   return group === "all" || !["completed", "cancelled"].includes(job.status);
-}
-async function loadQueue() {
-  const ctx = viewContext("queue");
-  const result = await api("/api/admin/print-jobs");
-  if (!viewCurrent(ctx)) return;
-  renderJobWorklist(result.jobs || []);
-}
-function renderJobWorklist(inventory) {
-  const selected = state.queueFilter;
-  const jobs = inventory.filter(job => jobInGroup(job, selected));
-  const body = jobs.length ? jobs.map(job => `<tr><td data-cell="Ticket"><button class="table-link" data-open-order="${esc(job.order_id)}">${esc(job.ticket)}</button><div class="table-secondary">${esc(dateTime(job.created_at))} IST</div></td>
-    <td data-cell="Document"><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${esc(job.page_count ?? "?")} source pages · ${esc(pretty(job.settings.color))} · ${esc(pretty(job.settings.sides))} · ${esc(job.settings.paper_size)} · ${esc(job.settings.copies)} copies</div><div class="${bindingRequired(job.settings) ? "binding-required" : "table-secondary"}">${esc(finishingLabel(job.settings))}</div></td>
-    <td data-cell="Payment">${statusBadge(job.payment_status)}</td><td data-cell="Job state">${statusBadge(job.status)}<div class="table-secondary">${esc(job.method)}${job.status === "queued" ? ` · Priority ${esc(job.priority ?? 0)}` : ""}</div></td>
-    <td data-cell="Actions"><div class="detail-actions">${job.status === "queued" ? `<button class="btn secondary small" data-queue-action="pause" data-job="${job.id}">Pause</button>` : ""}${job.status === "paused" ? `<button class="btn secondary small" data-queue-action="resume" data-job="${job.id}">Resume</button>` : ""}
-      ${["queued", "paused"].includes(job.status) ? `<button class="btn subtle small" data-priority="-1" data-job="${job.id}" aria-label="Lower priority">↓</button><button class="btn subtle small" data-priority="1" data-job="${job.id}" aria-label="Raise priority">↑</button><button class="btn danger small" data-queue-action="cancel" data-job="${job.id}">Cancel job</button>` : ""}
-      ${job.method === "automatic" && job.status === "failed" ? `<button class="btn secondary small" data-fallback="${job.order_id}">Move to manual</button>` : ""}
-      ${job.method === "manual" && job.status === "queued" ? `<button class="btn secondary small" data-manual-start="${job.id}">Start manual</button>` : ""}
-      ${job.method === "manual" && ["queued", "printing"].includes(job.status) ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${bindingRequired(job.settings)}">${bindingRequired(job.settings) ? "Confirm printed &amp; bound" : "Confirm printed"}</button>` : ""}
-      ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-queue="${job.id}" data-result="printed" data-binding-required="${bindingRequired(job.settings)}">${bindingRequired(job.settings) ? "Printed &amp; bound" : "Printed"}</button><button class="btn secondary small" data-resolve-queue="${job.id}" data-result="not_printed">Not printed</button>` : ""}
-    </div></td></tr>`).join("") : "";
-  const tabs = queueGroups.map(([id, label]) => `<button type="button" data-job-group="${id}" aria-pressed="${selected === id}">${esc(label)} <span>${periodCount(inventory.filter(j => jobInGroup(j, id)).length)}</span></button>`).join("");
-  ownerContent(`<section class="surface counter-panel job-worklist"><div class="counter-panel-head"><div><span class="counter-kicker">Print floor</span><h2>Job worklist</h2><p>Separate work in progress from finished jobs.</p></div><button class="counter-link" type="button" data-refresh-queue>${icon("refresh")} Refresh</button></div>
-    <div class="stage-shortcuts" role="group" aria-label="Filter print jobs">${tabs}</div><p class="micro worklist-caption">${selected === "check" ? "Failed, paused, submitting or submitted jobs. Check the local printer before resolving an uncertain submission." : selected === "history" ? "Finished and cancelled print jobs. Print completion does not confirm customer pickup." : "Queued jobs are listed first. Higher priority runs first among queued jobs."}</p>
-    ${jobs.length ? `<div class="table-wrap"><table class="job-table"><thead><tr><th>Ticket</th><th>Document / settings</th><th>Payment</th><th>Job state</th><th>Actions</th></tr></thead><tbody>${body}</tbody></table></div>` : emptyState(inventory.length ? "No jobs in this view" : "No print jobs yet", inventory.length ? "Choose another view to see other print jobs." : "Once a paid ticket is approved for printing, its document jobs appear here.")}</section>`);
-  document.querySelectorAll("[data-job-group]").forEach(b => b.addEventListener("click", () => {
-    state.queueFilter = b.dataset.jobGroup; renderJobWorklist(inventory);
-    document.querySelector('[data-job-group][aria-pressed="true"]')?.focus({ preventScroll: true });
-  }));
-  document.querySelector("[data-refresh-queue]")?.addEventListener("click", e => { e.currentTarget.disabled = true; void loadOwnerView(); });
-  document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; updateOwnerViewChrome(); void loadOwnerView(); }));
-  document.querySelectorAll("[data-queue-action]").forEach((button) => button.addEventListener("click", () => void queueMutation(button.dataset.job, { action: button.dataset.queueAction })));
-  document.querySelectorAll("[data-priority]").forEach((button) => button.addEventListener("click", () => {
-    const job = jobs.find((item) => item.id === button.dataset.job);
-    void queueMutation(button.dataset.job, { action: "priority", priority: Math.max(-100, Math.min(100, (job?.priority || 0) + Number(button.dataset.priority))) });
-  }));
-  document.querySelectorAll("[data-fallback]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm("Create manual print jobs for this paid order? Check that the automatic spooler did not print it before trying again.")) void createPrintJobs(button.dataset.fallback, "manual", false, true);
-  }));
-  document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void queueState(button.dataset.manualStart, { status: "printing" })));
-  document.querySelectorAll("[data-manual-done]").forEach((button) => button.addEventListener("click", () => {
-    const required = button.dataset.bindingRequired === "true";
-    if (confirm(bindingConfirmation(required))) void api(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, { method: "POST", body: {binding_confirmed: required} }).then(() => loadQueue()).catch((error) => toast(error.message, "error"));
-  }));
-  document.querySelectorAll("[data-resolve-queue]").forEach((button) => button.addEventListener("click", () => {
-    const required = button.dataset.bindingRequired === "true";
-    if (confirm(button.dataset.result === "printed" ? bindingConfirmation(required) : "Confirm the spooler has no matching job?")) {
-      void api(`/api/admin/print-jobs/${button.dataset.resolveQueue}/resolve`, { method: "POST", body: { result: button.dataset.result, binding_confirmed: button.dataset.result === "printed" && required } }).then(() => loadQueue()).catch((error) => toast(error.message, "error"));
-    }
-  }));
-}
-
-async function queueMutation(jobId, body) {
-  try { await api(`/api/admin/print-jobs/${jobId}/queue`, { method: "POST", body }); await loadQueue(); }
-  catch (error) { toast(error.message, "error"); }
-}
-
-async function queueState(jobId, body) {
-  try { await api(`/api/admin/print-jobs/${jobId}/state`, { method: "POST", body }); await loadQueue(); }
-  catch (error) { toast(error.message, "error"); }
 }
 
 const planPrice = paise => paise % 100 ? money(paise) : `₹${periodCount(paise / 100)}`;
@@ -1898,469 +1933,6 @@ function usageMessage(u) {
 function planUsageStrip(u) {
   const message = usageMessage(u);
   return `<section class="surface usage-strip ${message ? "attention" : ""}" aria-label="Plan and usage"><div><strong>${esc(u.status === "trial" ? "Free month" : `${u.plan_name} plan`)}</strong><p>${esc(message ? message[1] : `Resets on ${planDate(u.resets_at, false)}.`)}</p></div>${usageMeter(u, "order")}${usageMeter(u, "page")}<button type="button" class="${message ? "btn accent small" : "counter-link"}" data-counter-view="billing">${message ? "See plans" : "Plan & usage"}</button></section>`;
-}
-async function loadBilling() {
-  const ctx = viewContext("billing"), b = await api("/api/admin/billing");
-  if (!viewCurrent(ctx)) return;
-  const u = b.usage, r = b.rules, message = usageMessage(u);
-  const current = u.status === "trial" ? null : u.plan_id, name = id => b.plans.find(plan => plan.id === id)?.name;
-  const next = u.next_plan_id ? `${name(u.next_plan_id)} is paid and starts on ${planDate(u.next_starts_at)}.`
-    : u.status === "trial" ? `Your free month has ${u.plan_name} limits and ends on ${planDate(u.ends_at)}. You then move to Free unless you choose a plan.`
-    : u.status === "active" ? `Paid until ${planDate(u.ends_at)}.` : u.status === "due" ? "" : u.lapsed_plan_id ? `Your ${name(u.lapsed_plan_id)} plan was not renewed.` : "";
-  const requested = u.requested_plan_id;
-  const planAction = plan => plan.id === current && u.status !== "due" ? '<span class="plan-current">Your plan</span>' : plan.id === u.next_plan_id ? '<span class="plan-current">Starts next</span>'
-    : plan.id === requested ? '<span class="plan-current">Requested</span>' : !plan.price_paise ? "" : `<button type="button" class="btn ${plan.id === "growth" && !requested ? "accent" : "secondary"} small" data-request-plan="${esc(plan.id)}" aria-label="${plan.id === current ? "Renew" : "Choose"} ${esc(plan.name)}">${plan.id === current ? "Renew" : "Choose"}</button>`;
-  ownerContent(`<div class="billing-page"><section class="surface admin-panel usage-card" aria-labelledby="usage-title"><div class="usage-top"><div><h2 id="usage-title">${esc(u.status === "trial" ? "Free month" : `${u.plan_name} plan`)}</h2>${next ? `<p>${esc(next)}</p>` : ""}</div><p class="usage-reset">Resets on<strong>${planDate(u.resets_at)}</strong></p></div><div class="usage-meters">${usageMeter(u, "order")}${usageMeter(u, "page")}</div>
-      ${u.extra_orders ? `<p>Includes ${countOf(u.extra_orders, "extra order")} and ${countOf(u.extra_pages, "extra page")}.</p>` : ""}${message ? ownerNotice(message[1], message[0]) : ""}</section>
-    <section class="surface admin-panel" aria-labelledby="plans-title"><h2 id="plans-title">Plans</h2>${requested ? ownerNotice(`You asked for ${requested === "extra" ? "an extra pack" : name(requested)}. It starts when Blue Quire records your payment.`, "info") : ""}
-      <ul class="plan-list">${b.plans.map(plan => `<li class="${plan.id === current ? "current" : ""}"><div><strong>${esc(plan.name)}</strong><span>${countOf(plan.monthly_orders, "order")} and ${countOf(plan.monthly_pages, "page")}</span></div><p><strong>${planPrice(plan.price_paise)}</strong> a month</p><div class="plan-action">${planAction(plan)}</div></li>`).join("")}</ul>
-      <h3>Just need a few more this month?</h3><div class="extra-pack"><p>An extra pack adds ${countOf(r.extra_orders, "order")} and ${countOf(r.extra_pages, "page")} until ${planDate(u.resets_at, false)} for <strong>${planPrice(r.extra_price_paise)}</strong>.</p>${requested === "extra" ? '<span class="plan-current">Requested</span>' : '<button type="button" class="btn secondary small" data-request-plan="extra">Get extra pack</button>'}</div>
-      <h3>How to pay</h3><p class="payment-instructions">${esc(r.payment_instructions || "Choose a plan and Blue Quire will contact you with payment details.")}</p>${b.pay ? `<div class="plan-pay"><img class="pay-qr" src="${esc(b.pay.qr)}" alt="UPI QR code to pay Blue Quire" width="170" height="170"><div><p>Pay <strong>${money(b.pay.amount_paise)}</strong> to <strong>${esc(b.pay.upi_id)}</strong>.</p><a class="btn accent upi-open" href="${esc(b.pay.uri)}">Open UPI app</a><p class="micro">Your ${requested === "extra" ? "extra pack" : "plan"} starts when Blue Quire confirms the payment.</p></div></div>` : ""}</section>
-    <section class="surface admin-panel" aria-labelledby="count-title"><h2 id="count-title">How your limits work</h2><ul class="count-rules"><li>Use them any day you like, even all in one day.</li><li>You have an order limit and a page limit. Whichever you reach first applies.</li><li>A page is one printed side, and copies count. 10 pages with 3 copies is 30 pages.</li><li>Only paid orders count. Cancelled orders are free.</li><li>New orders pause at ${r.pause_percent}% of either limit. Orders already placed always go through.</li></ul></section>
-    <section class="surface admin-panel" aria-labelledby="paid-title"><h2 id="paid-title">Your payments to Blue Quire</h2>${b.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Date</th><th>For</th><th>Period</th><th>Amount</th></tr></thead><tbody>${b.payments.map(p => `<tr><td>${planDate(p.received_on)}</td><td>${p.kind === "plan" ? `${esc(name(p.plan_id))}, ${countOf(p.months, "month")}` : countOf(p.orders, "extra order")}</td><td>${planDate(p.period_start, false)} to ${planDate(p.period_end)}</td><td>${planPrice(p.amount_paise)}</td></tr>`).join("")}</tbody></table></div>` : '<p class="micro">No payments yet.</p>'}</section></div>`);
-  document.querySelectorAll("[data-request-plan]").forEach(button => button.addEventListener("click", async () => {
-    button.disabled = true;
-    try { await api("/api/admin/billing/request", { method: "POST", body: { plan_id: button.dataset.requestPlan } }); toast("Request sent to Blue Quire.", "success"); await loadOwnerView(); }
-    catch (error) { button.disabled = false; toast(error.message, "error"); }
-  }));
-}
-
-async function loadPayments() {
-  const ctx = viewContext("payments");
-  const result = await api("/api/admin/payments");
-  if (!viewCurrent(ctx)) return;
-  const t = result.totals;
-  const cards = [["Gross collected", money(t.revenue_paise)], ["Today gross", money(t.today_revenue_paise)], ["This week gross", money(t.week_revenue_paise)],
-    ["This month gross", money(t.month_revenue_paise)], ["Online gross", money(t.online_paise)], ["UPI to your shop", money(t.upi_paise)], ["Cash gross", money(t.counter_paise)],
-    ["Pending payments", money(t.pending_paise)], ["Processed refunds", money(t.refunds_paise)], ["Failed / exceptional", t.failed_count]];
-  if (Number.isFinite(t.net_collected_paise)) cards.push(["Net collected", money(t.net_collected_paise)]);
-  if (Number.isFinite(t.pending_refunds_paise)) cards.push(["Pending refunds", money(t.pending_refunds_paise)]);
-  const financeNotices = [
-    t.unknown_paid_time_paise ? "Older receipts totalling " + money(t.unknown_paid_time_paise) + " have no verified payment date and are excluded from period totals." : "",
-    t.payment_exception_paise ? money(t.payment_exception_paise) + " in duplicate captured payments requires reconciliation." : "",
-  ].filter(Boolean).map(message => ownerNotice(message)).join("");
-  const paymentRows = result.payments.map((payment) => `<tr><td><button class="table-link" data-open-order="${esc(payment.order_id)}">${esc(payment.ticket)}</button><div class="table-secondary">${esc(payment.customer_name || "Customer")}</div></td>
-    <td>${esc(receivedBy(payment))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "—")}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(payment.paid_at ? dateTime(payment.paid_at) : ["paid", "captured"].includes(payment.status) ? "Date unavailable" : "—")}</td>
-    <td>${payment.status === "captured" || payment.status === "paid" ? `<button class="btn secondary small" data-refund-payment="${payment.order_id}">Refund</button>` : ""}</td></tr>`).join("");
-  const refundRows = result.refunds.map((refund) => `<tr><td><button class="table-link" data-open-order="${esc(refund.order_id)}">${esc(refund.ticket)}</button></td><td>${money(refund.amount_paise)}</td><td>${esc(refund.reason || "—")}</td><td>${esc(refund.provider_refund_id || "Counter refund")}</td><td>${statusBadge(refund.status)}</td><td>${esc(dateTime(refund.created_at))}</td></tr>`).join("");
-  ownerContent(`<div class="stats-grid payment-stats">${cards.map(([label, value]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div></article>`).join("")}</div>${financeNotices}
-    <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
-    ${result.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Method</th><th>Transaction reference</th><th>Amount</th><th>State</th><th>Confirmed at</th><th></th></tr></thead><tbody>${paymentRows}</tbody></table></div>` : emptyState("No payments yet", "Verified online and counter collections will appear here.")}</section>
-    <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Refund records</h2><p>Counter refunds are recorded by staff; Razorpay refunds are sent securely from the backend.</p></div></div>${refundRows ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Amount</th><th>Reason</th><th>Provider ref.</th><th>State</th><th>Created</th></tr></thead><tbody>${refundRows}</tbody></table></div>` : emptyState("No refunds", "Refunds and counter adjustments will be recorded here.")}</section>`);
-  document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; updateOwnerViewChrome(); void loadOwnerView(); }));
-  document.querySelectorAll("[data-refund-payment]").forEach((button) => button.addEventListener("click", async () => {
-    const ctx = viewContext("refund-details");
-    try {
-      const { order } = await api(`/api/admin/orders/${button.dataset.refundPayment}`);
-      if (viewCurrent(ctx)) await startRefund(order);
-    } catch (error) { toast(error.message, "error"); }
-  }));
-  document.querySelector("[data-download-report]")?.addEventListener("click", () => void downloadReport());
-  document.querySelector("[data-download-payment-report]")?.addEventListener("click", () => void downloadPaymentReport());
-}
-
-async function downloadReport() {
-  try {
-    const response = await fetch("/api/admin/reports.csv", { credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store" });
-    if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || "Report could not be downloaded."); }
-    const url = URL.createObjectURL(await response.blob());
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = "shop-orders.csv"; anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-  } catch (error) { toast(error.message, "error"); }
-}
-
-async function downloadPaymentReport() {
-  try {
-    const response = await fetch("/api/admin/payments.csv", { credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store" });
-    if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || "Payment report could not be downloaded."); }
-    const url = URL.createObjectURL(await response.blob());
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = "shop-payments.csv"; anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-  } catch (error) { toast(error.message, "error"); }
-}
-
-function startRefund(order) {
-  if (state.adminMutation) return;
-  const ctx = viewContext("refund");
-  const requestStorage = `copera-refund:${state.owner.shop.slug}:${order.id}`;
-  let prior = null;
-  try { prior = JSON.parse(sessionRead(requestStorage) || "null"); } catch {}
-  const paid = (order.payments || []).filter((payment) => ["captured", "paid"].includes(payment.status));
-  const remaining = Math.max(0, paid.reduce((sum, payment) => sum + payment.amount_paise, 0) -
-    (order.refunds || []).filter((refund) => !["failed", "rejected"].includes(refund.status)).reduce((sum, refund) => sum + refund.amount_paise, 0));
-  if (!remaining && !prior) { toast("No refundable balance remains for this payment.", "error"); return; }
-  showModal(`Refund ${order.ticket}`, `${prior ? ownerNotice("A previous refund request was not confirmed in this browser. Retry that exact request to retrieve the result without issuing a duplicate.") : ""}<p class="micro">Remaining recorded balance: ${money(remaining)}. A Razorpay refund is sent to the original payment method. A counter refund records the amount you have paid back.</p>
-    <form class="settings-form" data-refund-form><label class="field"><span>Amount (₹)</span><input name="amount" type="number" min="0.01" max="${(Math.max(remaining, prior?.amount_paise || 0) / 100).toFixed(2)}" step="0.01" value="${((prior?.amount_paise || remaining) / 100).toFixed(2)}" ${prior ? "readonly" : ""} required></label>
-    <label class="field"><span>Reason</span><input name="reason" maxlength="240" placeholder="Duplicate print, cancelled order, adjustment" value="${esc(prior?.reason || "")}" ${prior ? "readonly" : ""}></label>
-    <div class="detail-actions"><button class="btn secondary" type="button" data-modal-close>Keep payment</button><button class="btn danger" type="submit">Submit refund</button></div></form>`);
-  document.querySelector("[data-refund-form]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const values = new FormData(event.currentTarget);
-    const amountPaise = Math.round(Number(values.get("amount")) * 100);
-    if (state.adminMutation || !viewCurrent(ctx)) return;
-    if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0 || (!prior && amountPaise > remaining)) { toast("Enter a refund amount within the remaining balance.", "error"); return; }
-    const request = prior || { amount_paise: amountPaise, reason: String(values.get("reason") || ""), idempotency_key: crypto.randomUUID().replaceAll("-", "").slice(0, 24) };
-    const form = event.currentTarget;
-    const submit = form.querySelector("[type=submit]");
-    state.adminMutation = true;
-    submit.disabled = true;
-    sessionWrite(requestStorage, JSON.stringify(request));
-    try {
-      const response = await api(`/api/admin/orders/${order.id}/refunds`, { method: "POST", body: request });
-      sessionRemove(requestStorage);
-      if (form.isConnected) closeModal();
-      toast(`Refund ${pretty(response.refund.status).toLowerCase()}.`, "success");
-      if (viewCurrent(ctx)) await loadOwnerView();
-    } catch (error) {
-      // A transport or gateway failure may follow a successful reservation.
-      // Keep the exact idempotency key and payload for a safe retry.
-      if (!error.status || error.status >= 500) {
-        prior = request;
-        form.elements.amount.readOnly = true;
-        form.elements.reason.readOnly = true;
-        toast("Refund result is uncertain. Retry this exact request to check its status.", "error");
-      } else {
-        sessionRemove(requestStorage); prior = null;
-        form.elements.amount.readOnly = false; form.elements.reason.readOnly = false;
-        toast(error.message, "error");
-      }
-      submit.disabled = false;
-    } finally { state.adminMutation = false; }
-  });
-}
-
-async function loadSettings() {
-  const ctx = viewContext("settings");
-  const [response, agents] = await Promise.all([api("/api/admin/settings"), api("/api/admin/agents").catch(() => ({ agents: [] }))]);
-  if (!viewCurrent(ctx)) return;
-  state.settings = response.settings;
-  state.agents = agents.agents || [];
-  const tabs = [
-    ...(ownerCan("settings.manage") ? [["profile", "Shop profile"], ["general", "Customer orders"], ["printing", "Printing"]] : []),
-    ...(ownerCan("prices.manage") ? [["pricing", "Pricing"]] : []),
-  ];
-  if (!tabs.some(([key]) => key === state.settingsTab)) state.settingsTab = tabs[0]?.[0] || "pricing";
-  const tabButtons = tabs.map(([key, label]) => `<button type="button" data-settings-tab="${key}" class="${state.settingsTab === key ? "active" : ""}">${label}</button>`).join("");
-  ownerContent(`<div class="settings-layout"><nav class="surface settings-tabs" aria-label="Settings sections">${tabButtons}</nav><div class="surface settings-section">${renderSettingsSection()}</div></div>`);
-  document.querySelectorAll("[data-settings-tab]").forEach((button) => button.addEventListener("click", () => { state.settingsTab = button.dataset.settingsTab; void loadOwnerView(); }));
-  bindSettingsForm();
-}
-
-function renderSettingsSection() {
-  const s = state.settings;
-  if (state.settingsTab === "profile") {
-    const p = s.profile;
-    return `<h2>Shop profile</h2><p>This information appears on your QR order page and customer receipts.</p>
-      <form class="settings-form" data-save-setting="profile"><div class="field-row"><label class="field"><span>Shop name</span><input name="name" maxlength="120" value="${esc(state.owner.shop.name)}" required></label>
-      <label class="field"><span>Contact email</span><input name="email" type="email" maxlength="500" value="${esc(p.email || "")}"></label></div>
-      <div class="field-row"><label class="field"><span>Phone</span><input name="phone" type="tel" maxlength="500" value="${esc(p.phone || "")}"></label><label class="field"><span>Availability</span><select name="availability">${["open", "busy", "closed"].map((v) => `<option value="${v}" ${p.availability === v ? "selected" : ""}>${esc(pretty(v))}</option>`).join("")}</select></label></div>
-      <label class="field"><span>Address</span><textarea name="address" maxlength="500">${esc(p.address || "")}</textarea></label>
-      <label class="field"><span>Customer instructions</span><textarea name="instructions" maxlength="500" placeholder="Collection details, counter location, or other helpful notes">${esc(p.instructions || "")}</textarea></label>
-      <div class="field-row"><label class="field"><span>Estimated processing (minutes)</span><input name="estimated_minutes" type="number" min="1" max="10080" value="${esc(p.estimated_minutes || "")}" placeholder="Optional"></label>
-      <label class="checkbox-line"><input name="service_available" type="checkbox" ${p.service_available ? "checked" : ""}> Accept new online orders</label></div>
-      <div class="action-row"><span class="micro">Shop URL: /?shop=${esc(state.owner.shop.slug)}</span><button class="btn" type="submit">Save profile</button></div></form>
-      <div class="detail-section"><h2>Shop QR code</h2><div class="qr-row"><img data-shop-qr alt="Shop order QR code" hidden><div><strong>${esc(state.owner.shop.name)} order link</strong><p>Print and place this code at your counter. It opens the public ordering page for this shop.</p><div class="detail-actions"><button class="btn small" type="button" data-poster>Print counter poster</button><button class="btn secondary small" type="button" data-download-qr>Download QR only</button></div></div></div></div>`;
-  }
-  if (state.settingsTab === "pricing") return renderPricingSettings();
-  if (state.settingsTab === "general") return renderGeneralSettings();
-  return renderPrintingSettings();
-}
-
-function renderPricingSettings() {
-  const pricing = state.settings.pricing;
-  const sizes = state.settings.general.enabled_paper_sizes;
-  const rateKeys = [["bw_simplex_per_side", "B&W single side"], ["bw_duplex_per_sheet", "B&W double side / sheet"],
-    ["color_simplex_per_side", "Color single side"], ["color_duplex_per_sheet", "Color double side / sheet"]];
-  const header = rateKeys.map(([, label]) => `<th>${esc(label)}</th>`).join("");
-  const body = sizes.map((size) => `<tr><th>${esc(size)}</th>${rateKeys.map(([key]) => `<td><label class="sr-only">${esc(size)} ${esc(key)}</label><input data-rate-size="${esc(size)}" data-rate-key="${key}" type="number" min="0" step="0.01" required value="${pricing.rates?.[size]?.[key] === undefined ? "" : (pricing.rates[size][key] / 100).toFixed(2)}" aria-label="${esc(size)} ${esc(key)} rate in rupees"></td>`).join("")}</tr>`).join("");
-  return `<h2>Print prices</h2><p>Set each billed unit separately. Duplex rates are per physical sheet; simplex rates are per printed side. The server calculates every customer quote.</p>
-    <form class="settings-form" data-pricing-form><p class="rate-caption">Prices in Indian rupees</p><div class="table-wrap"><table class="rate-table"><thead><tr><th>Paper</th>${header}</tr></thead><tbody>${body}</tbody></table></div>
-      <div class="field-row"><label class="field"><span>Minimum order (₹)</span><input name="minimum_order" type="number" min="0" step="0.01" required value="${(pricing.minimum_order_paise / 100).toFixed(2)}"></label>
-      <label class="field"><span>Service fee (₹)</span><input name="service_fee" type="number" min="0" step="0.01" required value="${(pricing.service_fee_paise / 100).toFixed(2)}"></label></div>
-      <div class="field-row"><label class="field"><span>Tax (%)</span><input name="tax_rate" type="number" min="0" max="100" step="0.01" required value="${(pricing.tax_rate_bps / 100).toFixed(2)}"></label>
-      <label class="field"><span>Discount (%)</span><input name="discount_rate" type="number" min="0" max="100" step="0.01" required value="${((pricing.discount_rate_bps || 0) / 100).toFixed(2)}"></label></div>
-      <div class="field-row"><label class="field"><span>Binding (₹ per copy)</span><input name="binding" type="number" min="0" step="0.01" required value="${(pricing.binding_per_copy_paise / 100).toFixed(2)}"></label>
-      <label class="field"><span>Stapling (₹ per copy)</span><input name="stapling" type="number" min="0" step="0.01" required value="${(pricing.stapling_per_copy_paise / 100).toFixed(2)}"></label></div>
-      ${state.settings.general.enabled_add_ons.length ? `<p class="micro">Enabled add-ons: ${state.settings.general.enabled_add_ons.map(esc).join(", ")}. Their configured per-copy prices apply to orders.</p>` : `<p class="micro">Enable binding or stapling in Customer orders to offer those services.</p>`}
-      <div class="surface panel"><div class="admin-panel-head"><div><h2>Pricing preview</h2><p>Try an example using the values in this form before saving.</p></div></div><div class="toolbar"><label class="field"><span>Paper size</span><select data-preview-paper>${sizes.map((size) => `<option>${esc(size)}</option>`).join("")}</select></label><label class="field"><span>Pages</span><input type="number" min="1" value="10" data-preview-pages></label><label class="field"><span>Copies</span><input type="number" min="1" value="1" data-preview-copies></label><label class="field"><span>Pages per sheet</span><select data-admin-preview-layout><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label><label class="field"><span>Mode</span><select data-preview-kind><option value="bw_simplex_per_side">B&W single side</option><option value="bw_duplex_per_sheet">B&W double side</option><option value="color_simplex_per_side">Color single side</option><option value="color_duplex_per_sheet">Color double side</option></select></label></div><label class="checkbox-line"><input type="checkbox" data-admin-preview-binding ${state.settings.general.enabled_add_ons.includes("binding") ? "" : "disabled"}> Include binding for each copy</label><p data-pricing-preview class="rate-caption">Enter the rate values to calculate an example.</p></div>
-      <div class="action-row"><span class="micro">New rates apply to new orders. Existing order prices are preserved.</span><button class="btn" type="submit">Save prices</button></div></form>`;
-}
-
-const isShopOwner = () => state.owner.shop.role === "owner" && state.owner.user.global_role !== "super_admin";
-function renderGeneralSettings() {
-  const g = state.settings.general;
-  const formats = ["pdf", "jpg", "jpeg", "png", "doc", "docx"];
-  const sizes = ["A4", "A3", "LEGAL", "LETTER"];
-  return `<h2>Customer orders</h2><p>Control uploads and customer checkout for this shop.</p>
-    <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="30" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
-    <label class="field"><span>Maximum files per order</span><input name="max_files" type="number" min="1" max="30" value="${g.max_files}" required></label><label class="field"><span>Maximum pages per file</span><input name="max_pages" type="number" min="1" max="5000" value="${g.max_pages}" required></label></div>
-    <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
-    <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(g.upi_id || "")}" placeholder="shopname@okaxis" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? "Customers pay this ID directly and Blue Quire takes no share. You confirm each payment after checking your UPI app. Leave it empty to turn UPI off." : "Only the shop owner can change this."}</small></label>
-    <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Word uploads are disabled unless explicitly enabled in a non-production environment\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", development only" : ""}</label>`).join("")}</div><p class="micro">Word uploads are disabled in production until an isolated document converter is available. Export Word files to PDF before submitting.</p></fieldset>
-    <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
-    <fieldset class="option-box"><legend>Finishing services</legend><p class="micro">Enable binding if your shop can bind each printed copy. Set its per-copy charge under Print prices. Staff must confirm binding is complete before closing those jobs.</p><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
-    <div class="action-row"><span class="micro">Currency is INR, time zone is Asia/Kolkata</span><button class="btn" type="submit">Save order settings</button></div></form>`;
-}
-
-function renderPrintingSettings() {
-  const p = state.settings.printing;
-  const printers = [...new Set(state.agents.flatMap((agent) => (agent.printers || []).map((printer) => printer.name)))];
-  const printerSelect = (name, label, current) => `<label class="field"><span>${esc(label)}</span><select name="${name}"><option value="">Use agent default printer</option>${printers.map((printer) => `<option value="${esc(printer)}" ${current === printer ? "selected" : ""}>${esc(printer)}</option>`).join("")}</select></label>`;
-  return `<h2>Printing and approval</h2><p>Manual printing is available without a local agent. Keep automatic jobs disabled until the shop computer has passed a test print.</p>
-    <form class="settings-form" data-save-setting="printing"><div class="field-row"><label class="field"><span>Preferred workflow</span><select name="mode"><option value="manual" ${p.mode === "manual" ? "selected" : ""}>Manual dashboard printing</option><option value="automatic" ${p.mode === "automatic" ? "selected" : ""}>Local Print Agent</option></select></label>
-    <label class="checkbox-line"><input name="automatic_enabled" type="checkbox" ${p.automatic_enabled ? "checked" : ""}> Allow automatic Print Agent jobs</label></div>
-    <label class="checkbox-line"><input name="manual_approval" type="checkbox" ${p.manual_approval ? "checked" : ""}> Require owner approval before a job is sent</label>
-    <div class="field-row"><label class="checkbox-line"><input name="approve_color" type="checkbox" ${p.approve_color ? "checked" : ""}> Require extra approval for color jobs</label><label class="checkbox-line"><input name="approve_large_jobs" type="checkbox" ${p.approve_large_jobs ? "checked" : ""}> Require extra approval for large jobs</label></div>
-    <div class="field-row">${printerSelect("default_printer", "Black & white / default printer", p.default_printer)}${printerSelect("color_printer", "Color printer", p.color_printer)}</div>
-    <div class="field-row three"><label class="field"><span>Large job threshold (pages)</span><input name="large_job_pages" type="number" min="1" max="5000" value="${p.large_job_pages}" required></label><label class="field"><span>Max pages per job</span><input name="max_pages_per_job" type="number" min="1" max="5000" value="${p.max_pages_per_job}" required></label><label class="field"><span>Max copies per file</span><input name="max_copies" type="number" min="1" max="99" value="${p.max_copies}" required></label></div>
-    <label class="field"><span>Automatic retry limit</span><input name="retry_limit" type="number" min="0" max="5" value="${p.retry_limit}" required></label>
-    <div class="action-row"><span class="micro">A spooler submission remains unverified until a staff member checks the paper output.</span><button class="btn" type="submit">Save print settings</button></div></form>
-    <div class="detail-section"><h2>Test the local printer</h2><p class="micro">On the shop computer, run <code>python3 print_agent/agent.py test</code>. The agent discovers the installed printer and sends a clearly labeled test page. Hardware output must be checked at the shop.</p><button class="btn secondary small" data-agent-open>Agent status and pairing</button></div>`;
-}
-
-function bindSettingsForm() {
-  document.querySelectorAll("[data-save-setting]").forEach((form) => form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const key = form.dataset.saveSetting;
-    try {
-      let value;
-      if (key === "profile") {
-        const data = new FormData(form);
-        value = { name: data.get("name").trim(), email: data.get("email").trim(), phone: data.get("phone").trim(),
-          address: data.get("address").trim(), instructions: data.get("instructions").trim(), availability: data.get("availability"),
-          service_available: data.has("service_available"), estimated_minutes: data.get("estimated_minutes") ? Number(data.get("estimated_minutes")) : null };
-      } else if (key === "general") {
-        const data = new FormData(form);
-        value = { ...state.settings.general, max_file_bytes: Number(data.get("max_file_mb")) * 1024 * 1024,
-          max_files: Number(data.get("max_files")), max_pages: Number(data.get("max_pages")), retention_days: Number(data.get("retention_days")),
-          cash_allowed: data.has("cash_allowed"), upi_id: (data.get("upi_id") ?? state.settings.general.upi_id ?? "").trim(), formats: [...new Set(data.getAll("format"))],
-          enabled_paper_sizes: data.getAll("paper"), enabled_add_ons: data.getAll("addon") };
-      } else if (key === "printing") {
-        const data = new FormData(form);
-        value = { ...state.settings.printing, mode: data.get("mode"), automatic_enabled: data.has("automatic_enabled"),
-          manual_approval: data.has("manual_approval"), approve_color: data.has("approve_color"), approve_large_jobs: data.has("approve_large_jobs"),
-          default_printer: data.get("default_printer"), color_printer: data.get("color_printer"), large_job_pages: Number(data.get("large_job_pages")),
-          max_pages_per_job: Number(data.get("max_pages_per_job")), max_copies: Number(data.get("max_copies")), retry_limit: Number(data.get("retry_limit")) };
-      }
-      await saveSetting(key, value);
-
-    } catch (error) { toast(error.message, "error"); }
-  }));
-  document.querySelector("[data-pricing-form]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const rates = structuredClone(state.settings.pricing.rates || {});
-    for (const size of state.settings.general.enabled_paper_sizes) {
-      rates[size] ||= {};
-      for (const key of ["bw_simplex_per_side", "bw_duplex_per_sheet", "color_simplex_per_side", "color_duplex_per_sheet"]) {
-        const raw = form.querySelector(`[data-rate-size="${size}"][data-rate-key="${key}"]`).value;
-        const amount = Number(raw);
-        if (raw === "" || !Number.isFinite(amount) || amount < 0 || Math.abs(Math.round(amount * 100) - amount * 100) > 1e-7) {
-          toast("Enter each print price in rupees with up to two decimal places.", "error"); return;
-        }
-        rates[size][key] = Math.round(amount * 100);
-      }
-    }
-    const value = { ...state.settings.pricing, rates,
-      minimum_order_paise: Math.round(Number(data.get("minimum_order")) * 100),
-      service_fee_paise: Math.round(Number(data.get("service_fee")) * 100),
-      tax_rate_bps: Math.round(Number(data.get("tax_rate")) * 100),
-      discount_rate_bps: Math.round(Number(data.get("discount_rate")) * 100),
-      binding_per_copy_paise: Math.round(Number(data.get("binding")) * 100),
-      stapling_per_copy_paise: Math.round(Number(data.get("stapling")) * 100) };
-    try { await saveSetting("pricing", value); }
-    catch (error) { toast(error.message, "error"); }
-  });
-  document.querySelectorAll("[data-preview-pages], [data-preview-copies], [data-preview-paper], [data-preview-kind], [data-admin-preview-layout], [data-admin-preview-binding], [name='binding'], [data-rate-size]").forEach((input) => input.addEventListener("input", renderPricingPreview));
-  document.querySelectorAll("[data-preview-paper], [data-preview-kind], [data-admin-preview-layout], [data-admin-preview-binding]").forEach((input) => input.addEventListener("change", renderPricingPreview));
-  renderPricingPreview();
-  document.querySelector("[data-poster]")?.addEventListener("click", () => void window.AccountPages.showPoster());
-  document.querySelector("[data-download-qr]")?.addEventListener("click", () => void downloadShopQr());
-  document.querySelector("[data-shop-qr]")?.addEventListener("error", (event) => { event.currentTarget.hidden = true; });
-  void loadShopQr();
-  document.querySelector("[data-agent-open]")?.addEventListener("click", () => setOwnerView("agent"));
-}
-
-async function saveSetting(key, value) {
-  const ctx = viewContext("setting-save");
-  await api("/api/admin/settings", { method: "PUT", body: { key, value } });
-  toast("Settings saved.", "success");
-  if (viewCurrent(ctx)) {
-    if (key === "profile") { state.owner.shop.name = value.name; renderOwnerShell(); }
-    await loadOwnerView();
-  }
-}
-
-function renderPricingPreview() {
-  const output = document.querySelector("[data-pricing-preview]");
-  const form = document.querySelector("[data-pricing-form]");
-  if (!output || !form) return;
-  const size = form.querySelector("[data-preview-paper]").value;
-  const pages = Math.max(1, Number(form.querySelector("[data-preview-pages]").value) || 1);
-  const copies = Math.max(1, Number(form.querySelector("[data-preview-copies]").value) || 1);
-  const kind = form.querySelector("[data-preview-kind]").value;
-  const rateInput = form.querySelector(`[data-rate-size="${size}"][data-rate-key="${kind}"]`);
-  if (!rateInput || !rateInput.value) { output.textContent = "Enter the rate values to calculate an example."; return; }
-  const duplex = kind.endsWith("duplex_per_sheet");
-  const n = Number(form.querySelector("[data-admin-preview-layout]")?.value || 1);
-  const sides = Math.ceil(pages / n);
-  const units = duplex ? Math.ceil(sides / 2) : sides;
-  const rawRate = Number(rateInput.value);
-  if (!Number.isFinite(rawRate) || rawRate < 0) { output.textContent = "Enter a valid non-negative rate."; return; }
-  const pricing = state.settings.pricing;
-  const minimum = Number(form.querySelector('[name="minimum_order"]').value || 0);
-  const fee = Number(form.querySelector('[name="service_fee"]').value || 0);
-  const binding = form.querySelector("[data-admin-preview-binding]")?.checked ? Number(form.querySelector('[name="binding"]').value || 0) * copies : 0;
-  if (!Number.isFinite(binding) || binding < 0) { output.textContent = "Enter a valid binding price."; return; }
-  const beforeDiscount = Math.max(minimum, units * copies * rawRate + binding);
-  const discountRate = Number(form.querySelector('[name="discount_rate"]').value || 0);
-  const discount = beforeDiscount * discountRate / 100;
-  const taxable = beforeDiscount - discount + fee;
-  const tax = taxable * Number(form.querySelector('[name="tax_rate"]').value || 0) / 100;
-  output.textContent = `${pages} pages · ${n} per sheet${duplex ? " on each side" : ""} × ${copies} copies, ${units} billable ${duplex ? "sheets" : "sides"} per copy${form.querySelector("[data-admin-preview-binding]")?.checked ? `, binding ${money(Math.round(binding * 100))}` : ""}, ${money(Math.round(beforeDiscount * 100))} before discount, ${money(Math.round(discount * 100))} discount, ${money(Math.round((taxable + tax) * 100))} total (sample)`;
-}
-
-async function loadShopQr() {
-  const image = document.querySelector("[data-shop-qr]");
-  if (!image) return;
-  const ctx = viewContext("qr");
-  try {
-    const response = await fetch("/api/admin/qr.svg", { credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store" });
-    if (!response.ok) throw new Error("QR code unavailable.");
-    const blob = await response.blob();
-    if (!viewCurrent(ctx) || !image.isConnected) return;
-    const url = URL.createObjectURL(blob);
-    if (state.qrUrl) URL.revokeObjectURL(state.qrUrl);
-    image.src = url;
-    image.hidden = false;
-    state.qrUrl = url;
-  } catch { if (viewCurrent(ctx)) image.insertAdjacentHTML("afterend", "<span class=\"micro\">QR preview unavailable. Use the download button to retry.</span>"); }
-}
-
-async function downloadShopQr() {
-  try {
-    const response = await fetch("/api/admin/qr.svg", { credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store" });
-    if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error(error?.error?.message || "QR code could not be downloaded."); }
-    const url = URL.createObjectURL(await response.blob());
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = `${state.owner.shop.slug}-qr.svg`; anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-  } catch (error) { toast(error.message, "error"); }
-}
-
-async function loadAgents() {
-  const ctx = viewContext("agents");
-  const result = await api("/api/admin/agents");
-  if (!viewCurrent(ctx)) return;
-  state.agents = result.agents || [];
-  const cards = state.agents.map(renderAgentCard).join("");
-  const command = `python3 print_agent/agent.py pair --url ${location.origin} --name "Shop printer"`;
-  ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Paired shop computers</h2><p>The agent uses outbound HTTPS polling; no public printer port is opened.</p></div><button class="btn" data-new-pairing>Generate pairing code</button></div>
-    ${state.pairing && ownerCan("settings.manage") ? `<div class="notice detail-section"><div><strong>Pairing code expires ${esc(dateTime(state.pairing.expires_at))}</strong><div class="code-box">${esc(state.pairing.code)}</div><p>Run this on the shop computer, then enter the code when prompted:</p><div class="code-box">${esc(command)}</div><button class="btn secondary small" data-copy-pair>Copy command</button></div></div>` : ""}
-    ${cards || emptyState("No Print Agent paired", "Generate a one-time code, then pair the agent from the shop computer.")}
-    <div class="content-grid equal detail-section"><div class="surface panel"><h2>Install and pair</h2><ol class="plain-list"><li>Copy this project to the Windows or Linux computer connected to the printer.</li><li>Run <code>python3 print_agent/agent.py pair --url ${esc(location.origin)} --name "Shop printer"</code>.</li><li>Run <code>python3 print_agent/agent.py test</code> and check the paper output.</li><li>Enable automatic printing only after the test and a paid sample order are verified.</li></ol><p class="micro">Windows needs Python and SumatraPDF configured through <code>SMX_SUMATRA_PATH</code>. Linux uses CUPS.</p></div>
-      <div class="surface panel"><h2>Run the worker</h2><p>After pairing, start the worker with <code>python3 print_agent/agent.py run</code>. It sends a heartbeat and checks for work every few seconds.</p><p class="micro">The worker stores its private device token locally with restrictive file permissions. Revoke any device that is lost or retired.</p><button class="btn secondary small" data-go-print-settings>Review print rules</button></div></div></section>`);
-  document.querySelector("[data-new-pairing]")?.addEventListener("click", async () => {
-    try { state.pairing = { ...(await api("/api/admin/agents/pairing-code", { method: "POST", body: {} })), code: "" }; state.pairing.code = state.pairing.pairing_code; await loadAgents(); }
-    catch (error) { toast(error.message, "error"); }
-  });
-  document.querySelector("[data-copy-pair]")?.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(command); toast("Pairing command copied.", "success"); }
-    catch { toast("Could not copy the command. Select and copy it from the box.", "error"); }
-  });
-  document.querySelectorAll("[data-revoke-agent]").forEach((button) => button.addEventListener("click", async () => {
-    if (!confirm("Revoke this Print Agent? The device token will stop working.")) return;
-    try { await api(`/api/admin/agents/${button.dataset.revokeAgent}`, { method: "DELETE" }); await loadAgents(); }
-    catch (error) { toast(error.message, "error"); }
-  }));
-  document.querySelector("[data-go-print-settings]")?.addEventListener("click", () => { state.settingsTab = "printing"; setOwnerView("settings"); });
-}
-
-function renderAgentCard(agent) {
-  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? ", default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"}, ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
-  return `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(agent.name)}</strong><div class="table-secondary">${esc(agent.version || "Agent version unknown")}, last heartbeat ${esc(dateTime(agent.last_heartbeat_at))}</div></div>${statusBadge(agent.revoked_at ? "revoked" : agent.status)}</div>
-    <div class="printer-list">${printers}</div>${agent.active_job_id ? `<p class="micro">Active job: ${esc(agent.active_job_id)}</p>` : ""}${agent.last_error ? ownerNotice(agent.last_error, "error") : ""}
-    ${!agent.revoked_at ? `<div class="detail-actions"><button class="btn danger small" data-revoke-agent="${esc(agent.id)}">Revoke device</button></div>` : ""}</article>`;
-}
-
-async function loadStaff() {
-  const ctx = viewContext("staff");
-  const [result, activityResult] = await Promise.all([api("/api/admin/staff"), api("/api/admin/audit")]);
-  if (!viewCurrent(ctx)) return;
-  const staff = result.staff || [];
-  const activity = activityResult.activity || [];
-  const permissionInputs = (selected = {}) => STAFF_PERMISSIONS.filter(ownerCan).map((permission) => `<label class="checkbox-line"><input type="checkbox" name="permission" value="${permission}" ${selected[permission] ? "checked" : ""}> ${esc(pretty(permission))}</label>`).join("");
-  const canEdit = member => member.id !== state.owner.user.id && Object.entries(member.permissions || {}).every(([permission, granted]) => !granted || ownerCan(permission));
-  const cards = staff.map((member) => `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(member.name)}</strong><div class="table-secondary">${esc(member.email)}, added ${esc(dateTime(member.created_at))}</div></div>${statusBadge(member.is_active ? "active" : "offline")}</div>
-    ${canEdit(member) ? `<form class="settings-form staff-permissions" data-staff-permissions="${esc(member.id)}"><div class="option-grid">${permissionInputs(member.permissions)}</div><div class="detail-actions"><button class="btn secondary small" type="submit">Save permissions</button><button class="btn subtle small" type="button" data-staff-toggle="${esc(member.id)}" data-enabled="${member.is_active ? "1" : "0"}">${member.is_active ? "Disable access" : "Re-enable access"}</button><button class="btn subtle small" type="button" data-staff-reset="${esc(member.id)}" data-name="${esc(member.name)}">Password link</button></div></form>` : `<p class="micro">Access is managed by another authorised administrator.</p>`}</article>`).join("");
-  const activityRows = activity.map((item) => {
-    const details = Object.entries(item.details || {}).slice(0, 4).map(([key, value]) => `${pretty(key)}: ${String(value)}`).join(", ");
-    return `<tr><td><span class="table-primary">${esc(pretty(item.action))}</span><div class="table-secondary">${esc(pretty(item.entity_type))}${item.entity_id ? `, ${esc(item.entity_id.slice(0, 8))}` : ""}</div></td><td>${esc(item.actor_name || "System")}${details ? `<div class="table-secondary">${esc(details)}</div>` : ""}</td><td>${esc(dateTime(item.created_at))}</td></tr>`;
-  }).join("");
-  ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Add staff login</h2><p>Staff can only use the permissions you select for this shop.</p></div></div>
-    <form class="settings-form" data-create-staff><div class="field-row three"><label class="field"><span>Full name</span><input name="name" maxlength="120" required></label><label class="field"><span>Email address</span><input name="email" type="email" required></label><label class="field"><span>Temporary password</span><input name="password" type="password" minlength="12" autocomplete="new-password" required></label></div><fieldset class="option-box"><legend>Permissions</legend><div class="option-grid">${permissionInputs({ "orders.view": true })}</div></fieldset><div class="action-row"><span class="micro">Share the temporary password securely and ask staff to change it.</span><button class="btn" type="submit">Create staff login</button></div></form></section>
-    <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Current staff</h2><p>${staff.length} staff account${staff.length === 1 ? "" : "s"} assigned to this shop.</p></div><button class="btn secondary small" data-refresh-staff>Refresh</button></div>${cards || emptyState("No staff logins", "Add a team member when someone else needs to handle orders.")}</section>
-    <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Recent activity</h2><p>Last ${activity.length} changes to orders, staff access, payments, and shop settings.</p></div></div>${activityRows ? `<div class="table-wrap"><table><thead><tr><th>Change</th><th>By</th><th>When</th></tr></thead><tbody>${activityRows}</tbody></table></div>` : emptyState("No activity yet", "Shop changes will appear here.")}</section>`);
-  document.querySelector("[data-create-staff]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget, data = new FormData(form);
-    const permissions = Object.fromEntries(STAFF_PERMISSIONS.map((key) => [key, data.getAll("permission").includes(key)]));
-    try {
-      await api("/api/admin/staff", { method: "POST", body: { name: data.get("name"), email: data.get("email"), password: data.get("password"), permissions } });
-      toast("Staff login created.", "success"); await loadStaff();
-    } catch (error) { toast(error.message, "error"); }
-  });
-  document.querySelectorAll("[data-staff-permissions]").forEach((form) => form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const data = new FormData(form), permissions = Object.fromEntries(STAFF_PERMISSIONS.map((key) => [key, data.getAll("permission").includes(key)]));
-    try { await api(`/api/admin/staff/${form.dataset.staffPermissions}`, { method: "PATCH", body: { permissions } }); toast("Staff permissions saved.", "success"); }
-    catch (error) { toast(error.message, "error"); }
-  }));
-  document.querySelectorAll("[data-staff-toggle]").forEach((button) => button.addEventListener("click", async () => {
-    try { await api(`/api/admin/staff/${button.dataset.staffToggle}`, { method: "PATCH", body: { enabled: button.dataset.enabled !== "1" } }); await loadStaff(); }
-    catch (error) { toast(error.message, "error"); }
-  }));
-  document.querySelectorAll("[data-staff-reset]").forEach(button => button.addEventListener("click", async () => {
-    button.disabled = true;
-    try { window.AccountPages.showResetLink(await api(`/api/admin/staff/${button.dataset.staffReset}/reset-link`, { method: "POST", body: {} }), button.dataset.name); }
-    catch (error) { toast(error.message, "error"); }
-    finally { button.disabled = false; }
-  }));
-  document.querySelector("[data-refresh-staff]")?.addEventListener("click", () => void loadStaff());
-}
-
-function showChangePassword() {
-  if (!state.owner) return;
-  showModal("Account security", `${window.AccountPages.twoStepRow()}<h3>Change password</h3><p class="micro">Changing your password signs you out of all sessions, including this one.</p>
-    <form class="settings-form" data-password-form><label class="field"><span>Current password</span><input name="current_password" type="password" autocomplete="current-password" maxlength="256" required></label>
-    <label class="field"><span>New password (at least 12 characters)</span><input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-    <label class="field"><span>Confirm new password</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-    <div data-password-error role="alert"></div><div class="detail-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button type="submit" class="btn accent">Change password</button></div></form>`);
-  window.AccountPages.bindTwoStep();
-  document.querySelector("[data-password-form]")?.addEventListener("submit", async event => {
-    event.preventDefault();
-    const form = event.currentTarget, data = new FormData(form);
-    const submit = form.querySelector("[type=submit]"), errorArea = form.querySelector("[data-password-error]");
-    if (data.get("new_password") !== data.get("confirm_password")) {
-      errorArea.textContent = "The new passwords do not match.";
-      form.elements.confirm_password.focus();
-      return;
-    }
-    errorArea.textContent = "";
-    submit.disabled = true;
-    try {
-      const result = await api("/api/auth/change-password", { method: "POST", body: {
-        current_password: data.get("current_password"), new_password: data.get("new_password"),
-      } });
-      if (!result.password_changed || !result.signed_out) throw new Error("Password change could not be confirmed.");
-      closeModal();
-      state.selectedOrder = null;
-      renderOwnerLogin("Password changed. Sign in with your new password.", true);
-    } catch (error) {
-      submit.disabled = false;
-      errorArea.textContent = error.message;
-    }
-  });
 }
 
 function showModal(title, content, cleanup = null) {
@@ -2390,47 +1962,15 @@ function closeModal() {
   state.previousFocus = null;
 }
 
-async function refreshNotifications() {
-  if (!state.owner?.shop || !ownerCan("orders.view")) return;
-  const ctx = viewContext("notifications");
-  try {
-    const result = await api("/api/admin/notifications");
-    if (!viewCurrent(ctx)) return;
-    state.notifications = result.notifications || [];
-    const unread = state.notifications.filter((item) => !item.read_at).length;
-    const badge = document.querySelector("[data-unread-count]");
-    if (badge) badge.textContent = unread ? String(unread) : "";
-    window.AccountPages.announce(window.AccountPages.freshAlerts(state.notifications, state.owner.shop.slug));
-  } catch {}
-}
-
-async function showNotifications() {
-  const ctx = viewContext("notification-dialog");
-  if (!state.owner?.shop) { toast("Select a shop to view its notifications."); return; }
-  try {
-    const result = await api("/api/admin/notifications"); if (!viewCurrent(ctx)) return; state.notifications = result.notifications || [];
-    const content = result.notifications.length ? result.notifications.map((item) => `<article class="agent-card"><div class="agent-card-head"><strong>${esc(item.title)}</strong>${item.read_at ? "" : `<span class="status-badge pending">New</span>`}</div><p>${esc(item.message)}</p><small class="micro">${esc(dateTime(item.created_at))}</small>${!item.read_at ? `<button class="btn subtle small" data-read-notification="${esc(item.id)}">Mark read</button>` : ""}</article>`).join("") : emptyState("No notifications", "Shop updates will appear here.");
-    const unread = state.notifications.some(item => !item.read_at);
-    showModal("Shop notifications", `<div class="alert-tools"><label class="checkbox-line"><input type="checkbox" data-sound ${window.AccountPages.soundOn() ? "checked" : ""}> Play a sound for new orders</label>${unread ? '<button type="button" class="btn subtle small" data-read-all>Mark all read</button>' : ""}</div>${content}`);
-    document.querySelector("[data-sound]").addEventListener("change", event => window.AccountPages.setSound(event.target.checked));
-    document.querySelector("[data-read-all]")?.addEventListener("click", async () => {
-      try { await api("/api/admin/notifications/read-all", { method: "POST", body: {} }); await showNotifications(); await refreshNotifications(); }
-      catch (error) { toast(error.message, "error"); }
-    });
-    document.querySelectorAll("[data-read-notification]").forEach((button) => button.addEventListener("click", async () => {
-      try { await api(`/api/admin/notifications/${button.dataset.readNotification}/read`, { method: "POST", body: {} }); await showNotifications(); await refreshNotifications(); }
-      catch (error) { toast(error.message, "error"); }
-    }));
-  } catch (error) { toast(error.message, "error"); }
-}
-
 function startApplication() {
   if (location.pathname.startsWith("/admin") || location.pathname === "/platform") {
     void startOwner();
     clearInterval(state.ownerPoll);
     // Alerts keep running on every screen and in a background tab.
     clearInterval(state.alertPoll);
-    if (location.pathname !== "/platform") state.alertPoll = setInterval(() => void refreshNotifications(), 15000);
+    if (location.pathname !== "/platform") {
+      state.alertPoll = setInterval(() => { if (typeof refreshNotifications === "function") void refreshNotifications(); }, 15000);
+    }
     state.ownerPoll = setInterval(() => {
       if(location.pathname==="/platform"){
         if(state.owner?.user?.global_role==="super_admin"&&!state.modal&&!document.hidden&&!document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']"))void window.PlatformConsole.load();
@@ -2441,9 +1981,9 @@ function startApplication() {
       void loadOwnerView().finally(() => { state.pollBusy = false; });
     }, location.pathname === "/platform" ? 30000 : 15000);
   } else if (location.pathname === "/signup") {
-    window.AccountPages.renderSignup();
+    void ensureScript("/static/account.js").then(() => window.AccountPages.renderSignup());
   } else if (location.pathname === "/reset") {
-    window.AccountPages.renderReset();
+    void ensureScript("/static/account.js").then(() => window.AccountPages.renderReset());
   } else if (location.pathname.startsWith("/track")) {
     void renderTrackingPage();
     clearInterval(state.trackPoll);

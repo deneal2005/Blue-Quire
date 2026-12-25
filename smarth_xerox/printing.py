@@ -5,13 +5,144 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from .accounts import log_action, notify
+from . import config
+from .accounts import DEFAULT_SETTINGS, log_action, notify, save_setting, shop_settings
+from .cache import invalidate_shop
 from .db import atomic_operation, now_iso
 from .pricing import selected_page_count
 from .security import digest, random_token
 
 
 ACTIVE_JOB_STATES = "('queued','paused','claimed','downloading','submitting','submitted','spooler_reported','printing')"
+PRINTER_ROLES = ("bw", "color", "both")
+SUPPORTED_PAPER_SIZES = ("A4", "A3", "LEGAL", "LETTER")
+
+
+def infer_recommended_role(name: str, driver_name: str = "", color: bool | None = None) -> str:
+    if color is True:
+        return "color"
+    if color is False:
+        return "bw"
+    haystack = f"{name} {driver_name}".lower()
+    if any(tok in haystack for tok in ("mono", "monochrome", "b&w", "black & white", "lbp2900", "lbp6030", "m1005", "hl-l23", "1020")):
+        return "bw"
+    if any(tok in haystack for tok in ("smart tank", "hp540", "hp 540", "color", "ink tank", "pixma g", "l3110", "ecotank")):
+        return "color"
+    return "both"
+
+
+def _clean_text(value, label: str, max_len: int, *, required: bool = False) -> str:
+    if value is None:
+        if required:
+            raise ValueError(f"{label} is required.")
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text.")
+    cleaned = value.strip()
+    if required and not cleaned:
+        raise ValueError(f"{label} is required.")
+    if len(cleaned) > max_len or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        raise ValueError(f"{label} must be {max_len} characters or fewer and contain no control characters.")
+    return cleaned
+
+
+def normalize_printer_profile(raw: dict, existing_id: str | None = None) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("Printer profile must be an object.")
+    name = _clean_text(raw.get("name"), "Printer queue name", 160, required=True)
+    display_name = _clean_text(raw.get("display_name"), "Display name", 120) or name
+    role = str(raw.get("role", "both")).strip().lower()
+    if role not in PRINTER_ROLES:
+        raise ValueError("Printer role must be 'bw', 'color', or 'both'.")
+    raw_color = raw.get("color")
+    if raw_color is not None and not isinstance(raw_color, bool):
+        raise ValueError("Printer color capability must be true, false, or null.")
+    color = raw_color
+    if color is None and role == "color":
+        color = True
+    raw_duplex = raw.get("duplex")
+    if raw_duplex is not None and not isinstance(raw_duplex, bool):
+        raise ValueError("Printer duplex capability must be true, false, or null.")
+    raw_sizes = raw.get("paper_sizes", [])
+    if raw_sizes is None:
+        raw_sizes = []
+    if not isinstance(raw_sizes, list):
+        raise ValueError("Printer paper sizes must be a list.")
+    paper_sizes: list[str] = []
+    for item in raw_sizes:
+        norm = str(item).strip().upper()
+        if norm not in SUPPORTED_PAPER_SIZES:
+            raise ValueError("Supported printer paper sizes are A4, A3, LEGAL, and LETTER.")
+        if norm not in paper_sizes:
+            paper_sizes.append(norm)
+    raw_id = existing_id or raw.get("id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        pid = raw_id.strip()[:64]
+        if not all(c.isalnum() or c in "-_" for c in pid):
+            raise ValueError("Invalid printer identifier.")
+    else:
+        pid = uuid.uuid4().hex[:12]
+    source = "driver" if raw.get("source") == "driver" else "manual"
+    return {
+        "id": pid,
+        "name": name,
+        "display_name": display_name,
+        "role": role,
+        "color": color,
+        "duplex": raw_duplex,
+        "paper_sizes": paper_sizes,
+        "is_default": bool(raw.get("is_default", False)),
+        "enabled": bool(raw.get("enabled", True)),
+        "driver_name": _clean_text(raw.get("driver_name"), "Driver name", 120),
+        "notes": _clean_text(raw.get("notes"), "Notes", 200),
+        "source": source,
+    }
+
+
+def normalize_printer_profiles(items) -> list[dict]:
+    if items is None:
+        return []
+    if not isinstance(items, list) or len(items) > 50:
+        raise ValueError("Configured printers must be a list of at most 50 printers.")
+    seen_names: set[str] = set()
+    seen_ids: set[str] = set()
+    normalized = []
+    for raw in items:
+        profile = normalize_printer_profile(raw)
+        key = profile["name"].lower()
+        if key in seen_names:
+            raise ValueError(f"Duplicate printer name: {profile['name']}")
+        if profile["id"] in seen_ids:
+            profile["id"] = uuid.uuid4().hex[:12]
+        seen_names.add(key)
+        seen_ids.add(profile["id"])
+        normalized.append(profile)
+    return normalized
+
+
+def sync_legacy_printer_fields(printing_cfg: dict) -> dict:
+    updated = dict(printing_cfg)
+    printers = updated.get("printers") or []
+    if not printers:
+        return updated
+    enabled = [p for p in printers if p.get("enabled", True)]
+    bw_cands = [p for p in enabled if p.get("role") in ("bw", "both")]
+    bw_pick = (
+        next((p for p in bw_cands if p.get("role") == "bw" and p.get("is_default")), None)
+        or next((p for p in bw_cands if p.get("role") == "bw"), None)
+        or next((p for p in bw_cands if p.get("is_default")), None)
+        or (bw_cands[0] if bw_cands else None)
+    )
+    color_cands = [p for p in enabled if p.get("role") in ("color", "both") and p.get("color") is not False]
+    color_pick = (
+        next((p for p in color_cands if p.get("role") == "color" and p.get("is_default")), None)
+        or next((p for p in color_cands if p.get("role") == "color"), None)
+        or next((p for p in color_cands if p.get("is_default")), None)
+        or (color_cands[0] if color_cands else None)
+    )
+    updated["default_printer"] = bw_pick["name"] if bw_pick else ""
+    updated["color_printer"] = color_pick["name"] if color_pick else ""
+    return updated
 
 
 def _active_shop(conn, shop_id):
@@ -103,15 +234,24 @@ def update_heartbeat(conn: sqlite3.Connection, agent: dict, version: str,
         raise ValueError("Printer inventory must be a list of at most 50 printers.")
     cleaned = []
     for printer in printers:
-        if not isinstance(printer, dict) or not isinstance(printer.get("name"), str):
+        if not isinstance(printer, dict) or not isinstance(printer.get("name"), str) or not printer["name"].strip():
             raise ValueError("Printer inventory is invalid.")
+        name = printer["name"].strip()[:160]
+        driver_name = str(printer.get("driver_name", "") or "").strip()[:120]
+        color = printer.get("color") if isinstance(printer.get("color"), bool) else None
+        rec_role = printer.get("recommended_role")
+        if rec_role not in PRINTER_ROLES:
+            rec_role = infer_recommended_role(name, driver_name, color)
         cleaned.append({
-            "name": printer["name"][:160], "status": str(printer.get("status", "unknown"))[:60],
+            "name": name,
+            "status": str(printer.get("status", "unknown"))[:60],
             "is_default": bool(printer.get("is_default", False)),
-            "color": printer.get("color") if isinstance(printer.get("color"), bool) else None,
+            "color": color,
             "duplex": printer.get("duplex") if isinstance(printer.get("duplex"), bool) else None,
-            "paper_sizes": [str(size)[:20] for size in printer.get("paper_sizes", [])[:30]]
+            "paper_sizes": [str(size)[:20].upper() for size in printer.get("paper_sizes", [])[:30]]
             if isinstance(printer.get("paper_sizes", []), list) else [],
+            "driver_name": driver_name,
+            "recommended_role": rec_role,
         })
     active = conn.execute(
         "SELECT id FROM print_jobs WHERE shop_id = ? AND agent_id = ? "
@@ -136,10 +276,483 @@ def list_agents(conn: sqlite3.Connection, shop_id: str) -> list[dict]:
     return result
 
 
+def discover_local_printers() -> list[dict]:
+    """Scan local OS printer drivers only when explicitly allowed (local/dev workstations)."""
+    if not getattr(config, "ALLOW_LOCAL_PRINTER_SCAN", False):
+        return []
+    try:
+        from print_agent.agent import discover_printers
+        raw = discover_printers()
+        return [
+            {
+                "name": str(item.get("name", ""))[:160],
+                "status": str(item.get("status", "ready"))[:60],
+                "is_default": bool(item.get("is_default", False)),
+                "color": item.get("color") if isinstance(item.get("color"), bool) else None,
+                "duplex": item.get("duplex") if isinstance(item.get("duplex"), bool) else None,
+                "paper_sizes": [str(s).upper()[:20] for s in item.get("paper_sizes", []) if s],
+                "driver_name": str(item.get("driver_name", "") or "")[:120],
+                "recommended_role": item.get("recommended_role") if item.get("recommended_role") in PRINTER_ROLES
+                else infer_recommended_role(str(item.get("name", "")), str(item.get("driver_name", "")), item.get("color")),
+                "source": "local_driver",
+            }
+            for item in raw if isinstance(item, dict) and item.get("name")
+        ]
+    except Exception:
+        return []
+
+
+def collect_shop_live_printers(conn: sqlite3.Connection, shop_id: str, *, include_local: bool = True) -> list[dict]:
+    """Merge live driver-reported printers from active paired agents and optional local scan."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(timespec="seconds")
+    merged: dict[str, dict] = {}
+    for row in conn.execute(
+        "SELECT id, name, status, last_heartbeat_at, printers_json FROM print_agents "
+        "WHERE shop_id = ? AND revoked_at IS NULL ORDER BY last_heartbeat_at DESC, created_at DESC",
+        (shop_id,),
+    ):
+        is_online = row["status"] == "online" and bool(row["last_heartbeat_at"]) and row["last_heartbeat_at"] >= cutoff
+        for printer in json.loads(row["printers_json"] or "[]"):
+            name = printer.get("name", "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            entry = {
+                **printer,
+                "agent_id": row["id"],
+                "agent_name": row["name"],
+                "agent_online": is_online,
+                "status": printer.get("status", "unknown") if is_online else "agent_offline",
+                "source": "agent_driver",
+            }
+            existing = merged.get(key)
+            if existing is None or (is_online and not existing.get("agent_online")):
+                merged[key] = entry
+    if include_local:
+        for local in discover_local_printers():
+            key = local["name"].lower()
+            if key not in merged:
+                merged[key] = {**local, "agent_id": "", "agent_name": "Local host", "agent_online": True}
+    return list(merged.values())
+
+
+def _rule_allows_job(rule_role: str, job_color: str) -> bool:
+    if rule_role == "both":
+        return True
+    if job_color == "color":
+        return rule_role == "color"
+    return rule_role == "bw"
+
+
+def _check_hardware_compatibility(printer: dict, settings: dict) -> str | None:
+    if settings.get("color") == "color" and printer.get("color") is False:
+        return f"Printer '{printer['name']}' does not support color printing."
+    if settings.get("sides") == "double" and printer.get("duplex") is False:
+        return f"Printer '{printer['name']}' does not support duplex printing."
+    paper = str(settings.get("paper_size", "A4")).upper()
+    sizes = printer.get("paper_sizes") or []
+    if sizes and paper not in [str(s).upper() for s in sizes]:
+        return f"Printer '{printer['name']}' does not report support for {paper} paper."
+    return None
+
+
+def select_printer_for_job(
+    shop_config: dict,
+    live_printers: list[dict],
+    settings: dict,
+    *,
+    target_printer: str | None = None,
+    require_live: bool = True,
+) -> tuple[dict | None, str, bool]:
+    """Choose the best printer for `settings`.
+
+    Returns `(printer_dict | None, reason_or_error, is_hard_failure)`.
+    When `is_hard_failure` is True under `require_live=True`, the job cannot proceed cleanly;
+    when False and `printer_dict` is None, the job should wait in queue until a matching printer is ready.
+    """
+    printing = shop_config.get("printing") or {}
+    job_color = "color" if settings.get("color") == "color" else "bw"
+    needs_duplex = settings.get("sides") == "double"
+    paper = str(settings.get("paper_size", "A4")).upper()
+
+    live_by_key = {
+        p["name"].strip().lower(): p
+        for p in live_printers
+        if isinstance(p, dict) and p.get("name")
+    }
+    configured = list(printing.get("printers") or [])
+    legacy_bw = (printing.get("default_printer") or "").strip()
+    legacy_color = (printing.get("color_printer") or "").strip()
+
+    # 1. Explicit job override (staff pinned a specific printer on this job).
+    if target_printer:
+        tkey = target_printer.strip().lower()
+        profile = next((p for p in configured if p["name"].lower() == tkey), None)
+        if profile and not profile.get("enabled", True):
+            return None, f"Selected printer '{profile['name']}' is paused in shop settings.", True
+        live = live_by_key.get(tkey)
+        if require_live and (not live or live.get("status") != "ready"):
+            return None, f"Selected printer '{target_printer}' is offline or not connected.", False
+        effective = {**(profile or {}), **(live or {})}
+        if "name" not in effective:
+            effective["name"] = profile["name"] if profile else target_printer
+        mismatch = _check_hardware_compatibility(effective, settings)
+        if mismatch:
+            return None, mismatch, True
+        return effective, f"Assigned printer: {effective['name']}", False
+
+    # 2. Configured shop printer profiles (or legacy default_printer / color_printer).
+    rules: list[dict] = [dict(p) for p in configured]
+    has_configured_rules = bool(rules or legacy_bw or legacy_color)
+    if not rules:
+        if legacy_bw and legacy_color and legacy_bw.lower() == legacy_color.lower():
+            rules.append({"name": legacy_bw, "role": "both", "is_default": True, "enabled": True})
+        else:
+            if legacy_bw:
+                rules.append({"name": legacy_bw, "role": "bw", "is_default": True, "enabled": True})
+            if legacy_color:
+                rules.append({"name": legacy_color, "role": "color", "is_default": False, "enabled": True})
+
+    matching_rules = [r for r in rules if r.get("enabled", True) and _rule_allows_job(r.get("role", "both"), job_color)]
+    if has_configured_rules and matching_rules:
+        scored: list[tuple[int, dict, str]] = []
+        last_mismatch: str | None = None
+        offline_names: list[str] = []
+        for rule in matching_rules:
+            rkey = rule["name"].strip().lower()
+            live = live_by_key.get(rkey)
+            if require_live and (not live or live.get("status") != "ready"):
+                offline_names.append(rule.get("display_name") or rule["name"])
+                continue
+            merged = {
+                **rule,
+                **(live or {}),
+                "name": live["name"] if live else rule["name"],
+                # Preserve explicit profile limits/role while respecting live driver fields if unset in profile
+                "color": rule["color"] if rule.get("color") is not None else (live.get("color") if live else None),
+                "duplex": rule["duplex"] if rule.get("duplex") is not None else (live.get("duplex") if live else None),
+                "paper_sizes": rule.get("paper_sizes") or (live.get("paper_sizes") if live else []) or [],
+            }
+            mismatch = _check_hardware_compatibility(merged, settings)
+            if mismatch:
+                last_mismatch = mismatch
+                continue
+            score = 0
+            role = rule.get("role", "both")
+            if role == job_color:
+                score += 200
+            elif role == "both":
+                score += 100
+            if (job_color == "color" and rkey == legacy_color.lower()) or (job_color == "bw" and rkey == legacy_bw.lower()):
+                score += 50
+            if rule.get("is_default"):
+                score += 20
+            if merged.get("duplex") is True and needs_duplex:
+                score += 15
+            if merged.get("paper_sizes") and paper in merged["paper_sizes"]:
+                score += 10
+            if live and live.get("status") == "ready":
+                score += 5
+            role_desc = "Color" if role == "color" else "B&W" if role == "bw" else "Color & B&W"
+            label = f"Configured {role_desc} printer rule: {merged['name']}"
+            if not live or live.get("status") != "ready":
+                label += " (driver offline)"
+            scored.append((score, merged, label))
+        if scored:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            _, best, label = scored[0]
+            return best, label, False
+        if last_mismatch and not offline_names:
+            return None, last_mismatch, True
+        if offline_names:
+            kind = "Color" if job_color == "color" else "B&W"
+            return None, f"Configured {kind} printer ({', '.join(offline_names)}) is offline or waiting for agent.", False
+
+    # If shop explicitly configured rules for other roles (e.g. only 'color' while no 'bw' rule),
+    # allow auto-selecting a connected driver if `auto_select_by_driver` is True and another ready driver matches.
+    if not printing.get("auto_select_by_driver", True):
+        kind = "Color" if job_color == "color" else "B&W"
+        return None, f"No {kind} printer is configured and driver auto-selection is disabled.", True
+
+    # 3. Driver-based automatic selection across connected drivers.
+    disabled_names = {r["name"].strip().lower() for r in rules if not r.get("enabled", True)}
+    candidates = [
+        p for p in live_printers
+        if isinstance(p, dict) and p.get("name")
+        and p["name"].strip().lower() not in disabled_names
+        and (not require_live or p.get("status") == "ready")
+    ]
+    if not candidates:
+        return None, "No ready printer detected from connected drivers.", False
+
+    # If shop explicitly locked a printer purely to 'bw' (e.g. Canon L3110 configured Mono-only), do not auto-route
+    # color jobs onto that explicit 'bw'-only printer unless driver itself wasn't overridden; conversely if shop has an
+    # explicit Color printer only, allow B&W to avoid stalling ONLY if NO explicit B&W/Both printer exists in config.
+    explicit_bw_only = {r["name"].strip().lower() for r in rules if r.get("enabled", True) and r.get("role") == "bw"}
+    scored_auto: list[tuple[int, dict, str]] = []
+    mismatch_reasons: list[str] = []
+    for p in candidates:
+        pkey = p["name"].strip().lower()
+        if job_color == "color" and pkey in explicit_bw_only:
+            mismatch_reasons.append(f"Printer '{p['name']}' is reserved for B&W jobs.")
+            continue
+        mismatch = _check_hardware_compatibility(p, settings)
+        if mismatch:
+            mismatch_reasons.append(mismatch)
+            continue
+        rec_role = p.get("recommended_role") or infer_recommended_role(p["name"], p.get("driver_name", ""), p.get("color"))
+        score = 0
+        reason = ""
+        if job_color == "color":
+            if p.get("color") is True:
+                score += 200
+                reason = f"Auto-selected Color driver printer: {p['name']}"
+            elif rec_role == "color":
+                score += 120
+                reason = f"Auto-selected Color printer by driver: {p['name']}"
+            else:
+                score += 20
+                reason = f"Auto-selected ready printer: {p['name']}"
+        else:
+            if p.get("color") is False:
+                score += 200
+                reason = f"Auto-selected monochrome driver printer: {p['name']}"
+            elif rec_role == "bw":
+                score += 120
+                reason = f"Auto-selected B&W printer by driver: {p['name']}"
+            elif p.get("color") is None:
+                score += 60
+                reason = f"Auto-selected ready driver printer: {p['name']}"
+            else:
+                # Physical color printer can still print B&W in grayscale when no dedicated B&W driver is present.
+                score += 10
+                reason = f"Auto-selected fallback printer for B&W: {p['name']}"
+        if p.get("is_default"):
+            score += 30
+        if p.get("duplex") is True and needs_duplex:
+            score += 15
+        if p.get("paper_sizes") and paper in [str(s).upper() for s in p["paper_sizes"]]:
+            score += 10
+        scored_auto.append((score, p, reason))
+
+    if scored_auto:
+        scored_auto.sort(key=lambda item: item[0], reverse=True)
+        _, chosen, reason = scored_auto[0]
+        return chosen, reason, False
+    if mismatch_reasons:
+        return None, mismatch_reasons[0], True
+    return None, "No compatible connected printer was found for this document.", True
+
+
+def routing_preview(shop_config: dict, live_printers: list[dict]) -> list[dict]:
+    """Produce live B&W / Color / Duplex / A3 routing preview matrix for shop owners."""
+    scenarios = [
+        ("bw_a4", "B&W · A4", {"color": "bw", "sides": "single", "paper_size": "A4"}),
+        ("color_a4", "Color · A4", {"color": "color", "sides": "single", "paper_size": "A4"}),
+        ("bw_duplex", "B&W · Double-sided", {"color": "bw", "sides": "double", "paper_size": "A4"}),
+        ("color_a3", "Color · A3", {"color": "color", "sides": "single", "paper_size": "A3"}),
+    ]
+    rows = []
+    has_live = any(p.get("status") == "ready" for p in live_printers)
+    for key, label, sample in scenarios:
+        printer, reason, err = select_printer_for_job(shop_config, live_printers, sample, require_live=has_live)
+        if printer is None and has_live:
+            # Check whether a configured profile exists but is simply offline right now
+            cfg_match, cfg_reason, cfg_err = select_printer_for_job(shop_config, live_printers, sample, require_live=False)
+            rows.append({
+                "key": key, "label": label,
+                "printer": cfg_match["name"] if cfg_match else None,
+                "status": "offline" if (cfg_match and not err) else "unmatched",
+                "reason": reason or cfg_reason,
+                "warning": err or cfg_err,
+            })
+        else:
+            rows.append({
+                "key": key, "label": label,
+                "printer": printer["name"] if printer else None,
+                "status": "ready" if (printer and has_live) else "configured" if printer else "unmatched",
+                "reason": reason,
+                "warning": err,
+            })
+    return rows
+
+
+def list_shop_printers(conn: sqlite3.Connection, shop_id: str, shop_config: dict) -> dict:
+    live = collect_shop_live_printers(conn, shop_id, include_local=True)
+    live_map = {p["name"].strip().lower(): p for p in live}
+    configured = []
+    for raw in shop_config["printing"].get("printers") or []:
+        drv = live_map.get(raw["name"].strip().lower())
+        configured.append({
+            **raw,
+            "driver_status": drv["status"] if drv else "not_connected",
+            "agent_name": drv.get("agent_name", "") if drv else "",
+            "agent_online": bool(drv and drv.get("agent_online")),
+            "driver_detected": drv,
+        })
+    configured_names = {p["name"].strip().lower() for p in configured}
+    discovered_unconfigured = [p for p in live if p["name"].strip().lower() not in configured_names]
+    return {
+        "printers": configured,
+        "discovered": live,
+        "unconfigured": discovered_unconfigured,
+        "routing_preview": routing_preview(shop_config, live),
+        "printing": shop_config["printing"],
+        "local_scan_enabled": bool(getattr(config, "ALLOW_LOCAL_PRINTER_SCAN", False)),
+    }
+
+
+@atomic_operation
+def add_shop_printer(conn: sqlite3.Connection, shop_id: str, actor_id: str, payload: dict) -> dict:
+    current = shop_settings(conn, shop_id)
+    printing_cfg = json.loads(json.dumps(current["printing"]))
+    printers = list(printing_cfg.get("printers") or [])
+    new_profile = normalize_printer_profile(payload)
+    if any(p["name"].lower() == new_profile["name"].lower() for p in printers):
+        raise ValueError(f"Printer '{new_profile['name']}' is already configured.")
+    if new_profile["is_default"]:
+        for p in printers:
+            if p.get("role") == new_profile["role"] or p.get("role") == "both":
+                p["is_default"] = False
+    elif not printers and new_profile["role"] in ("bw", "both"):
+        new_profile["is_default"] = True
+    printers.append(new_profile)
+    if len(printers) > 50:
+        raise ValueError("A shop can configure at most 50 printers.")
+    printing_cfg["printers"] = printers
+    printing_cfg = sync_legacy_printer_fields(printing_cfg)
+    save_setting(conn, shop_id, "printing", printing_cfg, actor_id, tuple(DEFAULT_SETTINGS))
+    log_action(conn, shop_id, actor_id, "printer.added", "printer", new_profile["id"],
+               {"name": new_profile["name"], "role": new_profile["role"]})
+    invalidate_shop(shop_id)
+    return new_profile
+
+
+@atomic_operation
+def update_shop_printer(conn: sqlite3.Connection, shop_id: str, actor_id: str, printer_id: str, patch: dict) -> dict:
+    if not isinstance(patch, dict):
+        raise ValueError("Printer update must be an object.")
+    current = shop_settings(conn, shop_id)
+    printing_cfg = json.loads(json.dumps(current["printing"]))
+    printers = list(printing_cfg.get("printers") or [])
+    idx = next((i for i, p in enumerate(printers) if p.get("id") == printer_id), None)
+    if idx is None:
+        raise ValueError("Configured printer not found.")
+    merged = {**printers[idx], **{k: v for k, v in patch.items() if k != "id"}}
+    updated = normalize_printer_profile(merged, existing_id=printer_id)
+    for i, other in enumerate(printers):
+        if i != idx and other["name"].lower() == updated["name"].lower():
+            raise ValueError(f"Another printer is already using queue name '{updated['name']}'.")
+    if updated["is_default"]:
+        for i, other in enumerate(printers):
+            if i != idx and (other.get("role") == updated["role"] or updated["role"] == "both"):
+                other["is_default"] = False
+    printers[idx] = updated
+    printing_cfg["printers"] = printers
+    printing_cfg = sync_legacy_printer_fields(printing_cfg)
+    save_setting(conn, shop_id, "printing", printing_cfg, actor_id, tuple(DEFAULT_SETTINGS))
+    log_action(conn, shop_id, actor_id, "printer.updated", "printer", printer_id,
+               {"name": updated["name"], "role": updated["role"], "enabled": updated["enabled"]})
+    invalidate_shop(shop_id)
+    return updated
+
+
+@atomic_operation
+def delete_shop_printer(conn: sqlite3.Connection, shop_id: str, actor_id: str, printer_id: str) -> dict:
+    current = shop_settings(conn, shop_id)
+    printing_cfg = json.loads(json.dumps(current["printing"]))
+    printers = list(printing_cfg.get("printers") or [])
+    target = next((p for p in printers if p.get("id") == printer_id), None)
+    if target is None:
+        raise ValueError("Configured printer not found.")
+    remaining = [p for p in printers if p.get("id") != printer_id]
+    printing_cfg["printers"] = remaining
+    if remaining:
+        printing_cfg = sync_legacy_printer_fields(printing_cfg)
+    else:
+        if printing_cfg.get("default_printer", "").lower() == target["name"].lower():
+            printing_cfg["default_printer"] = ""
+        if printing_cfg.get("color_printer", "").lower() == target["name"].lower():
+            printing_cfg["color_printer"] = ""
+    save_setting(conn, shop_id, "printing", printing_cfg, actor_id, tuple(DEFAULT_SETTINGS))
+    log_action(conn, shop_id, actor_id, "printer.removed", "printer", printer_id, {"name": target["name"]})
+    invalidate_shop(shop_id)
+    return target
+
+
+@atomic_operation
+def auto_configure_printers(conn: sqlite3.Connection, shop_id: str, actor_id: str, payload: dict | None = None) -> dict:
+    """Import connected driver printers, classify B&W vs Color automatically, and optionally enable automation."""
+    opts = payload if isinstance(payload, dict) else {}
+    current = shop_settings(conn, shop_id)
+    printing_cfg = json.loads(json.dumps(current["printing"]))
+    live = collect_shop_live_printers(conn, shop_id, include_local=True)
+    if not live:
+        raise ValueError("No connected printers detected from agents or local drivers yet.")
+
+    existing = list(printing_cfg.get("printers") or [])
+    by_key = {p["name"].strip().lower(): p for p in existing}
+
+    # Determine classification across detected drivers: if only one printer exists and supports color, set 'both';
+    # if both mono/bw and color printers exist, classify each accordingly!
+    roles_hint = [p.get("recommended_role") or infer_recommended_role(p["name"], p.get("driver_name", ""), p.get("color")) for p in live]
+    has_explicit_bw = any(p.get("color") is False or r == "bw" for p, r in zip(live, roles_hint))
+    added = 0
+    for drv, hint in zip(live, roles_hint):
+        key = drv["name"].strip().lower()
+        if key in by_key:
+            # Refresh driver metadata without clobbering owner's chosen role/display_name
+            prof = by_key[key]
+            prof["driver_name"] = drv.get("driver_name", prof.get("driver_name", ""))[:120]
+            if not prof.get("paper_sizes") and drv.get("paper_sizes"):
+                prof["paper_sizes"] = drv["paper_sizes"]
+            continue
+        if len(live) == 1 and (drv.get("color") is True or hint == "color"):
+            role = "both"
+        elif drv.get("color") is False or hint == "bw":
+            role = "bw"
+        elif drv.get("color") is True or (hint == "color" and (has_explicit_bw or len(live) > 1)):
+            role = "color"
+        else:
+            role = "both"
+        profile = normalize_printer_profile({
+            "name": drv["name"],
+            "display_name": drv["name"],
+            "role": role,
+            "color": drv.get("color"),
+            "duplex": drv.get("duplex"),
+            "paper_sizes": drv.get("paper_sizes") or ["A4"],
+            "is_default": bool(drv.get("is_default")) or (role == "bw"),
+            "enabled": True,
+            "driver_name": drv.get("driver_name", ""),
+            "source": "driver",
+        })
+        existing.append(profile)
+        by_key[key] = profile
+        added += 1
+
+    printing_cfg["printers"] = existing[:50]
+    printing_cfg["auto_select_by_driver"] = True
+    if opts.get("enable_automatic"):
+        printing_cfg["mode"] = "automatic"
+        printing_cfg["automatic_enabled"] = True
+        if "manual_approval" in opts:
+            printing_cfg["manual_approval"] = bool(opts["manual_approval"])
+    printing_cfg = sync_legacy_printer_fields(printing_cfg)
+    save_setting(conn, shop_id, "printing", printing_cfg, actor_id, tuple(DEFAULT_SETTINGS))
+    log_action(conn, shop_id, actor_id, "printer.auto_configured", "shop_setting", "printing",
+               {"added": added, "total": len(printing_cfg["printers"])})
+    invalidate_shop(shop_id)
+    updated_cfg = {**current, "printing": printing_cfg}
+    return {**list_shop_printers(conn, shop_id, updated_cfg), "added": added}
+
+
+
 @atomic_operation
 def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, method: str,
-                      actor_id: str, shop_config: dict, risk_confirmed: bool = False,
-                      reprint_confirmed: bool = False, retry_confirmed: bool = False) -> list[dict]:
+                      actor_id: str | None, shop_config: dict, risk_confirmed: bool = False,
+                      reprint_confirmed: bool = False, retry_confirmed: bool = False,
+                      printer_overrides: dict | None = None) -> list[dict]:
     if method not in ("manual", "automatic"):
         raise ValueError("Choose manual or automatic printing.")
     order = conn.execute("SELECT * FROM orders WHERE shop_id = ? AND id = ?", (shop_id, order_id)).fetchone()
@@ -171,6 +784,8 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
                 needs_risk_confirmation = True
         if needs_risk_confirmation and not risk_confirmed:
             raise ValueError("Confirm the color or high-page-count print warning before approving this automatic job.")
+    overrides = printer_overrides if isinstance(printer_overrides, dict) else {}
+    live_printers = collect_shop_live_printers(conn, shop_id, include_local=True) if method == "automatic" else []
     created_jobs = 0
     for document in documents:
         active_jobs = conn.execute(
@@ -214,15 +829,34 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
         if method == "automatic" and (artifact_page_count(side_count(pages, settings), settings) * copies > shop_config["printing"].get("max_pages_per_job", 200)
                                         or copies > shop_config["printing"].get("max_copies", 20)):
             raise ValueError("This job exceeds the shop's automatic print limit.")
+        override_name = overrides.get(document["id"])
+        target_printer = None
+        routing_reason = None
+        if method == "automatic":
+            if isinstance(override_name, str) and override_name.strip():
+                clean_override = _clean_text(override_name, "Printer", 160)
+                _, override_msg, override_err = select_printer_for_job(
+                    shop_config, live_printers, settings, target_printer=clean_override, require_live=False,
+                )
+                if override_err:
+                    raise ValueError(override_msg)
+                target_printer = clean_override
+                routing_reason = override_msg
+            else:
+                preview_printer, preview_reason, _ = select_printer_for_job(
+                    shop_config, live_printers, settings, require_live=False,
+                )
+                routing_reason = preview_reason or (f"Predicted: {preview_printer['name']}" if preview_printer else "Auto-match at print time")
         job_id = str(uuid.uuid4())
         dedupe = f"{order_id}:{document['id']}:{method}:{previous_attempts + 1}"
         conn.execute(
-            "INSERT INTO print_jobs(id, shop_id, order_id, document_id, method, status, dedupe_key, attempts, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
-            (job_id, shop_id, order_id, document["id"], method, dedupe, previous_attempts, now_iso(), now_iso()),
+            "INSERT INTO print_jobs(id, shop_id, order_id, document_id, method, status, dedupe_key, attempts, "
+            "target_printer, routing_reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+            (job_id, shop_id, order_id, document["id"], method, dedupe, previous_attempts,
+             target_printer, routing_reason, now_iso(), now_iso()),
         )
         conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, state, detail, created_at) VALUES (?, ?, ?, 'queued', ?, ?)",
-                     (str(uuid.uuid4()), shop_id, job_id, f"Approved by {actor_id}", now_iso()))
+                     (str(uuid.uuid4()), shop_id, job_id, f"Approved by {actor_id or 'automation'}", now_iso()))
         jobs.append(dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone()))
         created_jobs += 1
     if not created_jobs:
@@ -234,6 +868,32 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
     log_action(conn, shop_id, actor_id, f"print.{method}.approved", "order", order_id, {"job_count": created_jobs, "retry_confirmed": retry_confirmed, "reprint_confirmed": reprint_confirmed})
     notify(conn, shop_id, "owner", f"{method.title()} printing queued", f"{order['ticket']} has {created_jobs} new document job(s) in the queue.", order_id)
     return jobs
+
+
+@atomic_operation
+def set_job_printer(conn: sqlite3.Connection, shop_id: str, job_id: str, printer_name: str | None, actor_id: str) -> dict:
+    job = conn.execute("SELECT * FROM print_jobs WHERE shop_id = ? AND id = ?", (shop_id, job_id)).fetchone()
+    if not job:
+        raise ValueError("Print job not found.")
+    if job["method"] != "automatic" or job["status"] not in ("queued", "paused"):
+        raise ValueError("Target printer can only be changed on queued or paused automatic jobs.")
+    doc = conn.execute("SELECT settings_json FROM documents WHERE shop_id = ? AND id = ?", (shop_id, job["document_id"])).fetchone()
+    doc_settings = json.loads(doc["settings_json"]) if doc else {}
+    shop_cfg = shop_settings(conn, shop_id)
+    live = collect_shop_live_printers(conn, shop_id, include_local=True)
+    clean_name = _clean_text(printer_name, "Printer", 160) if printer_name else None
+    if clean_name:
+        _, reason, is_err = select_printer_for_job(shop_cfg, live, doc_settings, target_printer=clean_name, require_live=False)
+        if is_err:
+            raise ValueError(reason)
+        target_val, reason_val = clean_name, reason
+    else:
+        matched, reason, _ = select_printer_for_job(shop_cfg, live, doc_settings, require_live=False)
+        target_val, reason_val = None, reason
+    conn.execute("UPDATE print_jobs SET target_printer = ?, routing_reason = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
+                 (target_val, reason_val, now_iso(), shop_id, job_id))
+    log_action(conn, shop_id, actor_id, "print.job.printer_changed", "print_job", job_id, {"printer": target_val or "auto"})
+    return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
 
 
 @atomic_operation
@@ -257,7 +917,10 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
                           (agent["shop_id"], agent["id"])).fetchone()
     if active:
         return None
-    candidate = conn.execute(
+    printers = json.loads(agent.get("printers_json") or "[]")
+    if not printers:
+        return None
+    candidates = conn.execute(
         "SELECT j.*, o.ticket, o.payment_status, d.original_name, d.storage_name, d.mime_type, d.size_bytes, "
         "d.page_count, d.settings_json FROM print_jobs j JOIN orders o ON o.id = j.order_id AND o.shop_id = j.shop_id "
         "JOIN documents d ON d.id = j.document_id AND d.shop_id = j.shop_id "
@@ -268,55 +931,57 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
         "AND NOT EXISTS (SELECT 1 FROM payments p JOIN refunds r ON r.payment_id = p.id AND r.shop_id = p.shop_id "
         "WHERE p.order_id = o.id AND p.shop_id = o.shop_id AND p.status IN ('paid','captured') "
         "AND r.status NOT IN ('failed','rejected') GROUP BY p.id HAVING sum(r.amount_paise) >= p.amount_paise) "
-        "ORDER BY j.priority DESC, j.created_at ASC LIMIT 1",
+        "ORDER BY j.priority DESC, j.created_at ASC LIMIT 15",
         (agent["shop_id"],),
-    ).fetchone()
-    if not candidate:
+    ).fetchall()
+    if not candidates:
         return None
-    printers = json.loads(agent.get("printers_json") or "[]")
-    if not printers:
+
+    chosen_candidate = None
+    chosen_printer = None
+    chosen_reason = ""
+    chosen_settings = None
+    for candidate in candidates:
+        settings = json.loads(candidate["settings_json"])
+        printer, reason, is_hard = select_printer_for_job(
+            shop_config, printers, settings, target_printer=candidate["target_printer"], require_live=True,
+        )
+        if printer is not None:
+            chosen_candidate = candidate
+            chosen_printer = printer
+            chosen_reason = reason
+            chosen_settings = settings
+            break
+        if is_hard:
+            conn.execute(
+                "UPDATE print_jobs SET status = 'failed', error_message = ?, routing_reason = ?, updated_at = ? WHERE id = ?",
+                (reason[:500], reason[:300], now_iso(), candidate["id"]),
+            )
+            notify(conn, agent["shop_id"], "owner", "Automatic print blocked", reason[:400], candidate["order_id"])
+
+    if not chosen_candidate or not chosen_printer:
         return None
-    settings = json.loads(candidate["settings_json"])
-    configured = shop_config["printing"].get("color_printer" if settings.get("color") == "color" else "default_printer", "")
-    printer = next((p for p in printers if p.get("name") == configured and p.get("status") == "ready"), None) if configured else None
-    if printer is None and not configured:
-        printer = next((p for p in printers if p.get("is_default") and p.get("status") == "ready"), None)
-    if printer is None and not configured:
-        printer = next((p for p in printers if p.get("status") == "ready"), None)
-    if not printer:
-        return None
-    if settings.get("color") == "color" and printer.get("color") is False:
-        conn.execute("UPDATE print_jobs SET status = 'failed', error_message = 'Selected printer does not support color.', updated_at = ? WHERE id = ?",
-                     (now_iso(), candidate["id"]))
-        return None
-    if settings.get("sides") == "double" and printer.get("duplex") is False:
-        conn.execute("UPDATE print_jobs SET status = 'failed', error_message = 'Selected printer does not support duplex printing.', updated_at = ? WHERE id = ?",
-                     (now_iso(), candidate["id"]))
-        return None
-    requested_paper = settings.get("paper_size", "A4").upper()
-    if printer.get("paper_sizes") and requested_paper not in printer["paper_sizes"]:
-        conn.execute("UPDATE print_jobs SET status = 'failed', error_message = 'Selected printer does not report support for this paper size.', updated_at = ? WHERE id = ?",
-                     (now_iso(), candidate["id"]))
-        return None
+
     changed = conn.execute(
-        "UPDATE print_jobs SET status = 'claimed', agent_id = ?, attempts = attempts + 1, updated_at = ? "
-        "WHERE id = ? AND status = 'queued'",
-        (agent["id"], now_iso(), candidate["id"]),
+        "UPDATE print_jobs SET status = 'claimed', agent_id = ?, attempts = attempts + 1, "
+        "target_printer = ?, routing_reason = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+        (agent["id"], chosen_printer["name"], chosen_reason[:300], now_iso(), chosen_candidate["id"]),
     ).rowcount
     if changed != 1:
         return None
-    conn.execute("UPDATE print_agents SET active_job_id = ? WHERE id = ?", (candidate["id"], agent["id"]))
-    conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, created_at) VALUES (?, ?, ?, ?, 'claimed', ?)",
-                 (str(uuid.uuid4()), agent["shop_id"], candidate["id"], agent["id"], now_iso()))
+    conn.execute("UPDATE print_agents SET active_job_id = ? WHERE id = ?", (chosen_candidate["id"], agent["id"]))
+    conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) VALUES (?, ?, ?, ?, 'claimed', ?, ?)",
+                 (str(uuid.uuid4()), agent["shop_id"], chosen_candidate["id"], agent["id"], chosen_reason[:500], now_iso()))
     from .layout import artifact_page_count, landscape, side_count
-    composed = "pages_per_sheet" in settings
-    printed_sides = side_count(selected_page_count(settings.get("page_selection", "all"), candidate["page_count"]), settings) if composed else candidate["page_count"]
-    output_pages = artifact_page_count(printed_sides, settings) if composed else printed_sides
-    agent_settings = {**settings, "page_selection": "all", "pages_per_sheet": 1,
-                      "orientation": "landscape" if landscape(settings) else "portrait"} if composed else settings
-    return {"id": candidate["id"], "ticket": candidate["ticket"], "name": candidate["original_name"],
-            "mime_type": "application/pdf" if composed else candidate["mime_type"], "page_count": output_pages,
-            "settings": agent_settings, "printer": printer["name"], "download_path": f"/api/agent/jobs/{candidate['id']}/document"}
+    composed = "pages_per_sheet" in chosen_settings
+    printed_sides = side_count(selected_page_count(chosen_settings.get("page_selection", "all"), chosen_candidate["page_count"]), chosen_settings) if composed else chosen_candidate["page_count"]
+    output_pages = artifact_page_count(printed_sides, chosen_settings) if composed else printed_sides
+    agent_settings = {**chosen_settings, "page_selection": "all", "pages_per_sheet": 1,
+                      "orientation": "landscape" if landscape(chosen_settings) else "portrait"} if composed else chosen_settings
+    return {"id": chosen_candidate["id"], "ticket": chosen_candidate["ticket"], "name": chosen_candidate["original_name"],
+            "mime_type": "application/pdf" if composed else chosen_candidate["mime_type"], "page_count": output_pages,
+            "settings": agent_settings, "printer": chosen_printer["name"], "routing_reason": chosen_reason,
+            "download_path": f"/api/agent/jobs/{chosen_candidate['id']}/document"}
 
 
 @atomic_operation

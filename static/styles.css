@@ -1231,17 +1231,24 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
 .skeleton-grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.5fr); gap: 18px; }
 .skeleton-card { display: grid; align-content: center; gap: 14px; min-height: 146px; padding: 24px;
   border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--surface); }
-.skeleton-card > span { display: block; height: 12px; border-radius: 6px; background: var(--surface-soft); }
+.skeleton-card > span { display: block; height: 12px; border-radius: 6px; background: linear-gradient(90deg, var(--surface-soft) 25%, #e8eff9 50%, var(--surface-soft) 75%); background-size: 200% 100%; }
 .skeleton-card > span:first-child { width: 30%; height: 18px; }
 .skeleton-card > span:nth-child(2) { width: 78%; }
 .skeleton-card > span:nth-child(3) { width: 54%; }
+.preview-stage { min-height: 340px; }
+.session-panel { padding: 14px 16px; margin-bottom: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); display: grid; gap: 10px; }
+.session-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.session-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px 14px; padding-top: 8px; border-top: 1px solid var(--line); }
+.session-list li:first-child { border-top: 0; padding-top: 0; }
 .side-nav button { position: relative; }
 .side-nav button::before { content: ""; position: absolute; inset: 10px auto 10px 0; width: 3px; border-radius: 0 3px 3px 0;
   background: #b5d6ff; opacity: 0; transform: scaleY(.55); transition: transform 200ms var(--ease-out), opacity 150ms var(--ease-out); }
 .side-nav button.active::before { opacity: 1; transform: scaleY(1); }
+@keyframes skeleton-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @keyframes card-reveal { from { opacity: 0; transform: translateY(9px) scale(.995); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @keyframes metric-reveal { from { opacity: .2; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @media(prefers-reduced-motion:no-preference) {
+  .skeleton-card > span { animation: skeleton-shimmer 1.6s ease-in-out infinite; }
   .workspace-enter { animation: none; }
   .workspace-enter > :not(.counter-board), .workspace-enter > .counter-board > * {
     animation: card-reveal 300ms var(--ease-out) both;
@@ -1258,7 +1265,7 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
 }
 @media(max-width:760px) { .skeleton-grid { grid-template-columns: 1fr; } .skeleton-card { min-height: 105px; } }
 @media(prefers-reduced-motion:reduce) {
-  .workspace-enter *, .workspace-loading, .side-nav button::before { animation: none !important; transition: none !important; }
+  .skeleton-card > span, .workspace-enter *, .workspace-loading, .side-nav button::before { animation: none !important; transition: none !important; }
 }
 
 /* Optional physical finishing, per document and per copy. */
@@ -1387,3 +1394,53 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
   .printing-poster .poster ol { font-size: 20pt; }
   .printing-poster .poster-link { font-size: 14pt; }
 }
+
+/* Printer routing & multi-printer automation studio */
+.routing-preview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-top: 14px; }
+.routing-chip { display: grid; gap: 3px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); min-width: 0; }
+.routing-chip.ready { border-color: #b7d7c3; background: var(--success-soft); }
+.routing-chip.missing { border-color: #ead3a4; background: var(--warning-soft); }
+.routing-chip-label { font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.routing-chip strong { font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
+.routing-chip small { font-size: 12px; color: var(--ink-soft); line-height: 1.35; }
+.automation-mode-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 10px 0 4px; }
+.workflow-bar { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
+.mode-card, .role-option { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); cursor: pointer; min-width: 0; }
+.mode-card:hover, .role-option:hover { background: var(--surface-soft); }
+.mode-card.selected, .role-option.selected { border-color: var(--accent); background: var(--accent-soft); }
+.mode-card input, .role-option input { margin-top: 3px; flex: none; accent-color: var(--accent); }
+.mode-card strong, .role-option strong { display: block; font-size: 14px; color: var(--ink); }
+.mode-card small, .role-option small { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); line-height: 1.4; }
+.role-radio-grid { display: grid; gap: 8px; }
+.printer-summary-banner { padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+.printer-summary-banner .admin-panel-head { margin-bottom: 0; }
+.printer-summary-banner h3 { margin: 0 0 4px; font-size: 16px; color: var(--ink); }
+.printer-cards-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; margin-top: 14px; }
+.printer-config-card { display: grid; gap: 10px; padding: 15px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); min-width: 0; }
+.printer-config-card.is-paused { background: var(--surface-soft); opacity: .92; }
+.printer-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.printer-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.printer-title-row strong { font-size: 15px; color: var(--ink); overflow-wrap: anywhere; }
+.printer-card-badges { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.printer-tag { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 700; letter-spacing: .02em; }
+.printer-tag.role-bw { background: #e8eef5; color: #173550; }
+.printer-tag.role-color { background: #fcead9; color: #7a3e07; }
+.printer-tag.role-both { background: #deeee2; color: #1f5437; }
+.printer-tag.default-tag { background: #173550; color: #fff; }
+.printer-capabilities { color: var(--ink-soft); }
+.discovered-driver-list { display: grid; gap: 8px; margin-top: 12px; }
+.discovered-driver-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border: 1px dashed var(--line-strong); border-radius: 12px; background: var(--surface-soft); }
+.discovered-driver-row strong { display: block; font-size: 14px; color: var(--ink); }
+.paper-check-row { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.agent-install-fold summary { min-height: 40px; cursor: pointer; font-weight: 600; color: var(--accent-hover); font-size: 14px; }
+.inline-printer-pick { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 13px; color: var(--ink-soft); flex-wrap: wrap; }
+.inline-printer-pick select, .job-printer-select { min-height: 38px; max-width: 100%; padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; }
+.printer-route-note { color: var(--accent-hover); font-weight: 600; }
+.printer-route-note.warning { color: var(--warning); }
+.floor-printer-summary { display: block; margin: 4px 0 2px; color: var(--ink-soft); font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .printer-cards-grid, .routing-preview-grid, .automation-mode-grid { grid-template-columns: 1fr; }
+  .printer-card-top { flex-direction: column; }
+  .printer-card-badges { justify-content: flex-start; }
+}
+

@@ -73,12 +73,16 @@ def sign_up(conn, details: dict, verifier: str) -> tuple[str, str]:
 @atomic_operation
 def approve_shop(conn, shop_id: str, actor_id: str) -> bool:
     """Open the shop to customers. Its free month starts now, not while it waited."""
+    from .cache import invalidate_platform, invalidate_shop
+    row = conn.execute("SELECT slug FROM shops WHERE id = ?", (shop_id,)).fetchone()
     if not conn.execute("UPDATE shops SET approved_at = ? WHERE id = ? AND approved_at IS NULL AND status = 'active'",
                         (now_iso(), shop_id)).rowcount:
         return False
     start_trial(conn, shop_id)
     log_action(conn, shop_id, actor_id, "platform.shop_approved", "shop", shop_id)
     notify(conn, shop_id, "owner", "Your shop is approved", "Customers can order now. Put your QR poster on the counter.")
+    invalidate_shop(shop_id, row["slug"] if row else None)
+    invalidate_platform()
     return True
 
 

@@ -440,10 +440,16 @@ window.PlatformConsole = (() => {
     const name = Object.keys(button.dataset).find(key => ACTIONS[key]);
     if (name) ACTIONS[name](button.dataset[name], button);
   });
+  let searchTimer = null;
   document.addEventListener("input", event => {
     if (!event.target.matches?.("[data-search]")) return;
-    ui.query = event.target.value.trim();
-    document.querySelector("[data-shop-rows]").innerHTML = shopRows();
+    const value = event.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      ui.query = value;
+      const target = document.querySelector("[data-shop-rows]");
+      if (target) target.innerHTML = shopRows();
+    }, 200);
   });
   addEventListener("resize", moveIndicator);
 

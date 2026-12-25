@@ -137,7 +137,7 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT password_hash FROM users WHERE id=?", (self.owner,)).fetchone()[0], legacy)
             self.login()
             upgraded = conn.execute("SELECT password_hash FROM users WHERE id=?", (self.owner,)).fetchone()[0]
-            self.assertTrue(upgraded.startswith("scrypt$32768$8$3$"))
+            self.assertTrue(upgraded.startswith("$argon2id$"))
             self.assertNotEqual(upgraded, legacy)
         finally:
             conn.close()
