@@ -209,6 +209,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         health = path == "/api/health" and self.command in ("GET", "HEAD")
         if config.is_public() and not health:
             if host_origin != config.origin_tuple(config.PUBLIC_BASE_URL):
+                if config.VERCEL and self.command in ("GET", "HEAD") and path in ASSETS:
+                    # Vercel gives every deployment its own address. Send its visitors to the real
+                    # site. The target host is always ours, never taken from the request.
+                    raise RequestRejected(307, "moved", "Blue Quire is at its public address.",
+                                          {"Location": config.PUBLIC_BASE_URL + self.path})
                 raise RequestRejected(421, "invalid_host", "Use the configured public Blue Quire address.")
         return path
 
@@ -238,7 +243,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 response = self._dispatch("GET" if method == "HEAD" else method, length)
         except RequestRejected as error:
             self.close_connection = True
-            response = json_response(error.status, {"error": {"code": error.code, "message": error.message}})
+            response = json_response(error.status, {"error": {"code": error.code, "message": error.message}}, error.headers)
         except OSError:
             self.close_connection = True
             response = json_response(503, {"error": {"code": "service_unavailable", "message": "The service is temporarily unavailable."}})
@@ -324,9 +329,9 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 
 class RequestRejected(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, headers=None):
         super().__init__(code)
-        self.status, self.code, self.message = status, code, message
+        self.status, self.code, self.message, self.headers = status, code, message, headers
 
 
 def main() -> None:
