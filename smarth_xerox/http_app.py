@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -29,6 +30,7 @@ from .cache import CACHE, invalidate_platform, invalidate_shop
 from .db import atomic, connect, db_cache_stamp, migrate, now_iso, pool_stats
 from .documents import add_document, document_path
 from .jobs import enqueue, queue_depth
+from .layout import LayoutBusy
 from .observability import METRICS, SpanKind, emit_alert, extract_context, request_context, trace_span
 from .orders import (cancel_by_customer, create_draft, create_order, draft_documents, find_draft,
                      finalize_page_count_review, quote_draft, update_document_settings, tracking_order)
@@ -137,11 +139,35 @@ def multipart_files(content_type: str, body: bytes) -> list[tuple[str, bytes]]:
     return files
 
 
+class RecentPreviews:
+    """The last few preview pictures, so paging back or reopening one is instant."""
+
+    def __init__(self, max_bytes: int = 24 * 1024 ** 2):
+        self.max_bytes, self.size, self.lock = max_bytes, 0, threading.Lock()
+        self.items: OrderedDict[tuple, tuple[bytes, int]] = OrderedDict()
+
+    def get(self, key):
+        with self.lock:
+            if key in self.items:
+                self.items.move_to_end(key)
+            return self.items.get(key)
+
+    def keep(self, key, value):
+        with self.lock:
+            if key not in self.items:
+                self.items[key] = value
+                self.size += len(value[0])
+            while self.size > self.max_bytes:
+                self.size -= len(self.items.popitem(last=False)[1][0])
+        return value
+
+
 class Application:
     def __init__(self):
         migrate()
         self.rate_limiter = RedisRateLimiter(SharedRateLimiter(connect) if config.DATABASE_URL else RateLimiter())
-        # Password hashing (Argon2id/scrypt) is memory/CPU intensive; cap parallel sign-ins.
+        self.previews = RecentPreviews()
+        # Password hashing is intentionally memory/CPU intensive. Cap parallel sign-ins.
         self.auth_slots = threading.BoundedSemaphore(4)
         self.is_draining = False
 
@@ -182,6 +208,8 @@ class Application:
             if error.status in (401, 403):
                 SECURITY_LOGGER.warning("Access rejected (%s)", error.code, extra={"event": error.code, "severity": "warning"})
             response = json_response(error.status, {"error": {"code": error.code, "message": error.message}}, error.headers)
+        except LayoutBusy as error:
+            response = json_response(503, {"error": {"code": "layout_busy", "message": str(error)}}, {"Retry-After": "3"})
         except (ValueError, KeyError) as error:
             response = json_response(422, {"error": {"code": "invalid_request", "message": str(error)}})
         except sqlite3.IntegrityError:
@@ -525,7 +553,7 @@ class Application:
         )
         cached = CACHE.get_json(cache_key)
         if cached is not None:
-            return json_response(200, cached)
+            return json_response(200, cached, {"Cache-Control": "public, max-age=0, s-maxage=5"})
         row = conn.execute("SELECT * FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
         if not row:
             raise HttpError(404, "shop_not_found", "Shop not found.")
@@ -550,7 +578,8 @@ class Application:
             "online_payment_available": config.online_checkout_allowed(shop["slug"]),
         }}
         CACHE.set_json(cache_key, payload, ttl_seconds=30)
-        return json_response(200, payload)
+        # A CDN may answer for a few seconds, so a rush on one shop does not reach the database.
+        return json_response(200, payload, {"Cache-Control": "public, max-age=0, s-maxage=5"})
 
     @staticmethod
     def _pricing_ready(settings: dict) -> bool:
@@ -628,7 +657,7 @@ class Application:
         return json_response(201, {"documents": created})
 
     def _preview_document(self, conn, slug, document_id, headers, query):
-        from .layout import png_to_webp, render_document
+        from . import layout
         shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
         draft = find_draft(conn, shop["id"], headers.get("X-Order-Draft", "")) if shop else None
         if not draft:
@@ -646,13 +675,22 @@ class Application:
             path = document_path(shop["id"], doc["storage_name"])
         except (OSError, ValueError):
             raise HttpError(410, "document_unavailable", "This private document is no longer available.")
-        content, count = render_document(path, json.loads(doc["settings_json"]), doc["page_count"], int(page_arg))
+        settings = json.loads(doc["settings_json"])
+        # Copies, sides and finishing do not change the picture. A replaced file gets a new storage name.
+        picture_key_json = json.dumps(
+            {key: value for key, value in settings.items() if key not in ("copies", "sides", "add_ons")},
+            sort_keys=True,
+        )
+        picture = (doc["storage_name"], doc["page_count"], int(page_arg), picture_key_json)
+        content, count = self.previews.get(picture) or self.previews.keep(
+            picture, layout.render_document(path, settings, doc["page_count"], int(page_arg)),
+        )
         accept = headers.get("Accept", "").lower()
         if "image/webp" in accept:
-            webp_key = f"preview_webp:v1:{shop['id']}:{doc['id']}:{digest(doc['settings_json'])[:16]}:p{page_arg}"
+            webp_key = f"preview_webp:v2:{shop['id']}:{doc['storage_name']}:{digest(picture_key_json)[:16]}:p{page_arg}"
             webp = CACHE.get_bytes(webp_key)
             if webp is None:
-                webp = png_to_webp(content)
+                webp = layout.png_to_webp(content)
                 CACHE.set_bytes(webp_key, webp, ttl_seconds=600)
             return Response(200, webp, "image/webp", {
                 "Cache-Control": "private, no-store", "Cross-Origin-Resource-Policy": "same-origin",
@@ -1185,6 +1223,14 @@ class Application:
         })
 
     @staticmethod
+    def _page(query: dict, default: int, most: int = 250) -> tuple[int, int]:
+        try:
+            return (max(1, min(most, int(query.get("limit", [default])[0]))),
+                    max(0, min(2**63 - 1, int(query.get("offset", [0])[0]))))
+        except ValueError as exc:
+            raise HttpError(400, "invalid_pagination", "Page size and offset must be whole numbers.") from exc
+
+    @staticmethod
     def _order_list(conn, shop_id: str, query: dict) -> dict:
         clauses, values = ["o.shop_id = ?"], [shop_id]
         status_val = query.get("status", [""])[0]
@@ -1214,11 +1260,7 @@ class Application:
                            "(SELECT 1 FROM documents d WHERE d.order_id = o.id AND d.shop_id = o.shop_id "
                            "AND d.original_name LIKE ? ESCAPE '!'))")
             values.extend([pattern] * 4)
-        try:
-            limit = max(1, min(100, int(query.get("limit", ["30"])[0])))
-            offset = max(0, min(2**63 - 1, int(query.get("offset", ["0"])[0])))
-        except ValueError as exc:
-            raise HttpError(400, "invalid_pagination", "Page size and offset must be whole numbers.") from exc
+        limit, offset = Application._page(query, 30, 100)
         base_where = " AND ".join(clauses)
         total = conn.execute(f"SELECT count(*) FROM orders o WHERE {base_where}", values).fetchone()[0]
         cursor = _decode_cursor(query.get("cursor", [""])[0], expected_len=2)
@@ -1348,21 +1390,29 @@ class Application:
             raise HttpError(404, "not_found", "This dashboard route was not found.")
         if segments == ["payments"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "reports.view")
-            try:
-                limit = max(1, min(250, int(query.get("limit", ["250"])[0])))
-            except ValueError as exc:
-                raise HttpError(400, "invalid_pagination", "Page size must be a whole number.") from exc
+            limit, offset = self._page(query, 250)
+            total = conn.execute("SELECT count(*) FROM payments WHERE shop_id = ?", (shop["id"],)).fetchone()[0]
             cursor = _decode_cursor(query.get("cursor", [""])[0], expected_len=2)
             clauses, params = ["p.shop_id = ?"], [shop["id"]]
             if cursor is not None:
                 clauses.append("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))")
                 params.extend([cursor[0], cursor[0], cursor[1]])
-            rows = conn.execute(
-                "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.method, p.customer_reference, p.provider_order_id, "
-                "p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
-                "FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
-                f"WHERE {' AND '.join(clauses)} ORDER BY p.created_at DESC, p.id DESC LIMIT ?", (*params, limit + 1),
-            ).fetchall()
+                offset = 0
+                sql = (
+                    "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.method, p.customer_reference, p.provider_order_id, "
+                    "p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
+                    "FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
+                    f"WHERE {' AND '.join(clauses)} ORDER BY p.created_at DESC, p.id DESC LIMIT ?"
+                )
+                rows = conn.execute(sql, (*params, limit + 1)).fetchall()
+            else:
+                sql = (
+                    "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.method, p.customer_reference, p.provider_order_id, "
+                    "p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
+                    "FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
+                    "WHERE p.shop_id = ? ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?"
+                )
+                rows = conn.execute(sql, (shop["id"], limit + 1, offset)).fetchall()
             has_more = len(rows) > limit
             payments = [dict(row) for row in rows[:limit]]
             next_cursor = _encode_cursor(payments[-1]["created_at"], payments[-1]["id"]) if has_more and payments else None
@@ -1373,6 +1423,7 @@ class Application:
                 "ORDER BY r.created_at DESC LIMIT 250", (shop["id"],))]
             totals = self._payment_totals(conn, shop["id"])
             return json_response(200, {"payments": payments, "refunds": refunds, "totals": totals,
+                                       "total": total, "limit": limit, "offset": offset,
                                        "next_cursor": next_cursor, "has_more": has_more})
         if len(segments) == 3 and segments[0] == "orders" and segments[2] == "refunds" and method == "POST":
             user, shop, _ = self._admin_context(conn, headers, "payments.manage")
@@ -2112,20 +2163,22 @@ class Application:
             "SELECT status, count(*) AS count FROM orders WHERE shop_id = ? GROUP BY status", (shop["id"],))}
         financials = Application._payment_totals(conn, shop["id"], local_now.date())
         pending = financials["pending_paise"]
-        completed = conn.execute("SELECT j.status, d.page_count, d.settings_json FROM print_jobs j JOIN documents d "
-                                 "ON d.id = j.document_id AND d.shop_id = j.shop_id WHERE j.shop_id = ? AND j.status = 'completed'",
-                                 (shop["id"],)).fetchall()
+        # Most jobs share a few layouts, so the database counts each kind once.
+        completed = conn.execute("SELECT count(*) AS jobs, d.page_count, d.settings_json FROM print_jobs j JOIN documents d "
+                                 "ON d.id = j.document_id AND d.shop_id = j.shop_id WHERE j.shop_id = ? AND j.status = 'completed' "
+                                 "GROUP BY d.page_count, d.settings_json", (shop["id"],)).fetchall()
         printed = {"pages": 0, "bw_pages": 0, "color_pages": 0, "printed_sides": 0, "physical_sheets": 0}
         from .pricing import selected_page_count
         from .layout import side_count
         for row in completed:
             settings_doc = json.loads(row["settings_json"])
             selected = selected_page_count(settings_doc.get("page_selection", "all"), row["page_count"])
-            pages = (selected or 0) * settings_doc.get("copies", 1)
+            copies = settings_doc.get("copies", 1) * row["jobs"]
+            pages = (selected or 0) * copies
             sides = side_count(selected or 0, settings_doc)
             sheets = (sides + 1) // 2 if settings_doc.get("sides") == "double" else sides
-            printed["printed_sides"] += sides * settings_doc.get("copies", 1)
-            printed["physical_sheets"] += sheets * settings_doc.get("copies", 1)
+            printed["printed_sides"] += sides * copies
+            printed["physical_sheets"] += sheets * copies
             printed["pages"] += pages
             printed["color_pages" if settings_doc.get("color") == "color" else "bw_pages"] += pages
         agents = conn.execute("SELECT count(*) FROM print_agents WHERE shop_id = ? AND revoked_at IS NULL AND status = 'online' AND last_heartbeat_at >= ?",

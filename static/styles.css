@@ -1444,3 +1444,10 @@ body:has(.admin-sidebar) .site-footer { width: calc(100% - 248px); margin-left: 
   .printer-card-badges { justify-content: flex-start; }
 }
 
+/* First paint: the page's own shape, so nothing jumps when the real content arrives. */
+picture { display: contents; }
+picture source { display: none; }  /* Otherwise it counts as an item and shifts the logo. */
+.page-skeleton .customer-wrap { display: grid; gap: 18px; align-content: start; min-height: 88vh; }
+.skeleton-top { display: flex; align-items: center; justify-content: space-between; min-height: 72px; }
+.skeleton-top img { border-radius: 13px; }
+.skeleton-hero { min-height: 190px; }

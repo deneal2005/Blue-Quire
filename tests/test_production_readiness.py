@@ -127,7 +127,7 @@ class ResilienceCacheAndObservabilityTests(unittest.TestCase):
             pass
 
     def test_migration_009_postgres_translation(self):
-        sql_text = (Path(__file__).resolve().parents[1] / "migrations" / "009_performance_and_jobs.sql").read_text(encoding="utf-8")
+        sql_text = (Path(__file__).resolve().parents[1] / "migrations" / "010_performance_and_jobs.sql").read_text(encoding="utf-8")
         statements = [s.strip() for s in sql_text.split(";") if s.strip()]
         translated = [postgres.translate_schema(stmt) for stmt in statements]
         self.assertTrue(all(translated))
@@ -222,7 +222,8 @@ class ProductionHttpAndJobsTests(unittest.TestCase):
         self.assertEqual(raw304, b"")
 
         # Gzip fallback + ?v= immutable caching
-        st_gz, hdrs_gz, raw_gz = self.call("GET", "/static/app.js?v=20261225", headers={"Accept-Encoding": "gzip"})
+        version = hdrs["ETag"].strip('"')
+        st_gz, hdrs_gz, raw_gz = self.call("GET", f"/static/app.js?v={version}", headers={"Accept-Encoding": "gzip"})
         self.assertEqual(st_gz, 200)
         self.assertEqual(hdrs_gz.get("Content-Encoding"), "gzip")
         self.assertEqual(gzip.decompress(raw_gz), plain)

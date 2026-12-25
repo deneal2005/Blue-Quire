@@ -65,6 +65,9 @@ class JsonFormatter(logging.Formatter):
         for key, value in ctx.items():
             if value:
                 payload[key] = value
+        fields = getattr(record, "fields", None)
+        if isinstance(fields, dict):
+            payload.update(fields)
         for key in _EXTRA_LOG_FIELDS:
             value = getattr(record, key, None)
             if value is not None:

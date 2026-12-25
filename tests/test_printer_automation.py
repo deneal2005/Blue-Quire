@@ -506,7 +506,7 @@ class PrinterHttpAndMigrationTests(unittest.TestCase):
         self.assertTrue(deleted["deleted"])
 
     def test_migration_010_translates_cleanly_for_postgres(self):
-        mig_path = Path(__file__).resolve().parent.parent / "migrations" / "010_printer_profiles.sql"
+        mig_path = Path(__file__).resolve().parent.parent / "migrations" / "011_printer_profiles.sql"
         statements = [stmt.strip() for stmt in mig_path.read_text(encoding="utf-8").split(";") if stmt.strip()]
         translated = "\n".join(filter(None, (postgres.translate_schema(stmt) for stmt in statements)))
         self.assertIn("target_printer TEXT", translated)

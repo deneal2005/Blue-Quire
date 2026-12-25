@@ -110,16 +110,18 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
         # A single page (a photo or an ID card) fills every place on the sheet.
         if len(indices) == 1:
             indices = indices * n
-        writer = PdfWriter()
+        writer, turned = PdfWriter(), PdfWriter()
         for offset in range(0, len(indices), n):
             sheet = writer.add_blank_page(w, h)
             for slot, index in enumerate(indices[offset:offset + n]):
                 page = reader.pages[index]
-                page.transfer_rotation_to_content()
                 # The print artifact must not carry document-level actions or
                 # interactive annotations (links, forms, launches, embedded files).
                 page.pop('/Annots', None)
                 page.pop('/AA', None)
+                if page.rotation:  # Only a page inside a writer can have its content turned.
+                    page = turned.add_page(page)
+                    page.transfer_rotation_to_content()
                 box = page.cropbox
                 if not all(math.isfinite(float(v)) and 0 < float(v) <= 200000 for v in (box.width, box.height)):
                     raise ValueError('Invalid PDF page dimensions.')
@@ -134,7 +136,7 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
         output = io.BytesIO()
         writer.write(output)
         pdf = output.getvalue()
-        if settings.get('color', 'bw') == 'bw':
+        if settings.get('color', 'bw') == 'bw' and preview_side is None:  # A preview is drawn in gray instead.
             with tempfile.TemporaryDirectory(prefix='copera-gray-') as tmp:
                 source, target = Path(tmp) / 'in.pdf', Path(tmp) / 'out.pdf'
                 source.write_bytes(pdf)
@@ -147,13 +149,13 @@ def imposed_pdf(path, settings, preview_side=None, expected_pages=None):
         raise ValueError('Unable to prepare this document. Export a new PDF and upload it again.') from error
 
 
-def preview_png(pdf, page):
+def preview_png(pdf, page, gray=False):
     with tempfile.TemporaryDirectory(prefix='copera-preview-') as tmp:
         source = Path(tmp) / 'layout.pdf'
         source.write_bytes(pdf)
         target = Path(tmp) / 'page'
         try:
-            subprocess.run(['pdftoppm', '-f', str(page), '-l', str(page), '-singlefile', '-scale-to', '1400', '-png', str(source), str(target)], check=True, capture_output=True, timeout=45)
+            subprocess.run(['pdftoppm', '-f', str(page), '-l', str(page), '-singlefile', '-scale-to', '1400', '-png', *(['-gray'] if gray else []), str(source), str(target)], check=True, capture_output=True, timeout=45)
             return target.with_suffix('.png').read_bytes()
         except Exception as error:
             raise ValueError('Preview could not be rendered. Please retry.') from error
@@ -211,8 +213,14 @@ def _render_cache_key(path, settings, expected_pages, preview_side) -> str | Non
 
 # Each request runs in a fresh bounded process, sharing no application secrets
 # in its environment. This is resource isolation, not a complete malware sandbox.
-_SLOTS = threading.BoundedSemaphore(1)
+# Read here, not through config, which would load .env into the isolated process.
+_SLOTS = threading.BoundedSemaphore(int(os.environ.get("SMX_LAYOUT_WORKERS") or 2))
+_WAIT_SECONDS = 8
 _MAX_OUTPUT = 50 * 1024 * 1024
+
+
+class LayoutBusy(ValueError):
+    """Every layout worker is in use. Asking again shortly is safe."""
 
 
 def render_document(path, settings, expected_pages, preview_side=None):
@@ -231,8 +239,8 @@ def render_document(path, settings, expected_pages, preview_side=None):
         if cached is not None and len(cached) >= 8:
             count = struct.unpack(">Q", cached[:8])[0]
             return cached[8:], count
-    if not _SLOTS.acquire(blocking=False):
-        raise ValueError('Print layout preparation is busy. Try again shortly.')
+    if not _SLOTS.acquire(timeout=_WAIT_SECONDS):
+        raise LayoutBusy('Print layout preparation is busy. Try again shortly.')
     try:
         from .documents import on_disk
         with on_disk(path) as path, tempfile.TemporaryDirectory(prefix='copera-layout-') as tmp:
@@ -275,6 +283,6 @@ if __name__ == '__main__':
         shown = payload['settings']
         n = shown.get('pages_per_sheet', 1)
         selected = len(page_numbers(shown.get('page_selection', 'all'), payload['expected_pages']))
-        pdf = mark_empty_places(preview_png(pdf, 1), shown, n if selected == 1 else min(n, selected - (payload['preview_side'] - 1) * n))
+        pdf = mark_empty_places(preview_png(pdf, 1, shown.get('color', 'bw') == 'bw'), shown, n if selected == 1 else min(n, selected - (payload['preview_side'] - 1) * n))
     (root / 'result').write_bytes(pdf)
     (root / 'count').write_text(str(count))

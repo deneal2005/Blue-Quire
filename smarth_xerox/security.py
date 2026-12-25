@@ -9,34 +9,22 @@ import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
-from argon2 import PasswordHasher, Type as Argon2Type
-from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import Argon2Error, InvalidHashError
 
 from . import config
 from .db import now_iso
 
 SESSION_TTL_HOURS = 12
-ARGON2_TIME_COST = 3
-ARGON2_MEMORY_COST = 65536  # 64 MiB
-ARGON2_PARALLELISM = 4
-ARGON2_HASH_LEN = 32
-ARGON2_SALT_LEN = 16
-_ARGON2 = PasswordHasher(
-    time_cost=ARGON2_TIME_COST,
-    memory_cost=ARGON2_MEMORY_COST,
-    parallelism=ARGON2_PARALLELISM,
-    hash_len=ARGON2_HASH_LEN,
-    salt_len=ARGON2_SALT_LEN,
-    type=Argon2Type.ID,
-)
-
-SCRYPT_N, SCRYPT_R, SCRYPT_P = 1 << 15, 8, 3
-SCRYPT_MAXMEM = 64 * 1024 * 1024
-_LEGACY_SCRYPT_PARAMS = (1 << 14, 8, 1)
-_CURRENT_SCRYPT_PARAMS = (SCRYPT_N, SCRYPT_R, SCRYPT_P)
-# A dummy verifier performs comparable Argon2id work for nonexistent/disabled accounts.
+# Argon2id at OWASP's recommended strength: 46 MiB of memory and two passes.
+_HASHER = PasswordHasher(time_cost=2, memory_cost=46 * 1024, parallelism=1, hash_len=32, salt_len=16, type=Type.ID)
+_ARGON2_PREFIX = "$argon2id$v=19$m=47104,t=2,p=1$"
+# Passwords saved before Argon2id. They still work, and are replaced at the next sign-in.
+_OLD_SCRYPT_PARAMS = ((1 << 14, 8, 1), (1 << 15, 8, 3))
+_SCRYPT_MAXMEM = 64 * 1024 * 1024
+# A dummy verifier performs comparable KDF work for nonexistent/disabled accounts.
 # It is never accepted for authentication.
-DUMMY_PASSWORD_HASH = _ARGON2.hash("dummy-timing-constant-never-accepted-verifier")
+DUMMY_PASSWORD_HASH = _ARGON2_PREFIX + "A" * 22 + "$" + "A" * 43
 
 
 def random_token(bytes_count: int = 32) -> str:
@@ -51,46 +39,32 @@ def password_hash(password: str) -> str:
     if not isinstance(password, str) or not 12 <= len(password) <= 256:
         raise ValueError("Password must contain 12 to 256 characters.")
     try:
-        password.encode("utf-8")
-        return _ARGON2.hash(password)
+        return _HASHER.hash(password)
     except UnicodeError as exc:
         raise ValueError("Password contains invalid Unicode.") from exc
 
 
 def verify_password(password: str, encoded: str) -> bool:
-    if not isinstance(password, str) or not isinstance(encoded, str) or not 12 <= len(password) <= 256:
+    if not isinstance(password, str) or not 12 <= len(password) <= 256 or not isinstance(encoded, str):
         return False
     try:
-        password.encode("utf-8")
-        if encoded.startswith("$argon2id$"):
-            return bool(_ARGON2.verify(encoded, password))
-        algorithm, n, r, p, salt_hex, expected_hex = encoded.split("$")
         # Never run database/corruption-supplied KDF costs or output lengths.
+        if encoded.startswith("$"):
+            return encoded.startswith(_ARGON2_PREFIX) and len(encoded) == len(DUMMY_PASSWORD_HASH) and _HASHER.verify(encoded, password)
+        algorithm, n, r, p, salt_hex, expected_hex = encoded.split("$")
         params = (int(n), int(r), int(p))
-        if (algorithm != "scrypt" or params not in (_CURRENT_SCRYPT_PARAMS, _LEGACY_SCRYPT_PARAMS)
-                or len(salt_hex) != 32 or len(expected_hex) != 128):
+        if algorithm != "scrypt" or params not in _OLD_SCRYPT_PARAMS or len(salt_hex) != 32 or len(expected_hex) != 128:
             return False
-        actual = hashlib.scrypt(
-            password.encode("utf-8"), salt=bytes.fromhex(salt_hex),
-            n=params[0], r=params[1], p=params[2], dklen=64, maxmem=SCRYPT_MAXMEM,
-        )
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt_hex),
+                                n=params[0], r=params[1], p=params[2], dklen=64, maxmem=_SCRYPT_MAXMEM)
         return hmac.compare_digest(actual, bytes.fromhex(expected_hex))
-    except (VerifyMismatchError, VerificationError, InvalidHashError, ValueError, TypeError, AttributeError, MemoryError, UnicodeError):
+    except (Argon2Error, InvalidHashError, ValueError, TypeError, MemoryError):
         return False
 
 
 def needs_password_upgrade(encoded: str) -> bool:
-    """Only verified legacy scrypt or outdated Argon2id hashes are upgraded on login."""
-    if not isinstance(encoded, str):
-        return False
-    if encoded.startswith("scrypt$"):
-        return True
-    if encoded.startswith("$argon2id$"):
-        try:
-            return bool(_ARGON2.check_needs_rehash(encoded))
-        except Exception:
-            return False
-    return False
+    """Only verified older hashes are upgraded after a successful password check."""
+    return isinstance(encoded, str) and encoded.startswith("scrypt$")
 
 
 def safe_equal(left: str, right: str) -> bool:

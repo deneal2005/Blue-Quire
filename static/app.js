@@ -19,15 +19,10 @@ const state = {
   ownerOrders: [],
   ownerFilters: { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 },
   orderFiltersExpanded: false,
-  orderSearchTimer: null,
-  ordersAbort: null,
-  queueInventory: null,
   queueFilter: "work",
   selectedOrder: null,
   settings: null,
   agents: [],
-  printerData: null,
-  orderPrinterOverrides: {},
   settingsTab: "profile",
   settingError: "",
   notifications: [],
@@ -96,6 +91,11 @@ function toast(message, kind = "") {
   }, kind === "error" ? 6500 : 4200);
 }
 
+async function copyText(text, message) {
+  try { await navigator.clipboard.writeText(text); toast(message, "success"); }
+  catch { toast("Could not copy. Select the text and copy it.", "error"); }
+}
+
 async function api(path, options = {}) {
   const method = options.method || "GET";
   const headers = new Headers(options.headers || {});
@@ -106,9 +106,9 @@ async function api(path, options = {}) {
     headers.set("X-CSRF-Token", state.csrf);
   }
   const response = await fetch(path, {
-    method, headers, credentials: "same-origin", signal: options.signal,
+    method, headers, credentials: "same-origin",
     body: options.body === undefined ? undefined : options.body instanceof FormData ? options.body : JSON.stringify(options.body),
-    cache: "no-store",
+    cache: "no-store", signal: options.signal,
   });
   const isJson = response.headers.get("content-type")?.includes("application/json");
   const result = isJson ? await response.json() : await response.text();
@@ -119,28 +119,6 @@ async function api(path, options = {}) {
     throw error;
   }
   return result;
-}
-
-const _loadedScripts = new Map();
-function ensureScript(src) {
-  if (_loadedScripts.has(src)) return _loadedScripts.get(src);
-  if (typeof document === "undefined" || !document.createElement || !document.head) return Promise.resolve();
-  const existing = document.querySelector(`script[src="${src}"]`);
-  if (existing) {
-    const done = Promise.resolve();
-    _loadedScripts.set(src, done);
-    return done;
-  }
-  const pending = new Promise((resolve, reject) => {
-    const tag = document.createElement("script");
-    tag.src = src;
-    tag.defer = true;
-    tag.onload = () => { tag.dataset.loaded = "1"; resolve(); };
-    tag.onerror = () => { _loadedScripts.delete(src); reject(new Error(`Unable to load ${src}`)); };
-    document.head.append(tag);
-  });
-  _loadedScripts.set(src, pending);
-  return pending;
 }
 
 const paths = {
@@ -174,7 +152,7 @@ function icon(name) {
 }
 
 function brandMark() {
-  return '<picture><source srcset="/static/brand-192.webp" type="image/webp"><img class="wordmark-mark" src="/static/brand-192.png" alt="" width="36" height="36" decoding="async"></picture>';
+  return '<picture><source srcset="/static/brand-mark.webp" type="image/webp"><img class="wordmark-mark" src="/static/brand-192.png" alt="" width="48" height="48"></picture>';
 }
 
 function printerArt() {
@@ -676,16 +654,14 @@ async function saveDocumentSetting(id, key, value) {
   if (state.customerBusy || state.uploadXhr || state.restoreError) return;
   const doc = state.documents.find((entry) => entry.id === id);
   if (!doc) return;
-  const focusId = document.activeElement?.id;
-  const prevSettings = structuredClone(doc.settings);
-  const prevQuote = state.quote ? structuredClone(state.quote) : null;
+  const focusId = document.activeElement.id;
   const settings = { ...doc.settings, [key]: value };
   let saved = false;
-  doc.settings = settings;
+  const main = document.querySelector(".customer-main");
   state.customerBusy = true;
-  renderCustomerOrder();
-  document.getElementById(focusId)?.focus({ preventScroll: true });
-  document.querySelectorAll("[data-go-checkout]").forEach((button) => { button.disabled = true; button.textContent = "Updating price…"; button.classList.add("action-pending"); });
+  main.inert = true;
+  main.setAttribute("aria-busy", "true");
+  document.querySelectorAll("[data-go-checkout]").forEach(button => { button.disabled = true; button.textContent = "Updating price…"; button.classList.add("action-pending"); });
   try {
     const result = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/settings`, {
       method: "PATCH", headers: { "X-Order-Draft": state.draftToken }, body: { settings },
@@ -695,8 +671,6 @@ async function saveDocumentSetting(id, key, value) {
     state.quoteError = "";
     saved = true;
   } catch (error) {
-    doc.settings = prevSettings;
-    state.quote = prevQuote;
     state.quoteError = error.message;
     if (!error.status || error.status >= 500) { state.quote = null; await restoreDraft(); }
     toast(error.message, "error");
@@ -814,12 +788,11 @@ async function openUploadedPreview(id) {
     setBusy(true);
     try {
       const response = await fetch(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/documents/${encodeURIComponent(id)}/preview?page=${page}`, {
-        headers: {"X-Order-Draft": state.draftToken, "Accept": "image/webp,image/png"}, signal: controller.signal, cache: "no-store",
+        headers: {"X-Order-Draft": state.draftToken}, signal: controller.signal, cache: "no-store",
       });
       if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.error?.message || "Preview unavailable."); }
       const count = Number(response.headers.get("X-Preview-Pages"));
-      const contentType = response.headers.get("Content-Type")?.split(";")[0];
-      if (!Number.isInteger(count) || count < page || !["image/png", "image/webp"].includes(contentType)) throw new Error("Invalid print preview response.");
+      if (!Number.isInteger(count) || count < page || response.headers.get("Content-Type")?.split(";")[0] !== "image/png") throw new Error("Invalid print preview response.");
       const blob = await response.blob();
       if (!modal.isConnected || controller !== requestController) return;
       pendingUrl = URL.createObjectURL(blob);
@@ -1061,7 +1034,7 @@ async function customerOrderAction(order, action, body = {}) {
   renderCustomerTicket();
 }
 function bindCustomerOrderActions(order) {
-  document.querySelector("[data-copy-upi]")?.addEventListener("click", () => void window.AccountPages.copy(order.upi.upi_id, "UPI ID copied."));
+  document.querySelector("[data-copy-upi]")?.addEventListener("click", () => void copyText(order.upi.upi_id, "UPI ID copied."));
   document.querySelector("[data-upi-paid]")?.addEventListener("submit", async event => {
     event.preventDefault();
     const button = event.currentTarget.querySelector("[type=submit]"), reference = new FormData(event.currentTarget).get("reference").trim();
@@ -1165,774 +1138,8 @@ function trackingTimeline(status) {
   return `<ol class="timeline" aria-label="Order progress">${buckets.map(([label], index) => `<li class="timeline-row ${index === current ? "current" : index < current ? "done" : ""}" ${index === current ? 'aria-current="step"' : ""}><span class="timeline-dot" aria-hidden="true">${index < current ? icon("check") : ""}</span><span>${esc(label)}</span>${index === current ? `<small class="micro">Current</small>` : ""}</li>`).join("")}</ol>`;
 }
 
-const OWNER_NAV = [
-  ["overview", "Overview"], ["orders", "Orders"], ["queue", "Print queue"],
-  ["payments", "Payments & reports"], ["settings", "Shop settings"],
-  ["agent", "Printers & Agents"], ["staff", "Staff access"], ["billing", "Plan & usage"],
-];
-const ORDER_STATUSES = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing",
-  "printing", "partially_completed", "ready_for_collection", "completed", "cancelled", "failed"];
-const STAFF_PERMISSIONS = ["orders.view", "orders.download", "orders.manage", "printing.approve",
-  "payments.manage", "reports.view", "prices.manage", "settings.manage", "staff.manage"];
-const VIEW_PERMISSIONS = { overview: ["orders.view"], orders: ["orders.view"], queue: ["orders.view"],
-  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve", "settings.manage"], staff: ["staff.manage"], billing: ["settings.manage"] };
-function ownerCan(permission) {
-  return !!(state.owner?.user?.global_role === "super_admin" || (state.owner?.shop?.role === "owner") ||
-    state.owner?.shop?.permissions?.[permission] === true);
-}
-function availableOwnerNav() {
-  const owner = state.owner;
-  if (!owner) return [];
-  return [
-    ...(owner.user.global_role === "super_admin" ? [["platform", "Platform"]] : []),
-    ...(owner.shop ? OWNER_NAV.filter(([view]) => VIEW_PERMISSIONS[view]?.some(ownerCan)) : []),
-  ];
-}
-const WORKSPACE_GROUPS = [["Counter", ["overview", "orders", "queue", "payments"]], ["Shop management", ["settings", "agent", "staff", "billing"]], ["Administration", ["platform"]]];
-function groupedWorkspaceNav(nav, render) {
-  return WORKSPACE_GROUPS.map(([name, ids]) => {
-    const links = nav.filter(([id]) => ids.includes(id));
-    return links.length ? `<div class="workspace-nav-group"><span class="workspace-group-title">${esc(name)}</span>${links.map(render).join("")}</div>` : "";
-  }).join("");
-}
-function moreWorkspaceTools() {
-  const nav = availableOwnerNav();
-  showModal("Workspace menu", `<nav class="workspace-menu" aria-label="All workspace tools">${groupedWorkspaceNav(nav, ([id, name]) =>
-    `<button type="button" data-menu-view="${esc(id)}" ${state.ownerView === id ? 'aria-current="page"' : ""}>${icon(id)}${esc(name)}</button>`)}</nav>
-    <div class="menu-utilities">${state.owner?.shop ? `<a href="/?shop=${encodeURIComponent(state.owner.shop.slug)}">Customer order page ${icon("arrow")}</a>` : ""}<a href="/legal#support">Help & support</a><button type="button" data-menu-password>Account security</button><button type="button" data-menu-logout>Sign out</button></div>`);
-  state.modal.querySelectorAll("[data-menu-view]").forEach(b => b.addEventListener("click", () => { const view = b.dataset.menuView; closeModal(); setOwnerView(view); }));
-  state.modal.querySelector("[data-menu-password]").addEventListener("click", () => { closeModal(); showChangePassword(); });
-  state.modal.querySelector("[data-menu-logout]").addEventListener("click", () => { closeModal(); document.querySelector("[data-owner-logout]")?.click(); });
-}
-function viewContext(key) {
-  const id = (state.viewLoads[key] || 0) + 1;
-  state.viewLoads[key] = id;
-  return { key, id, epoch: state.viewEpoch, view: state.ownerView, shop: state.owner?.shop?.slug };
-}
-function viewCurrent(ctx) {
-  return !!state.owner && ctx.epoch === state.viewEpoch && ctx.view === state.ownerView &&
-    ctx.shop === state.owner?.shop?.slug && state.viewLoads[ctx.key] === ctx.id;
-}
-
 function statusBadge(status) {
   return `<span class="status-badge ${esc(status)}">${esc(pretty(status))}</span>`;
-}
-
-function ownerNotice(text, kind = "") {
-  return text ? `<div class="notice ${kind}" role="status">${esc(text)}</div>` : "";
-}
-
-function renderOwnerLogin(message = "", success = false, email = "") {
-  const platformLogin = location.pathname === "/platform";
-  document.title = (platformLogin ? "Platform sign in" : "Shop sign in") + " | Blue Quire";
-  state.owner = null;
-  state.csrf = "";
-  state.notifications = [];
-  root.innerHTML = `<main class="customer-page login-page"><div class="login-layout"><div class="login-intro"><div class="login-brand">${wordmark(platformLogin ? "Platform console" : "Shop workspace")}</div><span class="hero-label">${platformLogin ? "PLATFORM OPERATIONS" : "THE PRINT WORKSPACE"}</span><h1>${platformLogin ? "Your entire print network, in focus." : "Keep every print order in focus."}</h1><p>${platformLogin ? "Secure access to your network, shop operations and financial reporting." : "Manage customer requests, payments and your print queue from one organised workspace."}</p>
-    <ul class="login-benefits"><li>${icon("queue")} See and manage print orders</li><li>${icon("payments")} Review payment records</li><li>${icon("agent")} Coordinate printer jobs</li></ul>${printerArt()}</div><section class="surface admin-login"><div class="login-mobile-brand">${wordmark(platformLogin ? "Platform console" : "Shop workspace")}</div><span class="eyebrow">WELCOME</span>
-    <h1>${platformLogin ? "Sign in to the platform" : "Sign in to your shop"}</h1><p>${platformLogin ? "Platform administrator accounts only." : "Use your owner or staff account."}</p>${ownerNotice(message, success ? "success" : "error")}
-    <form data-owner-login><div class="field"><label for="login-email">Email address</label><input id="login-email" name="email" type="email" autocomplete="username" value="${esc(email)}" placeholder="you@example.com" required></div>
-    <div class="field"><label for="login-password">Password</label><input id="login-password" name="password" type="password" autocomplete="current-password" required></div>
-    <div class="field" data-login-code hidden><label for="login-code">Code from your authenticator app</label><input id="login-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="20"><small class="micro">Lost your phone? Enter a recovery code instead.</small></div><p class="form-error" role="alert" data-login-error></p>
-    <button class="btn full accent" type="submit">Sign in ${icon("arrow")}</button></form>
-    ${platformLogin ? "" : `<details class="login-help"><summary>Forgot your password?</summary><p>Staff: ask your shop owner. Shop owners: <a href="/legal#support">contact Blue Quire</a>. You will get a link to choose a new one.</p></details><p class="micro">New to Blue Quire? <a href="/signup">Set up your shop</a>.</p>`}
-    <p class="micro">Looking to print? <a href="/">Open the customer order page</a>.</p></section></div></main>`;
-  document.querySelector("[data-owner-login]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const button = event.currentTarget.querySelector("button[type=submit]");
-    button.disabled = true;
-    button.textContent = "Signing in…";
-    const form = new FormData(event.currentTarget);
-    try {
-      const result = await api("/api/auth/login", { method: "POST", body: Object.fromEntries(form) });
-      state.csrf = result.csrf_token;
-      await startOwner();
-    } catch (error) {
-      button.disabled = false;
-      if (error.code?.startsWith("two_step")) {
-        // Keep the password that was just accepted and ask only for the code.
-        const field = document.querySelector("[data-login-code]"), input = document.getElementById("login-code");
-        document.querySelector("[data-login-error]").textContent = error.code === "two_step_invalid" ? error.message : "";
-        button.textContent = "Sign in"; field.hidden = false; input.required = true; input.value = ""; input.focus();
-        return;
-      }
-      renderOwnerLogin(error.message, false, form.get("email"));
-      document.getElementById("login-password")?.focus();
-    }
-  });
-}
-
-async function startOwner() {
-  try {
-    const [, , result] = await Promise.all([
-      ensureScript("/static/account.js"),
-      ensureScript("/static/admin.js"),
-      api("/api/auth/me"),
-    ]);
-    state.csrf = result.csrf_token;
-    const user = result.user;
-    if (location.pathname === "/platform") {
-      if (user.global_role !== "super_admin") {
-        state.owner = {user, shop:null, shops:[]};
-        root.innerHTML = `<main class="customer-page"><section class="surface empty-state"><h1>Platform access restricted</h1><p>Your account is assigned to a shop, not the platform console.</p><a class="btn" href="/admin">Return to shop workspace</a><button class="btn secondary" data-platform-logout>Sign out</button></section></main>`;
-        document.querySelector("[data-platform-logout]").onclick = async () => {try {await api("/api/auth/logout",{method:"POST",body:{}});renderOwnerLogin();} catch(error){toast(error.message,"error");}};
-        return;
-      }
-      state.owner = {user, shop:null, shops:[]};
-      state.ownerView = "platform";
-      window.PlatformConsole.renderShell();
-      await window.PlatformConsole.load();
-      return;
-    }
-    let shops = result.shops || [];
-    if (user.global_role === "super_admin") {
-      if (!new URLSearchParams(location.search).get("shop")) { location.replace("/platform"); return; }
-      const platform = await api("/api/super-admin/shops");
-      shops = platform.shops || [];
-    }
-    const previousOwner = state.owner;
-    let selectedShop;
-    if (previousOwner?.user?.id === user.id && previousOwner.shop) {
-      const slug = previousOwner.shop.slug;
-      selectedShop = shops.find((shop) => shop.slug === slug) || shops.find(shop => shop.status === "active") || null;
-    } else {
-      const preferred = new URLSearchParams(location.search).get("shop");
-      selectedShop = shops.find((shop) => shop.slug === preferred) || shops.find(shop => shop.status === "active") || shops[0] || null;
-    }
-    state.owner = { ...(previousOwner || {}), user, shops, shop: selectedShop || shops[0] || null };
-    if (previousOwner?.user?.id !== user.id || previousOwner?.shop?.slug !== state.owner.shop?.slug) state.notifications = [];
-    if (user.global_role === "super_admin" && !state.owner.shop) state.ownerView = "platform";
-    if (state.owner.shop && state.ownerView === "platform") state.ownerView = "overview";
-    if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
-    renderOwnerShell();
-    await loadOwnerView();
-    await refreshNotifications();
-  } catch (error) {
-    if (error.status === 401) renderOwnerLogin();
-    else if (state.owner) {
-      ownerContent(`<section class="surface admin-panel">${ownerNotice(error.message, "error")}<button type="button" class="btn secondary" data-retry-owner>Retry workspace</button></section>`);
-      document.querySelector("[data-retry-owner]")?.addEventListener("click", () => void startOwner());
-    } else renderOwnerLogin(error.message);
-  }
-}
-
-const OWNER_VIEW_COPY = {
-    overview: ["Counter overview", "Your next task, recent tickets and shop totals."],
-    orders: ["Orders", "Search and manage customer print orders."],
-    queue: ["Print queue", "Review jobs waiting for a printer or staff action."],
-    payments: ["Payments & reports", "Review receipts, pending amounts, and refunds."],
-    settings: ["Shop settings", "Manage your public profile, prices, and print rules."],
-    agent: ["Printers & Automation", "Auto-detect connected B&W and color drivers, set routing rules, and manage Print Agents."],
-    billing: ["Plan & usage", "Your Blue Quire plan and how much of it you have used."],
-    staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
-    platform: ["Platform", "Manage registered shops and platform activity."],
-};
-function ownerViewCopy(view) {
-  return OWNER_VIEW_COPY[view] || ["Your workspace", "Your shop administrator controls which tools you can access."];
-}
-
-function renderOwnerShell() {
-  const owner = state.owner;
-  if (!owner) return renderOwnerLogin();
-  const isPlatformAdmin = owner.user.global_role === "super_admin";
-  const nav = availableOwnerNav();
-  const showShopSelect = isPlatformAdmin && owner.shops.length || owner.shops.length > 1;
-  const shopOptions = `${isPlatformAdmin ? '<option value="">Platform view</option>' : ""}${owner.shops.map((shop) => `<option value="${esc(shop.slug)}" ${owner.shop?.slug === shop.slug ? "selected" : ""}>${esc(shop.name)}${shop.status === "suspended" ? ", suspended" : ""}</option>`).join("")}`;
-  const shopSelect = showShopSelect ? `<label class="sidebar-shop-select"><span>WORKSPACE</span><select data-shop-select aria-label="Choose shop workspace">${shopOptions}</select></label>` :
-    `<div class="sidebar-shop"><span>WORKSPACE</span><strong>${esc(owner.shop?.name || "Platform administration")}</strong><small>${esc(owner.shop ? `/${owner.shop.slug}` : "All registered shops")}</small></div>`;
-  const navButtons = groupedWorkspaceNav(nav, ([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`);
-  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printers", staff: "Staff", billing: "Plan", platform: "Platform" };
-  const primaryMobile = nav.filter(([id]) => ["overview", "orders", "queue"].includes(id));
-  const shortcuts = primaryMobile.length ? primaryMobile : nav.slice(0, 3);
-  const mobileNav = shortcuts.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
-  const [title, subtitle] = ownerViewCopy(state.ownerView);
-  document.title = `${title} | Blue Quire`;
-  state.viewEpoch++;
-  const initials = (owner.user.name || owner.user.email || "S").slice(0, 1).toUpperCase();
-  const unread = state.notifications.filter(item => !item.read_at).length;
-  root.innerHTML = `<div class="admin-app"><aside class="admin-sidebar">${wordmark("Shop workspace")}${shopSelect}
-      <nav class="side-nav" aria-label="Shop navigation">${navButtons}</nav>
-      <div class="sidebar-footer"><a class="sidebar-link" href="/?shop=${encodeURIComponent(owner.shop?.slug || "")}">${icon("arrow")} Customer order page</a><a class="sidebar-link" href="/legal#support">${icon("help")} Help & support</a><button type="button" data-change-password>${icon("lock")} Account security</button><button type="button" data-owner-logout>Sign out</button></div></aside>
-    <main class="admin-main"><div class="mobile-workspace">${wordmark(owner.shop?.name || "Platform")}${showShopSelect ? `<label class="mobile-shop-select"><span class="sr-only">Choose shop workspace</span><select data-shop-select>${shopOptions}</select></label>` : ""}</div><header class="admin-topbar"><div class="admin-heading"><span class="eyebrow workspace-breadcrumb">${esc(owner.shop?.name || "Platform administration")}</span><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div><div class="top-actions">
-      ${ownerCan("orders.view") && owner.shop ? `<button class="btn secondary notification-button" type="button" data-notifications aria-label="Notifications">${icon("bell")}<span class="notification-label">Updates</span><span data-unread-count>${unread || ""}</span></button>` : ""}
-      <button type="button" class="user-chip" data-change-password aria-label="Account security"><span class="avatar" aria-hidden="true">${esc(initials)}</span><span class="user-details"><strong>${esc(owner.user.name || owner.user.email)}</strong><small>${esc(isPlatformAdmin ? "Platform admin" : pretty(owner.shop?.role || "Staff"))}</small></span></button></div></header>
-      <div class="admin-content" id="owner-content"><div class="loading-block" role="status"><span class="loading-spinner" aria-hidden="true"></span>Loading shop data…</div></div></main>
-    <nav class="admin-mobilebar counter-mobilebar" aria-label="Mobile navigation">${mobileNav}<button type="button" data-more-tools aria-haspopup="dialog" class="${shortcuts.some(([id]) => id === state.ownerView) ? "" : "active"}">${icon("settings")}<span>Menu</span></button></nav></div>`;
-  document.querySelector("[data-more-tools]")?.addEventListener("click", moreWorkspaceTools);
-  document.querySelectorAll("[data-owner-view]").forEach((button) => button.addEventListener("click", () => {
-    setOwnerView(button.dataset.ownerView);
-  }));
-  document.querySelectorAll("[data-shop-select]").forEach(select => select.addEventListener("change", (event) => {
-    clearTimeout(state.orderSearchTimer);
-    state.owner.shop = state.owner.shops.find((shop) => shop.slug === event.target.value) || null;
-    state.notifications = [];
-    if (!state.owner.shop && isPlatformAdmin) { location.assign("/platform"); return; }
-    state.ownerView = state.owner.shop ? "overview" : "platform";
-    if (!availableOwnerNav().some(([id]) => id === state.ownerView)) state.ownerView = availableOwnerNav()[0]?.[0] || "no-access";
-    state.selectedOrder = null;
-    state.ownerFilters = { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 };
-    state.orderFiltersExpanded = false;
-    state.queueFilter = "work";
-    state.pairing = null;
-    state.settings = null;
-    renderOwnerShell();
-    void loadOwnerView();
-    void refreshNotifications();
-  }));
-  document.querySelectorAll("[data-owner-logout]").forEach(button => button.addEventListener("click", async () => {
-    button.disabled = true;
-    try {
-      await api("/api/auth/logout", { method: "POST", body: {} });
-      state.owner = null; state.csrf = ""; state.selectedOrder = null;
-      renderOwnerLogin("You have signed out.", true);
-    } catch (error) {
-      if (error.status === 401) { state.selectedOrder = null; renderOwnerLogin("Your session has ended.", true); }
-      else { toast(`Sign out could not be confirmed. ${error.message}`, "error"); button.disabled = false; }
-    }
-  }));
-  document.querySelector("[data-notifications]")?.addEventListener("click", () => void showNotifications());
-  document.querySelectorAll("[data-change-password]").forEach(button => button.addEventListener("click", showChangePassword));
-}
-
-function ownerContent(html) {
-  const content = document.getElementById("owner-content");
-  if (!content) return;
-  if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
-  const motionKey = `${state.ownerView}:${state.ownerView === "platform" ? state.platformView : ""}:${state.selectedOrder || ""}:${state.ownerView === "settings" ? state.settingsTab : ""}`;
-  const changed = content.dataset.motionKey !== motionKey;
-  content.dataset.motionKey = motionKey;
-  content.removeAttribute("aria-busy");
-  content.innerHTML = html;
-  content.classList.remove("workspace-enter");
-  if (changed) content.classList.add("workspace-enter");
-  const requirements = {
-    "orders.view": "[data-go-orders], [data-open-order], [data-ticket-open], [data-order-lane]",
-    "orders.download": "[data-doc-preview], [data-doc-download], [data-doc-original]",
-    "orders.manage": "[data-page-review], [data-cancel-order], [data-order-status]",
-    "printing.approve": "[data-go-agent], [data-agent-open], [data-create-print], [data-manual-start], [data-manual-done], [data-confirm-job], [data-resolve-job], [data-retry-job], [data-queue-action], [data-priority], [data-fallback], [data-resolve-queue]",
-    "payments.manage": "[data-counter-paid], [data-refund-order], [data-refund-payment]",
-    "settings.manage": "[data-new-pairing], [data-copy-pair], [data-revoke-agent], [data-go-print-settings]",
-  };
-  for (const [permission, selector] of Object.entries(requirements)) {
-    if (!ownerCan(permission)) content.querySelectorAll(selector).forEach(element => {
-      if (element.matches("[data-open-order]") && element.tagName === "BUTTON") {
-        const label = document.createElement("span"); label.className = "table-primary"; label.textContent = element.textContent; element.replaceWith(label);
-      } else element.hidden = true;
-    });
-  }
-  content.querySelectorAll(".table-wrap").forEach(wrapper => {
-    wrapper.tabIndex = 0;
-    wrapper.setAttribute("role", "region");
-    wrapper.setAttribute("aria-label", "Scrollable data table");
-  });
-}
-
-async function loadOwnerView() {
-  if (!state.owner) return;
-  const ctx = viewContext("workspace");
-  if (state.ownerView === "no-access") {
-    ownerContent(`<section class="surface admin-panel">${emptyState("No workspace tools assigned", "Ask your shop administrator to grant the access you need. You can safely sign out or switch to another shop.")}</section>`);
-    return;
-  }
-  if (!state.owner.shop && state.ownerView !== "platform") {
-    ownerContent(`<section class="surface empty-state"><h3>No shop is connected</h3><p>Create a shop from the platform view to start receiving print orders.</p><button class="btn" data-platform-open>Open platform</button></section>`);
-    document.querySelector("[data-platform-open]")?.addEventListener("click", () => { state.ownerView = "platform"; renderOwnerShell(); void loadOwnerView(); });
-    return;
-  }
-  try {
-    // The platform console has its own page and script.
-    if (state.ownerView === "platform") { location.assign("/platform"); return; }
-    if (state.ownerView === "overview") return await loadOverview();
-    if (state.ownerView === "orders") return await loadOrders();
-    await ensureScript("/static/admin.js");
-    if (state.ownerView === "queue") return await loadQueue();
-    if (state.ownerView === "payments") return await loadPayments();
-    if (state.ownerView === "settings") return await loadSettings();
-    if (state.ownerView === "agent") return await loadAgents();
-    if (state.ownerView === "staff") return await loadStaff();
-    if (state.ownerView === "billing") return await loadBilling();
-  } catch (error) {
-    if (!viewCurrent(ctx)) return;
-    if (error.status === 401) { renderOwnerLogin("Your session has expired. Please sign in again."); return; }
-    ownerContent(`<section class="surface admin-panel"><div class="empty-state"><span class="empty-icon">${icon(error.status === 403 ? "lock" : "refresh")}</span><h3>${error.status === 403 ? "Access restricted" : "Workspace could not load"}</h3>${ownerNotice(error.message, "error")}<button class="btn secondary" data-reload-view>Retry</button></div></section>`);
-    document.querySelector("[data-reload-view]")?.addEventListener("click", () => void loadOwnerView());
-  }
-}
-
-const ORDER_LANES = [
-  { status: "failed", title: "Failed orders", description: "Check what stopped before retrying.", glyph: "help", tone: "clay" },
-  { status: "payment_verification", title: "Price review", description: "Page counts need a shop check.", glyph: "file", tone: "honey" },
-  { status: "confirmed", title: "Paid & confirmed", description: "Review tickets for print preparation.", glyph: "receipt", tone: "fern" },
-  { status: "awaiting_payment", title: "Awaiting payment", description: "Check tickets waiting for payment.", glyph: "payments", tone: "slate" },
-];
-const orderStateLabel = status => ({ payment_verification: "Price review", confirmed: "Paid & confirmed", completed: "Print complete" }[status] || pretty(status));
-const periodCount = n => Number.isSafeInteger(n) && n >= 0 ? new Intl.NumberFormat("en-IN").format(n) : "—";
-const periodMoney = n => Number.isSafeInteger(n) ? money(n) : "—";
-function laneCount(stats, status) {
-  const counts = stats.order_status_counts;
-  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return null;
-  if (!Object.hasOwn(counts, status)) return 0;
-  return Number.isSafeInteger(counts[status]) && counts[status] >= 0 ? counts[status] : null;
-}
-function counterFocus(d) {
-  if (d.upi_claims) return { copy: [`${periodCount(d.upi_claims)} ${d.upi_claims === 1 ? "customer says they" : "customers say they"} paid by UPI.`, "Check your UPI app, then confirm the payment so you can start printing.", "Check payments"], status: "awaiting_payment" };
-  const lane = ORDER_LANES.find(item => laneCount(d, item.status) > 0);
-  if (lane) {
-    const n = laneCount(d, lane.status), singular = n === 1, quantity = periodCount(n);
-    const copy = {
-      failed: [quantity + (singular ? " order needs a second look." : " orders need a second look."), "Check the failure details and previous print attempts before choosing a next step.", "Review failed orders"],
-      payment_verification: [quantity + (singular ? " ticket needs a price review." : " tickets need a price review."), "Open the ticket to check its document pages before a final price is confirmed.", "View price reviews"],
-      confirmed: [quantity + (singular ? " paid ticket to prepare." : " paid tickets to prepare."), "Review the documents and requested settings before sending anything to print.", "View confirmed orders"],
-      awaiting_payment: [quantity + (singular ? " ticket is awaiting payment." : " tickets are awaiting payment."), "Check the payment method and current receipt before starting print work.", "View unpaid tickets"],
-    };
-    return { copy: copy[lane.status], status: lane.status };
-  }
-  if (!d.total_orders && d.total_orders === 0) return { copy: ["Ready for your first ticket.", "Open the customer order page to check your shop details before sharing it.", "Open customer page"], link: true };
-  return { copy: ["Check the print queue.", "Review work already in progress and see which jobs need confirmation.", "Open print queue"], view: "queue" };
-}
-function counterMetric(name, value, detail, glyph) {
-  return `<div class="counter-metric"><dt class="metric-heading">${icon(glyph)} ${esc(name)}</dt><dd>${esc(value)}</dd><dd class="metric-note">${esc(detail)}</dd></div>`;
-}
-function counterTicketRows(orders, summary = false) {
-  if (!orders.length) return "";
-  return `<ol class="counter-ticket-list ${summary ? "compact" : ""}" aria-label="${summary ? "Newest tickets" : "Matching tickets"}">${orders.map(o => {
-    const amount = o.status === "payment_verification" ? "Price in review" : periodMoney(o.total_paise);
-    const count = Number.isSafeInteger(o.document_count) ? periodCount(o.document_count) + (o.document_count === 1 ? " file" : " files") : "";
-    return `<li><button type="button" data-ticket-open="${esc(o.id)}" class="counter-ticket" aria-label="Open order ${esc(o.ticket)}">
-      <span class="ticket-ident"><strong>${esc(o.ticket)}</strong><small>${esc(o.customer_name || "Walk-in customer")}${!summary && o.customer_phone ? " · " + esc(o.customer_phone) : ""}</small></span>
-      <span class="ticket-timing"><small>${esc(dateTime(o.created_at))} IST</small>${count ? `<small>${esc(count)}</small>` : ""}</span>
-      <span class="ticket-state"><span class="status-badge ${esc(o.status)}">${esc(orderStateLabel(o.status))}</span></span>
-      <span class="ticket-value"><strong>${esc(amount)}</strong><small>${o.payment_claimed ? "Check UPI payment" : esc(pretty(o.payment_status))}</small></span><span class="ticket-chevron" aria-hidden="true">›</span>
-    </button></li>`;
-  }).join("")}</ol>`;
-}
-function cleanOrderFilters() { return { search: "", status: "", payment_status: "", from: "", to: "", offset: 0 }; }
-function openOrderLane(status) {
-  if (!ownerCan("orders.view") || (status && !ORDER_STATUSES.includes(status))) return;
-  state.ownerFilters = { ...cleanOrderFilters(), status: status || "" };
-  state.orderFiltersExpanded = false;
-  setOwnerView("orders");
-}
-function setupChecklist(d) {
-  const s = d.setup;
-  if (!s || (s.profile && s.prices && s.payments && s.printers && s.approved && d.total_orders)) return "";
-  const steps = [
-    [s.profile, "Add your address and phone", "Customers see these on your order page.", "profile", "Add details"],
-    [s.prices, "Set your prices", "Every quote is worked out from these.", "pricing", "Set prices"],
-    [s.upi, "Add your UPI ID", "Get paid before customers arrive. Skip this if you only take cash.", "general", "Add UPI"],
-    [s.printers, "Set up your printers", "Auto-detect connected B&W and color drivers or add printers manually.", "printers", "Configure printers"],
-    [s.approved, "Wait for our call", "We check every new shop before customers can send files.", "", ""],
-    [d.total_orders > 0, "Put your QR on the counter", s.approved ? "Print the poster and place your first test order." : "Print the poster now. It works as soon as you are approved.", "poster", "Print poster"],
-  ];
-  const left = steps.filter(step => !step[0]).length;
-  return `<section class="surface counter-panel setup-card" aria-labelledby="setup-title"><h2 id="setup-title">Get your shop ready</h2><p>${left} ${left === 1 ? "step" : "steps"} left.</p><ol>${steps.map(([done, title, detail, target, label]) => `<li class="${done ? "done" : ""}"><span class="setup-mark" aria-hidden="true">${done ? icon("check") : ""}</span><div><strong>${title}</strong>${done ? '<span class="sr-only">, done</span>' : `<small>${detail}</small>`}</div>${done || !target ? "" : `<button type="button" class="btn secondary small" data-setup="${target}">${label}</button>`}</li>`).join("")}</ol></section>`;
-}
-function renderCounterBrief(d, recent) {
-  const focus = counterFocus(d);
-  const a = focus.link ? `<a class="brief-action" href="/?shop=${encodeURIComponent(state.owner.shop.slug)}">${esc(focus.copy[2])} ${icon("arrow")}</a>`
-    : `<button type="button" class="brief-action" ${focus.status ? `data-order-lane="${esc(focus.status)}"` : 'data-counter-view="queue"'}>${esc(focus.copy[2])} ${icon("arrow")}</button>`;
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(d.today || "") ? new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata" }).format(new Date(d.today + "T12:00:00+05:30")) + " · IST" : "Shop time · IST";
-  const actionList = ORDER_LANES.map(lane => `<button class="work-lane" type="button" data-order-lane="${esc(lane.status)}"><span class="lane-icon ${lane.tone}" aria-hidden="true">${icon(lane.glyph)}</span><span class="lane-text"><strong>${esc(lane.title)}</strong><small>${esc(lane.description)}</small></span><span class="lane-count">${periodCount(laneCount(d, lane.status))}</span><span class="lane-arrow" aria-hidden="true">›</span></button>`).join("");
-  const metrics = [
-    ["New orders", periodCount(d.today_orders), "Received today · IST", "receipt"],
-    ["Waiting", periodCount(d.pending_orders), "Pre-print stages · all dates", "clock"],
-    ["In production", periodCount(d.printing_orders), "Printing or partly printed · all dates", "queue"],
-    ownerCan("reports.view") ? ["Gross collected", periodMoney(d.today_revenue_paise), "Verified today · before refunds", "payments"] :
-      ["Print complete", periodCount(d.completed_orders), "Completed tickets · all dates", "check"],
-  ];
-  const printerDetail = Number.isSafeInteger(d.print_agents_online) ? (d.print_agents_online === 0 ? "No recent agent heartbeat" : periodCount(d.print_agents_online) + " reporting online") : "Connection count unavailable";
-  const printerRoutingNote = ownerCan("printing.approve")
-    ? (d.printer_summary ? `<small class="floor-printer-summary">${esc(d.printer_summary)}${d.automatic_enabled ? " · Auto-route on" : ""}</small>` : (d.printers_configured === 0 ? `<small class="floor-printer-summary">No B&amp;W or color printers configured yet.</small>` : ""))
-    : "";
-  const recentSection = recent === null ? `<div class="inline-fetch-error" role="status"><strong>Tickets couldn’t load</strong><span>Other overview totals are still available.</span><button class="btn secondary small" type="button" data-retry-overview>Try again</button></div>`
-    : recent.length ? counterTicketRows(recent, true) : emptyState("No tickets yet", "Customer tickets will appear here as orders arrive.");
-  return `<div class="counter-board">${setupChecklist(d)}<section class="shift-brief" aria-labelledby="shift-title"><div class="brief-meta"><span>${icon("shop")} Counter brief</span><span>${esc(date)}</span></div><div class="brief-main"><div><h2 id="shift-title">${esc(focus.copy[0])}</h2><p>${esc(focus.copy[1])}</p></div>${a}</div></section>
-    <dl class="counter-metrics" aria-label="Key shop measures">${metrics.map(m => counterMetric(...m)).join("")}</dl>${d.plan_usage ? planUsageStrip(d.plan_usage) : ""}
-    <div class="counter-columns"><section class="surface counter-panel" aria-labelledby="lane-title"><div class="counter-panel-head"><div><span class="counter-kicker">Work by stage</span><h2 id="lane-title">Action inbox</h2><p>Open a stage to see its tickets across all dates.</p></div></div><div class="lane-stack">${actionList}</div></section>
-    <section class="surface counter-panel" aria-labelledby="recent-title"><div class="counter-panel-head"><div><span class="counter-kicker">Ticket register</span><h2 id="recent-title">Recent orders</h2><p>Newest submissions first.</p></div><button type="button" class="counter-link" data-order-lane="">All orders ${icon("arrow")}</button></div>${recentSection}</section></div>
-    <section aria-labelledby="floor-title" class="surface counter-panel counter-floor"><div class="counter-panel-head"><div><span class="counter-kicker">On the floor</span><h2 id="floor-title">Print production</h2></div><button type="button" class="counter-link" data-counter-view="queue">Print queue ${icon("arrow")}</button></div><dl class="floor-facts">
-    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${printerRoutingNote}${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
-    ${ownerCan("reports.view") ? `<details class="surface counter-panel finance-fold"><summary><span class="counter-kicker">Cashbook</span><strong>Collection breakdown</strong></summary><dl class="floor-facts"><div><dt>Net collected today</dt><dd>${periodMoney(d.today_net_collected_paise)}</dd><small>Verified receipts less processed refunds · IST</small></div><div><dt>Refunds today</dt><dd>${periodMoney(d.today_refunds_paise)}</dd><small>Processed refunds · IST</small></div><div><dt>Pending collection</dt><dd>${periodMoney(d.pending_amount_paise)}</dd><small>Open unpaid tickets · all dates</small></div></dl><button type="button" class="counter-link" data-counter-view="payments">Payments & reports ${icon("arrow")}</button></details>` : ""}
-    <div class="counter-refresh"><span>Snapshot checked ${esc(new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }))} IST. Refresh for changes.</span><button type="button" class="counter-link" data-retry-overview>${icon("refresh")} Refresh overview</button></div>
-    ${ownerCan("reports.view") && d.unknown_paid_time_paise ? ownerNotice("Older receipts totalling " + money(d.unknown_paid_time_paise) + " have no verified payment date and are excluded from today’s collections.") : ""}</div>`;
-}
-function bindTicketButtons() {
-  document.querySelectorAll("[data-ticket-open]").forEach(b => b.addEventListener("click", () => {
-    if (ownerCan("orders.view")) openOrder(b.dataset.ticketOpen);
-  }));
-}
-async function loadOverview() {
-  const ctx = viewContext("overview");
-  const [dashboard, recent] = await Promise.allSettled([api("/api/admin/dashboard"), api("/api/admin/orders?limit=5&offset=0")]);
-  if (!viewCurrent(ctx)) return;
-  if (dashboard.status === "rejected") throw dashboard.reason;
-  if (recent.status === "rejected" && [401, 403].includes(recent.reason?.status)) throw recent.reason;
-  ownerContent(renderCounterBrief(dashboard.value.dashboard, recent.status === "fulfilled" ? recent.value.orders : null));
-  bindTicketButtons();
-  document.querySelectorAll("[data-order-lane]").forEach(b => b.addEventListener("click", () => openOrderLane(b.dataset.orderLane)));
-  document.querySelectorAll("[data-counter-view]").forEach(b => b.addEventListener("click", () => setOwnerView(b.dataset.counterView)));
-  document.querySelectorAll("[data-setup]").forEach(b => b.addEventListener("click", () => {
-    if (b.dataset.setup === "poster") return void window.AccountPages.showPoster();
-    if (b.dataset.setup === "printers") return void setOwnerView("agent");
-    state.settingsTab = b.dataset.setup; setOwnerView("settings");
-  }));
-  document.querySelectorAll("[data-retry-overview]").forEach(b => b.addEventListener("click", () => { b.disabled = true; b.textContent = "Refreshing…"; void loadOwnerView(); }));
-}
-
-function emptyState(title, message) {
-  return `<div class="empty-state"><span class="empty-icon">${icon("file")}</span><h3>${esc(title)}</h3><p>${esc(message)}</p></div>`;
-}
-
-// Switch workspace sections without rebuilding the persistent navigation or
-// losing unread badges, sidebar scroll, shop context, or keyboard targets.
-function updateOwnerViewChrome() {
-  const content = document.getElementById("owner-content");
-  const heading = document.querySelector(".admin-heading h1");
-  const description = document.querySelector(".admin-heading p");
-  if (!content || !heading || !description) { renderOwnerShell(); return; }
-  const [title, subtitle] = ownerViewCopy(state.ownerView);
-  state.viewEpoch++;
-  document.title = `${title} | Blue Quire`;
-  heading.textContent = title;
-  description.textContent = subtitle;
-  document.querySelectorAll("[data-owner-view]").forEach(button => {
-    const active = button.dataset.ownerView === state.ownerView;
-    button.classList.toggle("active", active);
-    if (active) button.setAttribute("aria-current", "page");
-    else button.removeAttribute("aria-current");
-  });
-  const mobilePrimary = [...document.querySelectorAll(".admin-mobilebar [data-owner-view]")];
-  document.querySelector("[data-more-tools]")?.classList.toggle("active", !mobilePrimary.some(button => button.dataset.ownerView === state.ownerView));
-  if (state.qrUrl) { URL.revokeObjectURL(state.qrUrl); state.qrUrl = null; }
-  delete content.dataset.motionKey;
-  content.classList.remove("workspace-enter");
-  content.setAttribute("aria-busy", "true");
-  content.innerHTML = `<div class="workspace-loading" role="status"><span class="sr-only">Loading ${esc(title)}…</span>
-    <div class="skeleton-card" aria-hidden="true"><span></span><span></span><span></span></div>
-    <div class="skeleton-grid" aria-hidden="true"><div class="skeleton-card"><span></span><span></span><span></span></div><div class="skeleton-card"><span></span><span></span><span></span></div></div></div>`;
-}
-function setOwnerView(view) {
-  if (!availableOwnerNav().some(([key]) => key === view)) { toast("Your account does not have access to this tool.", "error"); return; }
-  if (view === "platform") { location.assign("/platform"); return; }
-  clearTimeout(state.orderSearchTimer);
-  state.ordersAbort?.abort();
-  state.ownerView = view;
-  state.selectedOrder = null;
-  updateOwnerViewChrome();
-  revealHeading(document.querySelector(".admin-heading h1"));
-  void loadOwnerView();
-}
-
-function activeOrderFilterCount(filters) { return ["search", "status", "payment_status", "from", "to"].filter(k => !!filters[k]).length; }
-function orderFilterCaption(filters) {
-  return [...(filters.search ? ["Search: " + filters.search] : []), ...(filters.status ? [orderStateLabel(filters.status)] : []),
-    ...(filters.payment_status ? ["Payment: " + pretty(filters.payment_status)] : []), ...(filters.from ? ["From " + filters.from] : []), ...(filters.to ? ["To " + filters.to] : [])];
-}
-async function loadOrders() {
-  const ctx = viewContext("orders");
-  if (state.selectedOrder) return loadOrderDetail(state.selectedOrder);
-  const filters = { ...state.ownerFilters };
-  const params = new URLSearchParams({ limit: "25", offset: String(filters.offset || 0) });
-  for (const key of ["search", "status", "payment_status", "from", "to"]) if (filters[key]) params.set(key, filters[key]);
-  state.ordersAbort?.abort();
-  const controller = new AbortController();
-  state.ordersAbort = controller;
-  let result;
-  try {
-    result = await api(`/api/admin/orders?${params}`, { signal: controller.signal });
-  } catch (error) {
-    if (error.name === "AbortError") return;
-    throw error;
-  } finally {
-    if (state.ordersAbort === controller) state.ordersAbort = null;
-  }
-  if (!viewCurrent(ctx) || state.selectedOrder || JSON.stringify(filters) !== JSON.stringify(state.ownerFilters)) return;
-  const captions = orderFilterCaption(filters), active = activeOrderFilterCount(filters);
-  const quick = [["", "All"], ["payment_verification", "Price review"], ["awaiting_payment", "Awaiting payment"], ["confirmed", "Confirmed"], ["failed", "Failed"]];
-  const nextOffset = result.offset + result.orders.length;
-  const page = result.total ? `${periodCount(result.offset + (result.orders.length ? 1 : 0))}–${periodCount(nextOffset)} of ${periodCount(result.total)}` : "No tickets";
-  ownerContent(`<section class="surface counter-panel register"><div class="counter-panel-head"><div><span class="counter-kicker">Ticket register</span><h2>Find an order</h2><p>Search by ticket, customer, phone or filename.</p></div></div>
-    <form class="register-filters" data-order-filters><div class="register-search"><label class="register-searchbox">${icon("file")}<span class="sr-only">Search orders</span><input data-filter="search" name="search" type="search" maxlength="120" value="${esc(filters.search)}" placeholder="Ticket, customer, phone or file"></label><button class="btn secondary" type="submit">Search</button></div>
-    <details class="register-detail" ${state.orderFiltersExpanded ? "open" : ""} data-filter-details><summary>Filters <span class="micro">Status, payment & dates</span></summary><div class="register-grid">
-    <label class="field"><span>Order stage</span><select data-filter="status" name="status"><option value="">All stages</option>${ORDER_STATUSES.map(status => `<option value="${status}" ${filters.status === status ? "selected" : ""}>${esc(orderStateLabel(status))}</option>`).join("")}</select></label>
-    <label class="field"><span>Payment</span><select data-filter="payment_status" name="payment_status"><option value="">Any payment</option>${["pending", "paid", "failed", "refunded"].map(status => `<option value="${status}" ${filters.payment_status === status ? "selected" : ""}>${esc(pretty(status))}</option>`).join("")}</select></label>
-    <label class="field"><span>From date · IST</span><input name="from" type="date" data-filter="from" value="${esc(filters.from)}"></label><label class="field"><span>To date · IST</span><input name="to" data-filter="to" type="date" value="${esc(filters.to)}"></label><button type="submit" class="btn accent">Apply filters</button></div></details></form>
-    <div class="stage-shortcuts" role="group" aria-label="Order stage shortcuts">${quick.map(([id,label]) => `<button type="button" data-quick-stage="${id}" aria-pressed="${id === filters.status}">${esc(label)}</button>`).join("")}</div>
-    <div class="register-results" ${active ? 'data-filtered="true"' : ""}><div><strong tabindex="-1" data-register-result>${periodCount(result.total)} ${result.total === 1 ? "ticket" : "tickets"}</strong><span>Newest first${active ? " · " + esc(captions.join(" · ")) : ""}</span></div>${active ? '<button type="button" class="counter-link" data-clear-filters>Clear all filters</button>' : ""}</div>
-    ${result.orders.length ? counterTicketRows(result.orders) : emptyState(active ? "No matching tickets" : "No orders yet", active ? "Try a different search or clear your filters." : "Customer print orders will appear here.")}
-    ${result.total > 25 || result.offset ? `<div class="pagination"><span>Showing ${esc(page)}</span><div class="detail-actions"><button class="btn secondary small" type="button" data-page="prev" ${result.offset <= 0 ? "disabled" : ""}>Previous</button><button class="btn secondary small" type="button" data-page="next" ${nextOffset >= result.total ? "disabled" : ""}>Next</button></div></div>` : ""}</section>`);
-  bindTicketButtons();
-  const form = document.querySelector("[data-order-filters]");
-  const details = document.querySelector("[data-filter-details]");
-  details.addEventListener("toggle", () => { state.orderFiltersExpanded = details.open; });
-  const refresh = async (button, focusResults = true) => {
-    if (button) button.disabled = true;
-    const currentEpoch = state.viewEpoch, expectedFilters = JSON.stringify(state.ownerFilters);
-    await loadOwnerView();
-    if (state.viewEpoch === currentEpoch && state.ownerView === "orders" && !state.selectedOrder && JSON.stringify(state.ownerFilters) === expectedFilters && focusResults) document.querySelector("[data-register-result]")?.focus({ preventScroll: true });
-  };
-  const applyForm = (button, preferredStatus) => {
-    clearTimeout(state.orderSearchTimer);
-    const fields = new FormData(form);
-    const from = fields.get("from") || "", to = fields.get("to") || "";
-    if (from && to && from > to) {
-      details.open = true; form.elements.to.setCustomValidity("Choose an end date on or after the start date."); form.elements.to.reportValidity(); return;
-    }
-    state.ownerFilters = { search: String(fields.get("search") || "").trim(), status: preferredStatus ?? fields.get("status") ?? "",
-      payment_status: fields.get("payment_status") || "", from, to, offset: 0 };
-    void refresh(button);
-  };
-  const searchInput = form.querySelector('[data-filter="search"]');
-  searchInput?.addEventListener("input", () => {
-    clearTimeout(state.orderSearchTimer);
-    const nextSearch = searchInput.value.trim();
-    if (nextSearch === state.ownerFilters.search) return;
-    state.orderSearchTimer = setTimeout(() => {
-      state.ownerFilters = { ...state.ownerFilters, search: nextSearch, offset: 0 };
-      void refresh(null, false).then(() => {
-        const currentInput = document.querySelector('[data-filter="search"]');
-        if (currentInput && document.activeElement !== currentInput) {
-          currentInput.focus({ preventScroll: true });
-          const len = currentInput.value.length;
-          try { currentInput.setSelectionRange(len, len); } catch {}
-        }
-      });
-    }, 350);
-  });
-  ["from", "to"].forEach(k => form.elements[k].addEventListener("input", () => form.elements.to.setCustomValidity("")));
-  form.addEventListener("submit", event => { event.preventDefault(); applyForm(event.submitter); });
-  document.querySelectorAll("[data-quick-stage]").forEach(b => b.addEventListener("click", () => applyForm(b, b.dataset.quickStage)));
-  document.querySelector("[data-clear-filters]")?.addEventListener("click", e => { clearTimeout(state.orderSearchTimer); state.ownerFilters = cleanOrderFilters(); void refresh(e.currentTarget); });
-  document.querySelectorAll("[data-page]").forEach(b => b.addEventListener("click", () => { clearTimeout(state.orderSearchTimer); state.ownerFilters.offset = Math.max(0, result.offset + (b.dataset.page === "next" ? 25 : -25)); void refresh(b); }));
-}
-
-function openOrder(orderId) {
-  clearTimeout(state.orderSearchTimer);
-  if (state.ownerView !== "orders") { state.ownerView = "orders"; updateOwnerViewChrome(); }
-  state.orderPrinterOverrides = {};
-  state.selectedOrder = orderId;
-  void loadOwnerView();
-}
-const receivedBy = payment => payment.provider === "razorpay" ? "Razorpay" : payment.method === "upi" ? "UPI" : payment.method === "cash" ? "Cash" : "To be received";
-function priceReceipt(snapshot) {
-  if (!snapshot || !Array.isArray(snapshot.items)) return '<p class="micro">No itemised price record is available for this ticket.</p>';
-  const line = (label, value) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
-  const lines = snapshot.items.map(item => line(item.name || "Document", item.needs_review ? "Price in review" : periodMoney(item.total_paise)) +
-    (item.add_on_lines || []).map(extra => line(`Included: ${pretty(extra.service)} · ${extra.copies} cop${extra.copies === 1 ? "y" : "ies"}`, periodMoney(extra.total_paise))).join("")).join("");
-  return `<dl class="price-receipt">${lines}${snapshot.minimum_adjustment_paise ? line("Minimum charge adjustment",periodMoney(snapshot.minimum_adjustment_paise)) : ""}${snapshot.discount_paise ? line("Discount","−"+periodMoney(snapshot.discount_paise)) : ""}${snapshot.service_fee_paise ? line("Service fee",periodMoney(snapshot.service_fee_paise)) : ""}${snapshot.tax_paise ? line("Tax",periodMoney(snapshot.tax_paise)) : ""}${snapshot.needs_review ? line("Final total","Awaiting review") : line("Ticket total",periodMoney(snapshot.total_paise))}</dl>
-    <details class="price-details"><summary>Technical price record</summary><pre class="code-box">${esc(JSON.stringify(snapshot, null, 2))}</pre></details>`;
-}
-function permittedTicketStages(order) {
-  // Server remains authoritative. Avoid offering impossible paths or letting
-  // the status menu bypass the separate refund-aware cancellation prompt.
-  const transitions = { confirmed:["queued","failed"], queued:["preparing_documents","ready_for_printing","printing","failed"], preparing_documents:["ready_for_printing","failed"],
-    ready_for_printing:["printing","failed"], printing:["partially_completed","ready_for_collection","completed","failed"], partially_completed:["ready_for_collection","completed","failed"],
-    ready_for_collection:["completed"], failed:["queued"] };
-  const allDone = order.documents.length > 0 && order.documents.every(d => order.print_jobs.some(j => j.document_id === d.id && j.status === "completed"))
-    && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
-  return (transitions[order.status] || []).filter(s => (order.payment_status === "paid" || s === "failed") && (!["completed","ready_for_collection"].includes(s) || allDone));
-}
-
-async function loadOrderDetail(orderId) {
-  const ctx = viewContext("detail");
-  const result = await api(`/api/admin/orders/${encodeURIComponent(orderId)}`);
-  if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
-  const order = result.order;
-  const printerChoices = order.available_printers || order.configured_printers || [];
-  const roleTag = (role) => role === "bw" ? "B&W" : role === "color" ? "Color" : "Color + B&W";
-  const printable = order.payment_status === "paid" && order.status !== "cancelled" && order.documents.length > 0 && !order.documents.some(d => d.file_available === false) && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
-  const docs = order.documents.map((doc) => {
-    const settings = doc.settings || {};
-    const opts = `${esc(pretty(settings.color))}, ${esc(pretty(settings.sides))}, ${esc(settings.paper_size)}, ${esc(settings.copies)} ${settings.copies === 1 ? "copy" : "copies"}, ${esc(settings.page_selection || "all pages")}, ${perSheetLabel(settings)}`;
-    const hasCompleted = order.print_jobs.some(j => j.document_id === doc.id && j.status === "completed");
-    const picked = state.orderPrinterOverrides[doc.id] || "";
-    const routeText = doc.recommended_printer
-      ? `Auto printer: ${doc.recommended_printer}${doc.routing_reason ? ` (${doc.routing_reason})` : ""}`
-      : (doc.routing_reason || "");
-    const picker = printable && order.automatic_printing_enabled === true && !hasCompleted && printerChoices.length
-      ? `<label class="inline-printer-pick"><span>Printer</span><select data-doc-printer="${esc(doc.id)}" aria-label="Select printer for ${esc(doc.original_name)}"><option value="">Auto (${esc(doc.recommended_printer || "Match at print")})</option>${printerChoices.map(p => `<option value="${esc(p.name)}" ${picked === p.name ? "selected" : ""}>${esc(p.display_name || p.name)} (${roleTag(p.role)})</option>`).join("")}</select></label>`
-      : "";
-    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small>${routeText ? `<small class="printer-route-note ${doc.routing_warning ? "warning" : ""}">${esc(routeText)}</small>` : ""}${picker}</div>
-      ${doc.file_available === false ? '<small class="micro">File expired under shop retention.</small>' : `<button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">${settings.pages_per_sheet ? "Print PDF" : "Download"}</button><button class="btn subtle small" data-doc-original="${esc(doc.id)}">Original</button>`}</div>`;
-  }).join("");
-  const payable = Object.values(order.available_payment_methods || {}).some(Boolean);
-  const pageReview = order.status === "payment_verification" ? `<section class="surface detail-section"><h2>Verify pages and confirm the price</h2><p class="micro">Enter the page count you checked. The server will recalculate the order total and notify the customer before payment.</p>
-    <form class="settings-form" data-page-review>${order.documents.filter((doc) => doc.needs_review).map((doc) => `<label class="field"><span>${esc(doc.original_name)}, verify page count</span><input data-review-pages="${esc(doc.id)}" type="number" min="1" max="${state.settings?.general?.max_pages || 5000}" required></label>`).join("")}
-    <label class="field"><span>Customer payment method</span><select name="payment_method" required>${order.available_payment_methods?.counter ? `<option value="counter">Pay at the counter</option>` : ""}${order.available_payment_methods?.upi ? `<option value="upi">Pay by UPI</option>` : ""}${order.available_payment_methods?.razorpay ? `<option value="razorpay">Pay online using Razorpay</option>` : ""}</select></label>
-    <button class="btn" type="submit" ${payable ? "" : "disabled"}>Confirm count and final price</button></form>
-    ${payable ? "" : ownerNotice("Turn on counter or UPI payment in Customer orders settings before confirming a price.", "error")}</section>` : "";
-  const needsBinding = job => bindingRequired(order.documents.find(doc => doc.id === job.document_id)?.settings);
-  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => {
-    const jobPrinter = job.target_printer || job.predicted_printer || "";
-    const jobPrinterControl = job.method === "automatic" && ["queued", "paused"].includes(job.status) && ownerCan("printing.approve") && printerChoices.length
-      ? `<select class="job-printer-select" data-job-printer-change="${esc(job.id)}" aria-label="Change printer for ${esc(job.original_name)}"><option value="" ${!job.target_printer ? "selected" : ""}>Auto (${esc(job.predicted_printer || "Match on claim")})</option>${printerChoices.map(p => `<option value="${esc(p.name)}" ${job.target_printer === p.name ? "selected" : ""}>${esc(p.display_name || p.name)} (${roleTag(p.role)})</option>`).join("")}</select>`
-      : "";
-    return `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}${jobPrinter ? ` · Printer: ${esc(jobPrinter)}` : ""}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small>${job.routing_reason ? `<small class="micro">${esc(job.routing_reason)}</small>` : ""}${needsBinding(job) ? '<small class="binding-required">Binding required before completion</small>' : ""}</div>${jobPrinterControl}${statusBadge(job.status)}
-    ${job.status === "queued" && job.method === "manual" ? `<button class="btn secondary small" data-manual-start="${job.id}">Mark printing</button>` : ""}
-    ${["printing", "queued"].includes(job.status) && job.method === "manual" ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Mark printed"}</button>` : ""}
-    ${job.status === "failed" ? `<button class="btn secondary small" data-retry-method="${job.method}" data-retry-job="${job.id}">Retry ${job.method}</button>` : ""}
-    ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="printed" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm printed"}</button><button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="not_printed">Confirm not printed</button>` : ""}
-    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm physical print"}</button>` : ""}</div>`;
-  }).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
-  const statuses = permittedTicketStages(order).map(status => `<option value="${status}">${esc(orderStateLabel(status))}</option>`).join("");
-  const jobsStarted = order.print_jobs.some((job) => ["claimed", "downloading", "submitting", "submitted", "spooler_reported", "printing", "completed"].includes(job.status));
-  const canCancel = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing", "failed"].includes(order.status) && !jobsStarted;
-  const claim = order.status === "awaiting_payment" && order.payments.find(payment => payment.claimed_at && payment.status === "pending");
-  const chat = window.AccountPages.whatsappUrl(order.customer_phone, `${state.owner.shop.name}: ${{ completed: "your prints are ready to collect.", ready_for_collection: "your prints are ready to collect.", awaiting_payment: `your order total is ${money(order.total_paise)}. Please pay so we can start printing.`, cancelled: "your print order was cancelled." }[order.status] || "we have a question about your print order."} Ticket ${order.ticket}.`);
-  ownerContent(`<div class="detail-actions"><button class="btn subtle small" data-back-orders>Back to results</button><button class="btn secondary small" data-refresh-order>Refresh ticket</button></div>
-    <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
-      <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(order.payment_method === "upi" ? "UPI" : pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${order.status === "payment_verification" ? "Awaiting page review" : periodMoney(order.total_paise)}</dd>${order.plan_usage ? `<dt>Counts in your plan as</dt><dd>1 order, ${countOf(order.plan_usage.pages, "page")}</dd>` : ""}</dl>
-      ${claim ? `<div class="notice" role="status"><span><strong>The customer says they paid ${money(claim.amount_paise)} by UPI${claim.customer_reference ? `, transaction ${esc(claim.customer_reference)}` : ""}.</strong> Check that it arrived in your UPI app before you confirm.</span></div>` : ""}
-      <div class="detail-actions">${["counter", "upi"].includes(order.payment_method) && order.status === "awaiting_payment" && order.payment_status === "pending" ? (order.payment_method === "upi" ? ["upi", "cash"] : ["cash", "upi"]).map((method, index) => `<button class="btn ${index ? "secondary" : "accent"}" data-counter-paid="${method}">${method === "upi" ? "UPI received" : "Cash received"}</button>`).join("") : ""}
-        ${chat ? `<a class="btn secondary" href="${esc(chat)}" target="_blank" rel="noopener">Message on WhatsApp</a>` : ""}
-        ${printable && order.documents.some(d => !order.print_jobs.some(j => j.document_id === d.id && j.status === "completed")) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Create manual print jobs</button>${order.automatic_printing_enabled === true ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Approve automatic jobs</button>` : ""}` : ""}
-        ${printable && order.print_jobs.some(job => job.status === "completed") ? `<button class="btn secondary small" data-create-print="manual" data-confirm-reprint="true">Request intentional reprint</button>` : ""}
-        ${canCancel ? `<button class="btn danger small" data-cancel-order>Cancel order</button>` : ""}</div>
-      <div class="detail-section"><h2>Uploaded documents</h2>${docs || emptyState("Documents unavailable", "No documents are attached to this order.")}</div>
-      </section>${pageReview}<section class="surface detail-section"><h2>Print jobs</h2>${jobs}</section>
-      <section class="surface detail-section"><h2>Order progress</h2>${statuses && ownerCan("orders.manage") ? `<form class="action-row" data-order-status><label class="field"><span class="sr-only">Status</span><select name="status" required><option value="">Choose next stage</option>${statuses}</select></label><button class="btn secondary" type="submit">Update status</button></form>` : '<p class="micro">No manual stage change is available for this ticket and account.</p>'}</section></div>
-      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(receivedBy(payment))}, ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "Confirmed by staff")}, ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
-      ${order.payment_status === "paid" ? `<button class="btn secondary small" data-refund-order>Issue or record refund</button>` : ""}</section>
-      <section class="surface detail-section"><h2>Ticket price breakdown</h2>${priceReceipt(order.pricing_snapshot)}</section></aside></div>`);
-  document.querySelector("[data-back-orders]")?.addEventListener("click", () => { state.selectedOrder = null; void loadOwnerView(); });
-  document.querySelector("[data-refresh-order]")?.addEventListener("click", () => void loadOwnerView());
-  document.querySelectorAll("[data-doc-printer]").forEach((select) => select.addEventListener("change", () => {
-    if (select.value) state.orderPrinterOverrides[select.dataset.docPrinter] = select.value;
-    else delete state.orderPrinterOverrides[select.dataset.docPrinter];
-  }));
-  document.querySelectorAll("[data-job-printer-change]").forEach((select) => select.addEventListener("change", () => {
-    void mutateOrder(`/api/admin/print-jobs/${select.dataset.jobPrinterChange}/printer`, "POST", { printer: select.value || null }, select.value ? `Printer set to ${select.value}.` : "Printer returned to automatic routing.");
-  }));
-  document.querySelectorAll("[data-counter-paid]").forEach(button => button.addEventListener("click", () => {
-    if (button.dataset.counterPaid === "upi" && !confirm(`Is ${money(order.total_paise)} in your UPI account? Only confirm after you have seen it in your own UPI app.`)) return;
-    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", { method: button.dataset.counterPaid }, "Payment recorded.");
-  }));
-  document.querySelectorAll("[data-doc-preview]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docPreview, true)));
-  document.querySelectorAll("[data-doc-original]").forEach(button => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docOriginal, false, true)));
-  document.querySelectorAll("[data-doc-download]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docDownload, false)));
-  document.querySelectorAll("[data-create-print]").forEach((button) => button.addEventListener("click", () => void createPrintJobs(orderId, button.dataset.createPrint, button.dataset.confirmReprint === "true", button.dataset.confirmRetry === "true")));
-  document.querySelectorAll("[data-manual-start]").forEach((button) => button.addEventListener("click", () => void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualStart}/state`, "POST", { status: "printing" }, "Print marked as started.")));
-  document.querySelectorAll("[data-manual-done]").forEach((button) => button.addEventListener("click", () => {
-    const required = button.dataset.bindingRequired === "true";
-    if (confirm(bindingConfirmation(required))) void mutateOrder(`/api/admin/print-jobs/${button.dataset.manualDone}/confirm`, "POST", {binding_confirmed: required}, required ? "Print and binding confirmed." : "Physical print confirmed.");
-  }));
-  document.querySelectorAll("[data-confirm-job]").forEach((button) => button.addEventListener("click", () => {
-    const required = button.dataset.bindingRequired === "true";
-    if (confirm(bindingConfirmation(required))) void mutateOrder(`/api/admin/print-jobs/${button.dataset.confirmJob}/confirm`, "POST", {binding_confirmed: required}, required ? "Print and binding confirmed." : "Physical print confirmed.");
-  }));
-  document.querySelectorAll("[data-resolve-job]").forEach((button) => button.addEventListener("click", () => void resolvePrintJob(button.dataset.resolveJob, button.dataset.resolveResult, button.dataset.bindingRequired === "true")));
-  document.querySelectorAll("[data-retry-method]").forEach((button) => button.addEventListener("click", () => {
-    if (confirm(`Create a new ${button.dataset.retryMethod} attempt? Check first that the earlier attempt did not print.`)) {
-      void createPrintJobs(orderId, button.dataset.retryMethod, false, true);
-    }
-  }));
-  document.querySelector("[data-cancel-order]")?.addEventListener("click", () => {
-    const text = order.payment_status === "paid"
-      ? "Cancel this order? Its payment will remain collected; record a refund separately. Queued, unstarted jobs will be stopped."
-      : "Cancel this order? The ticket will remain available for the customer.";
-    if (confirm(text)) {
-      void mutateOrder(`/api/admin/orders/${orderId}`, "PATCH", { status: "cancelled" }, "Order cancelled.");
-    }
-  });
-  document.querySelector("[data-order-status]")?.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void mutateOrder(`/api/admin/orders/${orderId}`, "PATCH", { status: new FormData(event.currentTarget).get("status") }, "Order status updated.");
-  });
-  document.querySelector("[data-refund-order]")?.addEventListener("click", () => void ensureScript("/static/admin.js").then(() => startRefund(order)));
-  document.querySelector("[data-page-review]")?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget, values = Object.fromEntries([...form.querySelectorAll("[data-review-pages]")].map((input) => [input.dataset.reviewPages, Number(input.value)]));
-    const paymentMethod = new FormData(form).get("payment_method");
-    try {
-      await api(`/api/admin/orders/${orderId}/review`, { method: "POST", body: { page_counts: values, payment_method: paymentMethod } });
-      toast("Page count and final price confirmed. The customer has been notified.", "success");
-      await loadOrderDetail(orderId);
-    } catch (error) { toast(error.message, "error"); }
-  });
-}
-
-async function mutateOrder(path, method, body, message) {
-  if (state.adminMutation) return;
-  const ctx = viewContext("mutation"), orderId = state.selectedOrder;
-  state.adminMutation = true;
-  try {
-    await api(path, { method, body }); toast(message, "success");
-    if (viewCurrent(ctx) && state.selectedOrder === orderId) await loadOwnerView();
-  } catch (error) { toast(error.message, "error"); }
-  finally { state.adminMutation = false; }
-}
-
-async function createPrintJobs(orderId, method, reprintConfirmed = false, retryConfirmed = false) {
-  if (state.adminMutation) return;
-  const ctx = viewContext("create-jobs");
-  const text = `${reprintConfirmed ? "Only proceed if an intentional additional copy is required. " : retryConfirmed ? "Confirm all previous attempts are accounted for and incomplete documents have not already printed. Completed documents will be skipped. " : "Already completed documents will be skipped. "}${method === "automatic"
-    ? "Approve the Print Agent to send these paid documents to the selected printer. Review any color or large-job warning and confirm the correct printer and print settings."
-    : "Create manual print jobs. You will still need to open each document and confirm when it physically prints."}`;
-  if (!confirm(text)) return;
-  state.adminMutation = true;
-  try {
-    const overrides = method === "automatic" && Object.keys(state.orderPrinterOverrides || {}).length ? state.orderPrinterOverrides : undefined;
-    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed, confirm_retry: retryConfirmed, printer_overrides: overrides } });
-    toast(`${result.jobs.length} print job${result.jobs.length === 1 ? "" : "s"} queued.`, "success");
-    if (viewCurrent(ctx)) await loadOwnerView();
-  } catch (error) { toast(error.message, "error"); }
-  finally { state.adminMutation = false; }
-}
-
-async function resolvePrintJob(jobId, result, required = false) {
-  const message = result === "printed"
-    ? bindingConfirmation(required)
-    : "Confirm that the spooler has no matching job. This will allow a safe retry.";
-  if (!confirm(message)) return;
-  try { await api(`/api/admin/print-jobs/${jobId}/resolve`, { method: "POST", body: { result, binding_confirmed: result === "printed" && required } }); await loadOrderDetail(state.selectedOrder); }
-  catch (error) { toast(error.message, "error"); }
-}
-
-async function openAdminDocument(orderId, documentId, preview, original = false) {
-  const ctx = viewContext("preview");
-  try {
-    const blob = await fetchFile(`/api/admin/orders/${encodeURIComponent(orderId)}/documents/${encodeURIComponent(documentId)}/${original ? "original" : "print"}`, {
-      credentials: "same-origin", headers: { "X-Shop-Slug": state.owner.shop.slug }, cache: "no-store",
-    }, "Document could not be opened.");
-    if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
-    const url = URL.createObjectURL(blob);
-    if (!preview) {
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = "print-document" + (blob.type === "application/pdf" ? ".pdf" : blob.type === "image/png" ? ".png" : blob.type === "image/jpeg" ? ".jpg" : ""); anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      return;
-    }
-    showModal("Document preview", `<p class="micro">For a prepared print PDF, set Pages per sheet to 1 in your print dialog. Match the order’s copies, paper and single/double-sided options; for landscape duplex use short-edge binding.</p><iframe class="document-preview" title="Private document preview" src="${url}"></iframe><div class="detail-actions"><button class="btn secondary" data-modal-print>Open print dialog</button><button class="btn" data-modal-close>Done</button></div>`, () => URL.revokeObjectURL(url));
-    document.querySelector("[data-modal-print]")?.addEventListener("click", () => {
-      const frame = document.querySelector(".document-preview");
-      try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch { toast("Use the browser preview's print command.", "error"); }
-    });
-
-  } catch (error) { toast(error.message, "error"); }
-}
-
-function jobInGroup(job, group) {
-  if (group === "history") return ["completed", "cancelled"].includes(job.status);
-  if (group === "check") return ["failed", "paused", "submitting", "submitted", "spooler_reported"].includes(job.status);
-  return group === "all" || !["completed", "cancelled"].includes(job.status);
-}
-
-const planPrice = paise => paise % 100 ? money(paise) : `₹${periodCount(paise / 100)}`;
-const planDate = (iso, year = true) => iso ? new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", ...(year ? { year: "numeric" } : {}), timeZone: "Asia/Kolkata" }).format(new Date(iso.length === 10 ? iso + "T12:00:00+05:30" : iso)) : "—";
-const countOf = (n, word) => `${periodCount(n)} ${word}${n === 1 ? "" : "s"}`;
-function usageMeter(u, kind) {
-  const percent = u[`${kind}_percent`], used = u[`${kind}s`], limit = u[`${kind}_limit`], near = percent >= Math.max(u.order_percent, u.page_percent);
-  return `<div class="usage-meter"><p><strong>${periodCount(used)}</strong> of ${countOf(limit, kind)}</p><svg class="usage-bar ${near ? esc(u.level) : ""}" aria-hidden="true"><rect width="100%" height="8" rx="4"/><rect class="usage-fill" width="${Math.min(100, percent)}%" height="8" rx="4"/></svg></div>`;
-}
-function usageMessage(u) {
-  if (u.level === "paused") return ["error", "New customer orders are paused. Orders already placed are not affected. Upgrade or add extra orders to open again."];
-  if (u.level === "full") return ["warning", `You have reached your ${u.page_percent > u.order_percent ? "page" : "order"} limit. New orders will pause soon.`];
-  if (u.status === "due") return ["warning", `Your ${u.plan_name} plan has ended. Pay by ${planDate(u.ends_at)} to keep it; after that you move to the Free plan.`];
-  if (u.level === "warning") return ["warning", `You have used ${Math.max(u.order_percent, u.page_percent)}% of your ${u.page_percent > u.order_percent ? "pages" : "orders"} for this month.`];
-  return null;
-}
-function planUsageStrip(u) {
-  const message = usageMessage(u);
-  return `<section class="surface usage-strip ${message ? "attention" : ""}" aria-label="Plan and usage"><div><strong>${esc(u.status === "trial" ? "Free month" : `${u.plan_name} plan`)}</strong><p>${esc(message ? message[1] : `Resets on ${planDate(u.resets_at, false)}.`)}</p></div>${usageMeter(u, "order")}${usageMeter(u, "page")}<button type="button" class="${message ? "btn accent small" : "counter-link"}" data-counter-view="billing">${message ? "See plans" : "Plan & usage"}</button></section>`;
 }
 
 function showModal(title, content, cleanup = null) {
@@ -1968,9 +1175,7 @@ function startApplication() {
     clearInterval(state.ownerPoll);
     // Alerts keep running on every screen and in a background tab.
     clearInterval(state.alertPoll);
-    if (location.pathname !== "/platform") {
-      state.alertPoll = setInterval(() => { if (typeof refreshNotifications === "function") void refreshNotifications(); }, 15000);
-    }
+    if (location.pathname !== "/platform") state.alertPoll = setInterval(() => void refreshNotifications(), 15000);
     state.ownerPoll = setInterval(() => {
       if(location.pathname==="/platform"){
         if(state.owner?.user?.global_role==="super_admin"&&!state.modal&&!document.hidden&&!document.activeElement?.closest("input,select,textarea,button,a,[tabindex='0']"))void window.PlatformConsole.load();
@@ -1981,9 +1186,9 @@ function startApplication() {
       void loadOwnerView().finally(() => { state.pollBusy = false; });
     }, location.pathname === "/platform" ? 30000 : 15000);
   } else if (location.pathname === "/signup") {
-    void ensureScript("/static/account.js").then(() => window.AccountPages.renderSignup());
+    window.AccountPages.renderSignup();
   } else if (location.pathname === "/reset") {
-    void ensureScript("/static/account.js").then(() => window.AccountPages.renderReset());
+    window.AccountPages.renderReset();
   } else if (location.pathname.startsWith("/track")) {
     void renderTrackingPage();
     clearInterval(state.trackPoll);

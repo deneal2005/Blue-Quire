@@ -125,9 +125,12 @@ class SecurityTests(unittest.TestCase):
 
     def test_legacy_scrypt_upgrades_on_verified_login(self):
         salt = bytes.fromhex("01" * 16)
-        legacy = "scrypt$16384$8$1$" + salt.hex() + "$" + hashlib.scrypt(
-            PASSWORD.encode(), salt=salt, n=16384, r=8, p=1, dklen=64,
-        ).hex()
+        for n, p in ((16384, 1), (32768, 3)):
+            with self.subTest(n=n):
+                self.check_upgrade(f"scrypt${n}$8${p}$" + salt.hex() + "$" + hashlib.scrypt(
+                    PASSWORD.encode(), salt=salt, n=n, r=8, p=p, dklen=64, maxmem=64 * 1024 * 1024).hex())
+
+    def check_upgrade(self, legacy):
         conn = connect()
         try:
             conn.execute("UPDATE users SET password_hash=? WHERE id=?", (legacy, self.owner))
@@ -137,7 +140,7 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT password_hash FROM users WHERE id=?", (self.owner,)).fetchone()[0], legacy)
             self.login()
             upgraded = conn.execute("SELECT password_hash FROM users WHERE id=?", (self.owner,)).fetchone()[0]
-            self.assertTrue(upgraded.startswith("$argon2id$"))
+            self.assertTrue(upgraded.startswith("$argon2id$v=19$m=47104,t=2,p=1$"))
             self.assertNotEqual(upgraded, legacy)
         finally:
             conn.close()
@@ -380,6 +383,16 @@ class SecurityTests(unittest.TestCase):
             self.assertIn(b" 400 ", raw(malformed).split(b"\r\n", 1)[0])
         with patch.multiple(config, ENV="production", PUBLIC_BASE_URL="https://copera.example.test"):
             self.assertIn(b" 421 ", raw(b"GET / HTTP/1.1\r\nHost: evil.test\r\n\r\n").split(b"\r\n", 1)[0])
+            with patch.object(config, "VERCEL", True):
+                moved = raw(b"GET /?shop=demo HTTP/1.1\r\nHost: blue-quire-abc.vercel.app\r\n\r\n")
+                self.assertIn(b" 307 ", moved.split(b"\r\n", 1)[0])
+                self.assertIn(b"\r\nLocation: https://copera.example.test/?shop=demo\r\n", moved)
+                for request in (b"GET /api/public/default-shop", b"POST /"):
+                    refused = raw(request + b" HTTP/1.1\r\nHost: blue-quire-abc.vercel.app\r\n\r\n")
+                    self.assertIn(b" 421 ", refused.split(b"\r\n", 1)[0])
+                    self.assertNotIn(b"Location:", refused)
+                same = raw(b"GET /?shop=demo HTTP/1.1\r\nHost: copera.example.test\r\n\r\n")
+                self.assertIn(b" 200 ", same.split(b"\r\n", 1)[0])
             result = raw(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             self.assertIn(b" 200 ", result.split(b"\r\n", 1)[0])
             self.assertIn(b'"status":"ok"', result)

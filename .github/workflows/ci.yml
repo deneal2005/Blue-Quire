@@ -24,11 +24,14 @@ jobs:
           persist-credentials: false
       - name: Check frontend JavaScript and behavior
         run: |
-          node --check static/app.js
-          node --check static/admin.js
-          node --check static/account.js
-          node --check static/platform.js
+          for script in static/*.js; do node --check "$script"; done
           node tests/frontend.test.cjs
+      - name: Check Python packages for known security problems
+        run: |
+          python3 -m venv /tmp/audit
+          /tmp/audit/bin/pip install --quiet pip-audit==2.10.1
+          # CVE-2026-137940 is in Pillow's ImageMath, which this app never uses. No fixed release exists yet.
+          /tmp/audit/bin/pip-audit --strict -r requirements.txt --ignore-vuln CVE-2026-137940
       - name: Validate Compose and build Python/Poppler test image
         run: |
           cp .env.example .env
@@ -159,7 +162,7 @@ jobs:
             sleep 1
           done
           test "$healthy" = true
-          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/signup", "/reset", "/api/health/live", "/static/account.js", "/static/admin.js", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
+          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/signup", "/reset", "/api/live", "/api/health/live", "/api/health/ready", "/static/account.js", "/static/workspace.js", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
           docker stop --time 45 copera-ci-smoke
       - name: Exercise the actual browser customer and admin flow
         run: |

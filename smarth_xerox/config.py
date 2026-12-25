@@ -67,6 +67,9 @@ SESSION_IDLE_MINUTES = int(os.getenv("SMX_SESSION_IDLE_MINUTES", "240"))
 TRANSFER_CHUNK_BYTES = 4_000_000
 # Forwarded client IPs are ignored unless the immediate peer is explicitly trusted.
 TRUSTED_PROXY_CIDRS = os.getenv("SMX_TRUSTED_PROXY_CIDRS", "")
+# File checks and print layouts use much memory, so only a few run at once. Others wait a moment.
+UPLOAD_WORKERS = int(os.getenv("SMX_UPLOAD_WORKERS", "4" if VERCEL else "2"))
+LAYOUT_WORKERS = int(os.getenv("SMX_LAYOUT_WORKERS", "2"))
 MAX_HTTP_WORKERS = int(os.getenv("SMX_MAX_HTTP_WORKERS", "32"))
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("SMX_REQUEST_TIMEOUT_SECONDS", "20"))
 MAX_ACTIVE_DRAFTS_PER_SHOP = int(os.getenv("SMX_MAX_ACTIVE_DRAFTS_PER_SHOP", "200"))
@@ -149,6 +152,8 @@ def validate_runtime() -> None:
         raise ValueError("SMX_PORT must be between 1 and 65535.")
     if not 1 <= MAX_HTTP_WORKERS <= 128:
         raise ValueError("SMX_MAX_HTTP_WORKERS must be in 1–128.")
+    if not 1 <= UPLOAD_WORKERS <= 32 or not 1 <= LAYOUT_WORKERS <= 32:
+        raise ValueError("SMX_UPLOAD_WORKERS and SMX_LAYOUT_WORKERS must be in 1–32.")
     if not 5 <= REQUEST_TIMEOUT_SECONDS <= 120:
         raise ValueError("SMX_REQUEST_TIMEOUT_SECONDS must be in 5–120.")
     if not 1 <= DB_POOL_MAX <= 256 or not 1 <= DB_POOL_IDLE <= DB_POOL_MAX:
