@@ -7,40 +7,19 @@ import re
 import signal
 import socket
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import urlsplit
 
-from smarth_xerox import config
+from smarth_xerox import assets, config
 from smarth_xerox.http_app import Application, Response, json_response
 from smarth_xerox.retention import cleanup_expired
+from smarth_xerox.telemetry import JsonLines, route_name
 
-STATIC = Path(__file__).resolve().parent / "static"
 UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/parts|/[a-f0-9-]{36}/replace)?/?")
-UPLOAD_SLOTS = threading.BoundedSemaphore(2)
-ASSETS = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/platform": ("platform.html", "text/html; charset=utf-8"),
-    "/pricing": ("pricing.html", "text/html; charset=utf-8"),
-    "/admin": ("index.html", "text/html; charset=utf-8"),
-    "/signup": ("index.html", "text/html; charset=utf-8"),
-    "/reset": ("index.html", "text/html; charset=utf-8"),
-    "/track": ("index.html", "text/html; charset=utf-8"),
-    "/legal": ("legal.html", "text/html; charset=utf-8"),
-    "/static/legal.css": ("legal.css", "text/css; charset=utf-8"),
-    "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/static/account.js": ("account.js", "text/javascript; charset=utf-8"),
-    "/static/platform.js": ("platform.js", "text/javascript; charset=utf-8"),
-    "/static/platform.css": ("platform.css", "text/css; charset=utf-8"),
-    "/static/pricing.css": ("pricing.css", "text/css; charset=utf-8"),
-    "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
-    "/static/icon.svg": ("icon.svg", "image/svg+xml; charset=utf-8"),
-    "/static/brand-64.png": ("brand-64.png", "image/png"),
-    "/static/brand-192.png": ("brand-192.png", "image/png"),
-    "/static/brand-512.png": ("brand-512.png", "image/png"),
-    "/static/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
-}
+UPLOAD_SLOTS = threading.BoundedSemaphore(config.UPLOAD_WORKERS)
+UPLOAD_WAIT_SECONDS = 5
 application: Application | None = None
 LOGGER = logging.getLogger("copera.http")
 
@@ -127,25 +106,19 @@ class RequestHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         self.request.settimeout(config.REQUEST_TIMEOUT_SECONDS)
         self.request_id = uuid.uuid4().hex
+        self.began = time.perf_counter()
         super().setup()
 
     def log_request(self, code="-", size="-") -> None:
         # Never log a raw target, query, cookie, bearer credential, or customer IP.
         method = self.command if self.command in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE") else "OTHER"
-        route = "other"
         try:
-            path = urlsplit(self.path).path
-            if path in ASSETS:
-                route = "asset"
-            else:
-                parts = path.strip("/").split("/")
-                if len(parts) >= 2 and parts[0] == "api" and parts[1] in (
-                    "public", "auth", "admin", "super-admin", "agent", "payments", "webhooks", "health"
-                ):
-                    route = f"api/{parts[1]}"
+            route = route_name(urlsplit(self.path).path)
         except (ValueError, AttributeError):
-            pass
-        LOGGER.info("request_id=%s method=%s route=%s status=%s", self.request_id, method, route, code)
+            route = "other"
+        LOGGER.info("request", extra={"fields": {
+            "request_id": self.request_id, "method": method, "route": route, "status": int(code),
+            "duration_ms": round((time.perf_counter() - self.began) * 1000, 1)}})
 
     def log_message(self, format_string: str, *args) -> None:
         # BaseHTTPRequestHandler may pass an untrusted request line in error messages.
@@ -206,10 +179,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise RequestRejected(400, "invalid_host", "The request Host header is invalid.")
         # Plain loopback health checks remain usable in production. All user-facing
         # routes use the public canonical host, even when incoming TLS terminates at a proxy.
-        health = path == "/api/health" and self.command in ("GET", "HEAD")
+        health = path in ("/api/health", "/api/live") and self.command in ("GET", "HEAD")
         if config.is_public() and not health:
             if host_origin != config.origin_tuple(config.PUBLIC_BASE_URL):
-                if config.VERCEL and self.command in ("GET", "HEAD") and path in ASSETS:
+                if config.VERCEL and self.command in ("GET", "HEAD") and path in assets.ROUTES:
                     # Vercel gives every deployment its own address. Send its visitors to the real
                     # site. The target host is always ours, never taken from the request.
                     raise RequestRejected(307, "moved", "Blue Quire is at its public address.",
@@ -221,26 +194,26 @@ class RequestHandler(BaseHTTPRequestHandler):
         try:
             route = self._validate_target()
             length = self._body_length(method, route)
-            asset = ASSETS.get(route)
-            if asset and method in ("GET", "HEAD"):
-                name, content_type = asset
-                path = STATIC / name
-                if not path.is_file():
-                    response = json_response(503, {"error": {"code": "ui_unavailable", "message": "Application files are missing."}})
+            if route == "/api/live" and method in ("GET", "HEAD"):
+                # The process answers. /api/health also asks the database.
+                response = json_response(200, {"status": "ok"})
+            elif route in assets.ROUTES and method in ("GET", "HEAD"):
+                content, content_type, headers = assets.load(route, urlsplit(self.path).query)
+                if headers["ETag"] in self.headers.get("If-None-Match", ""):
+                    response = Response(304, b"", content_type, headers)
                 else:
-                    content = path.read_bytes()
-                    if route == "/legal":
-                        from smarth_xerox.legal import render_legal_html
-                        content = render_legal_html(content)
-                    elif route == "/pricing":
-                        from smarth_xerox.pricing_page import render_pricing_html
-                        content = render_pricing_html(content)
-                    response = Response(200, content, content_type, {"Cache-Control": "no-cache"})
-            elif method == "HEAD" and route != "/api/health":
+                    content, encoding = assets.compress(content, content_type, self.headers.get("Accept-Encoding", ""))
+                    response = Response(200, content, content_type, {**headers, **encoding})
+            elif method == "HEAD" and route not in ("/api/health", "/api/live"):
                 # Do not turn a HEAD into a potentially state-changing agent GET.
                 response = json_response(405, {"error": {"code": "method_not_allowed", "message": "HEAD is not supported for this route."}})
             else:
                 response = self._dispatch("GET" if method == "HEAD" else method, length)
+                # Sign-in answers carry secrets, whose length compression could reveal.
+                if response.status == 200 and not route.startswith("/api/auth/"):
+                    response.body, encoding = assets.compress(response.body, response.content_type,
+                                                              self.headers.get("Accept-Encoding", ""), fast=True)
+                    response.headers = {**response.headers, **encoding}
         except RequestRejected as error:
             self.close_connection = True
             response = json_response(error.status, {"error": {"code": error.code, "message": error.message}}, error.headers)
@@ -269,7 +242,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method: str, length: int):
         upload = method == "POST" and bool(UPLOAD_PATH.fullmatch(urlsplit(self.path).path))
-        if upload and not UPLOAD_SLOTS.acquire(blocking=False):
+        if upload and not UPLOAD_SLOTS.acquire(timeout=UPLOAD_WAIT_SECONDS):
             self.close_connection = True
             return json_response(503, {"error": {"code": "upload_busy", "message": "The shop is checking other files. Try again shortly."}}, {"Retry-After": "3"})
         try:
@@ -336,7 +309,9 @@ class RequestRejected(Exception):
 
 def main() -> None:
     global application
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    output = logging.StreamHandler()
+    output.setFormatter(JsonLines())
+    logging.basicConfig(level=logging.INFO, handlers=[output])
     config.validate_runtime()
     from smarth_xerox.legal import validate_legal_launch
     validate_legal_launch()

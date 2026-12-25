@@ -60,7 +60,7 @@ class PricingTests(unittest.TestCase):
 
 
 class SecurityTests(unittest.TestCase):
-    def test_scrypt_password_hash_is_salted_and_verifiable(self):
+    def test_password_hash_is_salted_and_verifiable(self):
         first, second = password_hash("correct horse battery staple"), password_hash("correct horse battery staple")
         self.assertNotEqual(first, second)
         self.assertTrue(verify_password("correct horse battery staple", first))

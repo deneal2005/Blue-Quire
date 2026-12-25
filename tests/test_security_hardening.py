@@ -125,9 +125,12 @@ class SecurityTests(unittest.TestCase):
 
     def test_legacy_scrypt_upgrades_on_verified_login(self):
         salt = bytes.fromhex("01" * 16)
-        legacy = "scrypt$16384$8$1$" + salt.hex() + "$" + hashlib.scrypt(
-            PASSWORD.encode(), salt=salt, n=16384, r=8, p=1, dklen=64,
-        ).hex()
+        for n, p in ((16384, 1), (32768, 3)):
+            with self.subTest(n=n):
+                self.check_upgrade(f"scrypt${n}$8${p}$" + salt.hex() + "$" + hashlib.scrypt(
+                    PASSWORD.encode(), salt=salt, n=n, r=8, p=p, dklen=64, maxmem=64 * 1024 * 1024).hex())
+
+    def check_upgrade(self, legacy):
         conn = connect()
         try:
             conn.execute("UPDATE users SET password_hash=? WHERE id=?", (legacy, self.owner))
@@ -137,7 +140,7 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT password_hash FROM users WHERE id=?", (self.owner,)).fetchone()[0], legacy)
             self.login()
             upgraded = conn.execute("SELECT password_hash FROM users WHERE id=?", (self.owner,)).fetchone()[0]
-            self.assertTrue(upgraded.startswith("scrypt$32768$8$3$"))
+            self.assertTrue(upgraded.startswith("$argon2id$v=19$m=47104,t=2,p=1$"))
             self.assertNotEqual(upgraded, legacy)
         finally:
             conn.close()
