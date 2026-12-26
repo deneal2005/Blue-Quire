@@ -150,6 +150,12 @@ const ticket = evaluate(`counterTicketRows([{id:"a",ticket:"TEST",customer_name:
 assert.match(ticket,/&lt;svg&gt;/);
 assert.match(ticket,/Price in review/);
 assert.doesNotMatch(ticket,/₹0/);
+const pendingTickets = evaluate(`counterTicketRows([
+  {id:"b",ticket:"CASH-1",customer_name:"Asha",document_count:1,status:"awaiting_payment",payment_status:"pending",payment_method:"counter",payment_claimed:0,total_paise:400},
+  {id:"c",ticket:"UPI-1",customer_name:"Ravi",document_count:1,status:"awaiting_payment",payment_status:"pending",payment_method:"upi",payment_claimed:1,payment_reference:"412345678901",total_paise:1000}
+])`);
+assert.match(pendingTickets, /Cash pending/);
+assert.match(pendingTickets, /Verify UPI · 412345678901/);
 assert.equal(evaluate('jobInGroup({status:"failed"},"work") && jobInGroup({status:"submitted"},"check") && !jobInGroup({status:"completed"},"work") && jobInGroup({status:"cancelled"},"history")'),true);
 assert.equal(evaluate('activeOrderFilterCount({...cleanOrderFilters(),status:"confirmed",offset:25})'),1);
 const grouped = evaluate('groupedWorkspaceNav(availableOwnerNav(),([id])=>id)');

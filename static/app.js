@@ -858,9 +858,9 @@ async function renderCheckout(reviewNotice = "") {
   const offered = [canUpi && "upi", canCounter && "counter", canOnline && "razorpay"].filter(Boolean);
   if (!offered.includes(state.checkout.method)) state.checkout.method = offered[0] || "";
   const paymentMethods = quote.needs_review ? renderNotice("The shop will check the page count and confirm your final price. No payment is collected yet.") : [
-    canUpi ? `<label class="payment-choice"><input type="radio" name="payment-method" value="upi" ${state.checkout.method === "upi" ? "checked" : ""}><span><strong>Pay now by UPI</strong><small>Pay the shop directly from any UPI app. Printing can start before you arrive.</small></span></label>` : "",
-    canCounter ? `<label class="payment-choice"><input type="radio" name="payment-method" value="counter" ${state.checkout.method === "counter" ? "checked" : ""}><span><strong>Pay at the counter</strong><small>Shop staff will verify payment when you arrive.</small></span></label>` : "",
-    canOnline ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay" ${state.checkout.method === "razorpay" ? "checked" : ""}><span><strong>Pay online</strong><small>UPI, cards, and other methods enabled for the shop.</small></span></label>` : "",
+    canUpi ? `<label class="payment-choice"><input type="radio" name="payment-method" value="upi" ${state.checkout.method === "upi" ? "checked" : ""}><span><strong>Pay now by UPI</strong><small>Pay via QR or UPI app and enter your UTR. Your print request is sent as soon as payment is verified.</small></span></label>` : "",
+    canCounter ? `<label class="payment-choice"><input type="radio" name="payment-method" value="counter" ${state.checkout.method === "counter" ? "checked" : ""}><span><strong>Pay cash at the counter</strong><small>Your order stays Pending until you pay full cash and the shop owner manually accepts &amp; starts printing.</small></span></label>` : "",
+    canOnline ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay" ${state.checkout.method === "razorpay" ? "checked" : ""}><span><strong>Pay online</strong><small>UPI, cards, and netbanking — instant verification sends your print request right away.</small></span></label>` : "",
   ].filter(Boolean).join("");
   const placeButton = `<button class="btn accent full desktop-order-action" type="button" data-place-order ${customerActionDisabled("checkout") ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
   const content = `<div class="customer-main"><div class="customer-content">${renderNotice(reviewNotice)}<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Order details</h2><p>Double-check each file before submitting.</p></div></div>
@@ -1010,22 +1010,42 @@ async function launchRazorpay(order) {
 }
 
 const STATUS_COPY = {
-  awaiting_payment: "Your price is confirmed. Complete payment before the shop starts printing.", payment_verification: "The shop is checking page counts and will confirm your price before payment.",
-  confirmed: "Your order is confirmed and waiting for the shop.", queued: "Your documents are in the print queue.",
-  preparing_documents: "The shop is preparing your documents.", ready_for_printing: "Your order is ready to print.",
-  printing: "Your documents are being printed.", partially_completed: "Some documents are printed; the shop is finishing the rest.",
-  ready_for_collection: "Your order is ready for collection.", completed: "Your documents have finished printing. Confirm pickup with your shop.",
-  cancelled: "This order was cancelled.", failed: "The shop hit a printing problem and is reviewing the order.",
+  awaiting_payment: "Your order is awaiting payment. Print starts only after payment is verified or accepted at the counter.",
+  payment_verification: "The shop is checking page counts and will confirm your price before payment.",
+  confirmed: "Payment verified! Your order is confirmed and waiting for print dispatch.",
+  queued: "Payment verified — your print request has been sent to the queue.",
+  preparing_documents: "Payment verified — the shop is preparing your documents for printing.",
+  ready_for_printing: "Payment verified — your order is ready to print.",
+  printing: "Your documents are being printed.",
+  partially_completed: "Some documents are printed; the shop is finishing the rest.",
+  ready_for_collection: "Your order is ready for collection.",
+  completed: "Your documents have finished printing. Confirm pickup with your shop.",
+  cancelled: "This order was cancelled.",
+  failed: "The shop hit a printing problem and is reviewing the order.",
 };
 
 function upiPanel(order) {
-  if (order.payment_claimed_at && order.payment_status === "pending" && order.status === "awaiting_payment") return renderNotice("Thanks. The shop is checking its UPI app and will confirm your payment here.");
+  const rejectionNotice = order.payment_verification_note
+    ? renderNotice(`Payment not verified: ${order.payment_verification_note}`, "error")
+    : "";
+  if (order.payment_status === "pending" && order.status === "awaiting_payment" && order.payment_method === "counter") {
+    return `${rejectionNotice}${renderNotice(`Cash at counter selected — order stays Pending. Pay ${money(order.total_paise)} in cash at the shop counter; the owner will accept your request and start printing.`)}`;
+  }
+  if (order.payment_claimed_at && order.payment_status === "pending" && order.status === "awaiting_payment") {
+    const submittedRef = order.payment_reference ? ` (UTR ${esc(order.payment_reference)})` : "";
+    const editUtr = order.upi
+      ? `<details class="agent-install-fold"><summary>Update UPI transaction / UTR ID</summary><form data-upi-paid><label class="field"><span>Corrected 6–40 character UTR ID</span><input name="reference" autocomplete="off" maxlength="40" pattern="[A-Za-z0-9]{6,40}" title="6 to 40 letters and numbers" required placeholder="e.g. 412345678901"></label><button class="btn secondary full" type="submit">Update UTR &amp; re-submit</button></form></details>`
+      : "";
+    return `<section class="upi-panel" aria-labelledby="upi-verify-title"><h2 id="upi-verify-title">Waiting for payment verification</h2>${renderNotice(`Payment details submitted${submittedRef}. Your print request will start as soon as payment is verified.`)}${editUtr}</section>`;
+  }
   const upi = order.upi;
-  if (!upi) return order.payment_method === "upi" && order.status === "awaiting_payment" ? renderNotice("UPI is not available right now. Please pay at the counter.") : "";
-  return `<section class="upi-panel" aria-labelledby="upi-title"><h2 id="upi-title">Pay ${money(upi.amount_paise)} by UPI</h2>
+  if (!upi) return order.payment_method === "upi" && order.status === "awaiting_payment" ? `${rejectionNotice}${renderNotice("UPI is not available right now. Please pay cash at the counter.")}` : rejectionNotice;
+  const reqRef = Boolean(state.shop?.require_upi_reference);
+  return `${rejectionNotice}<section class="upi-panel" aria-labelledby="upi-title"><h2 id="upi-title">Pay ${money(upi.amount_paise)} by UPI</h2>
     <a class="btn accent full upi-open" href="${esc(upi.uri)}">Open UPI app</a>${upi.qr ? `<img class="pay-qr" src="${esc(upi.qr)}" alt="UPI payment QR code" width="190" height="190">` : ""}
     <p class="upi-id">To <strong>${esc(upi.upi_id)}</strong> <button type="button" class="btn subtle small" data-copy-upi>Copy</button></p>
-    <form data-upi-paid><label class="field"><span>UPI transaction ID <span class="micro">(optional, helps the shop find it)</span></span><input name="reference" autocomplete="off" maxlength="40" pattern="[A-Za-z0-9]{6,40}" title="Letters and numbers only"></label><button class="btn secondary full" type="submit">I have paid</button></form></section>`;
+    <p class="micro">Order ref: <strong>${esc(upi.txn_ref || order.ticket)}</strong> · After paying, enter your UTR so the shop can verify and send your print job.</p>
+    <form data-upi-paid><label class="field"><span>UPI transaction / UTR ID ${reqRef ? "" : '<span class="micro">(recommended, 6–40 chars)</span>'}</span><input name="reference" autocomplete="off" maxlength="40" pattern="[A-Za-z0-9]{6,40}" title="6 to 40 letters and numbers" ${reqRef ? "required" : ""} placeholder="e.g. 412345678901"></label><button class="btn secondary full" type="submit">I have paid — verify payment</button></form></section>`;
 }
 async function customerOrderAction(order, action, body = {}) {
   const { order: latest } = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/orders/${encodeURIComponent(order.ticket)}/${action}`, { method: "POST", headers: { "X-Tracking-Token": state.trackingToken }, body });
@@ -1039,7 +1059,7 @@ function bindCustomerOrderActions(order) {
     event.preventDefault();
     const button = event.currentTarget.querySelector("[type=submit]"), reference = new FormData(event.currentTarget).get("reference").trim();
     button.disabled = true;
-    try { await customerOrderAction(order, "upi-paid", { reference }); toast("The shop has been told to check your payment.", "success"); }
+    try { await customerOrderAction(order, "upi-paid", { reference }); toast("Payment submitted for verification. Printing begins once verified.", "success"); }
     catch (error) { button.disabled = false; toast(error.message, "error"); }
   });
   document.querySelector("[data-customer-cancel]")?.addEventListener("click", async event => {
@@ -1104,6 +1124,7 @@ async function renderTrackingPage(note = "") {
     state.shopSlug = slug;
     state.trackingToken = token;
     const order = track.order;
+    state.trackStatus = order.status;
     state.paymentUnknown = false;
     const payButton = !!shop?.shop?.online_payment_available && order.status === "awaiting_payment" && order.payment_method === "razorpay" && order.payment_status !== "paid"
       ? `<button class="btn accent" data-track-pay>Pay online</button>` : "";
@@ -1190,9 +1211,18 @@ function startApplication() {
   } else if (location.pathname === "/reset") {
     window.AccountPages.renderReset();
   } else if (location.pathname.startsWith("/track")) {
-    void renderTrackingPage();
-    clearInterval(state.trackPoll);
-    state.trackPoll = setInterval(() => { if (!document.hidden && !state.trackBusy && !state.payPending && !state.paymentUnknown && !document.querySelector("[data-upi-paid] input")?.value && !document.activeElement?.closest("input,button,a,textarea,select") && !document.querySelector("[data-open-track]")) void renderTrackingPage(); }, 15000);
+    const scheduleTrackPoll = () => {
+      clearTimeout(state.trackPoll);
+      const delay = state.trackStatus === "awaiting_payment" ? 4000 : 15000;
+      state.trackPoll = setTimeout(async () => {
+        if (!location.pathname.startsWith("/track")) return;
+        if (!document.hidden && !state.trackBusy && !state.payPending && !state.paymentUnknown && !document.querySelector("[data-upi-paid] input")?.value && !document.activeElement?.closest("input,button,a,textarea,select") && !document.querySelector("[data-open-track]")) {
+          await renderTrackingPage();
+        }
+        scheduleTrackPoll();
+      }, delay);
+    };
+    void renderTrackingPage().finally(scheduleTrackPoll);
   } else {
     void startCustomer();
   }

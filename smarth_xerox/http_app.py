@@ -35,7 +35,8 @@ from .observability import METRICS, SpanKind, emit_alert, extract_context, reque
 from .orders import (cancel_by_customer, create_draft, create_order, draft_documents, find_draft,
                      finalize_page_count_review, quote_draft, update_document_settings, tracking_order)
 from .payments import (PaymentGatewayError, create_razorpay_attempt, mark_counter_paid,
-                       create_refund, process_webhook, report_upi_payment, upi_request, verify_callback)
+                       create_refund, process_webhook, reject_payment_claim, report_upi_payment,
+                       upi_request, verify_callback, verify_upi_webhook)
 from .printing import (add_shop_printer, agent_document, authenticate_agent, auto_configure_printers,
                        claim_next_job, collect_shop_live_printers, create_pairing_code,
                        create_print_jobs, delete_shop_printer, detect_shop_printers, list_agents,
@@ -482,6 +483,25 @@ class Application:
         if (len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "orders"
                 and segments[6] in ("cancel", "upi-paid") and method == "POST"):
             return self._customer_order_action(conn, segments[3], segments[5], segments[6], headers, body)
+        if len(segments) == 5 and segments[:3] == ["api", "public", "shops"] and segments[4] == "upi-webhook" and method == "POST":
+            self._limit([("upi-webhook", remote_ip, 60, 60)])
+            shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (segments[3],)).fetchone()
+            if not shop:
+                raise HttpError(404, "shop_not_found", "Shop not found.")
+            signature = headers.get("X-UPI-Signature") or headers.get("X-Webhook-Signature") or ""
+            try:
+                outcome = verify_upi_webhook(conn, shop["id"], body, signature)
+            except PermissionError as error:
+                raise HttpError(403, "invalid_signature", str(error)) from error
+            except ValueError as error:
+                raise HttpError(422, "invalid_webhook", str(error)) from error
+            if outcome.get("result") == "paid" and outcome.get("order_id"):
+                try:
+                    enqueue("prepare_order_pdfs", {"shop_id": shop["id"], "order_id": outcome["order_id"]},
+                            shop_id=shop["id"], idempotency_key=f"prep:{outcome['order_id']}")
+                except Exception:
+                    pass
+            return json_response(200, {"received": True, **outcome})
         if segments == ["api", "payments", "razorpay", "verify"] and method == "POST":
             return self._verify_payment(conn, headers, body)
         if segments == ["api", "webhooks", "razorpay"] and method == "POST":
@@ -575,6 +595,7 @@ class Application:
             "approved": bool(shop["approved_at"]), "trial": config.ENV.lower() == "trial",
             "pricing_ready": self._pricing_ready(settings), "cash_allowed": general.get("cash_allowed", False),
             "upi_available": bool(general.get("upi_id")),
+            "require_upi_reference": bool(general.get("require_upi_reference", False)),
             "online_payment_available": config.online_checkout_allowed(shop["slug"]),
         }}
         CACHE.set_json(cache_key, payload, ttl_seconds=30)
@@ -1284,10 +1305,15 @@ class Application:
             "  SELECT d.order_id, count(*) AS document_count, coalesce(sum(d.page_count), 0) AS pages "
             "  FROM documents d WHERE d.shop_id = ? AND d.order_id IN (SELECT id FROM page_orders) GROUP BY d.order_id"
             "), claim_stats AS ("
-            "  SELECT DISTINCT p.order_id FROM payments p WHERE p.shop_id = ? "
-            "  AND p.order_id IN (SELECT id FROM page_orders) AND p.claimed_at IS NOT NULL AND p.status = 'pending'"
+            "  SELECT p.order_id, max(p.claimed_at) AS claimed_at, "
+            "  max(CASE WHEN coalesce(p.customer_reference, '') != '' THEN p.customer_reference ELSE NULL END) AS customer_reference, "
+            "  max(p.verification_note) AS verification_note "
+            "  FROM payments p WHERE p.shop_id = ? "
+            "  AND p.order_id IN (SELECT id FROM page_orders) AND p.status = 'pending' GROUP BY p.order_id"
             ") "
-            "SELECT o.*, CASE WHEN c.order_id IS NOT NULL THEN 1 ELSE 0 END AS payment_claimed, "
+            "SELECT o.*, CASE WHEN c.claimed_at IS NOT NULL THEN 1 ELSE 0 END AS payment_claimed, "
+            "c.claimed_at AS payment_claimed_at, c.customer_reference AS payment_reference, "
+            "c.verification_note AS payment_verification_note, "
             "coalesce(ds.document_count, 0) AS document_count, coalesce(ds.pages, 0) AS pages "
             "FROM page_orders o LEFT JOIN doc_stats ds ON ds.order_id = o.id "
             "LEFT JOIN claim_stats c ON c.order_id = o.id ORDER BY o.created_at DESC, o.id DESC",
@@ -1366,7 +1392,7 @@ class Application:
             docs_by_id[doc["id"]] = doc["settings"]
             order["documents"].append(doc)
         order["payments"] = [dict(item) for item in conn.execute(
-            "SELECT id, provider, method, customer_reference, claimed_at, provider_order_id, provider_payment_id, amount_paise, status, created_at, updated_at, paid_at "
+            "SELECT id, provider, method, customer_reference, claimed_at, verified_by, verification_note, provider_order_id, provider_payment_id, amount_paise, status, created_at, updated_at, paid_at "
             "FROM payments WHERE shop_id = ? AND order_id = ? ORDER BY created_at DESC", (shop_id, order_id))]
         order["refunds"] = [dict(item) for item in conn.execute(
             "SELECT id, payment_id, amount_paise, provider_refund_id, status, reason, created_at, processed_at "
@@ -1401,16 +1427,18 @@ class Application:
                 params.extend([cursor[0], cursor[0], cursor[1]])
                 offset = 0
                 sql = (
-                    "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.method, p.customer_reference, p.provider_order_id, "
-                    "p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
+                    "SELECT p.id, p.order_id, o.ticket, o.customer_name, o.payment_method, o.status AS order_status, "
+                    "p.provider, p.method, p.customer_reference, p.claimed_at, p.verified_by, p.verification_note, "
+                    "p.provider_order_id, p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
                     "FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
                     f"WHERE {' AND '.join(clauses)} ORDER BY p.created_at DESC, p.id DESC LIMIT ?"
                 )
                 rows = conn.execute(sql, (*params, limit + 1)).fetchall()
             else:
                 sql = (
-                    "SELECT p.id, p.order_id, o.ticket, o.customer_name, p.provider, p.method, p.customer_reference, p.provider_order_id, "
-                    "p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
+                    "SELECT p.id, p.order_id, o.ticket, o.customer_name, o.payment_method, o.status AS order_status, "
+                    "p.provider, p.method, p.customer_reference, p.claimed_at, p.verified_by, p.verification_note, "
+                    "p.provider_order_id, p.provider_payment_id, p.amount_paise, p.status, p.created_at, p.updated_at, p.paid_at "
                     "FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
                     "WHERE p.shop_id = ? ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?"
                 )
@@ -1418,13 +1446,25 @@ class Application:
             has_more = len(rows) > limit
             payments = [dict(row) for row in rows[:limit]]
             next_cursor = _encode_cursor(payments[-1]["created_at"], payments[-1]["id"]) if has_more and payments else None
+            pending_orders = [dict(row) for row in conn.execute(
+                "SELECT o.id AS order_id, o.ticket, o.customer_name, o.customer_phone, o.payment_method, "
+                "o.total_paise AS amount_paise, o.created_at, p.id AS payment_id, p.claimed_at, "
+                "p.customer_reference, p.verification_note "
+                "FROM orders o LEFT JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
+                "AND p.provider = 'counter' AND p.status = 'pending' "
+                "WHERE o.shop_id = ? AND o.status = 'awaiting_payment' AND o.payment_status = 'pending' "
+                "ORDER BY CASE WHEN p.claimed_at IS NOT NULL THEN 0 WHEN o.payment_method = 'upi' THEN 1 ELSE 2 END, "
+                "coalesce(p.claimed_at, o.created_at) ASC LIMIT 100",
+                (shop["id"],),
+            )]
             refunds = [dict(row) for row in conn.execute(
                 "SELECT r.id, r.payment_id, r.amount_paise, r.provider_refund_id, r.status, r.reason, r.created_at, r.processed_at, "
                 "p.order_id, o.ticket FROM refunds r JOIN payments p ON p.id = r.payment_id AND p.shop_id = r.shop_id "
                 "JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id WHERE r.shop_id = ? "
                 "ORDER BY r.created_at DESC LIMIT 250", (shop["id"],))]
             totals = self._payment_totals(conn, shop["id"])
-            return json_response(200, {"payments": payments, "refunds": refunds, "totals": totals,
+            return json_response(200, {"payments": payments, "pending_orders": pending_orders,
+                                       "refunds": refunds, "totals": totals,
                                        "total": total, "limit": limit, "offset": offset,
                                        "next_cursor": next_cursor, "has_more": has_more})
         if len(segments) == 3 and segments[0] == "orders" and segments[2] == "refunds" and method == "POST":
@@ -1540,8 +1580,14 @@ class Application:
         if len(segments) == 3 and segments[0] == "orders" and segments[2] == "counter-payment" and method == "POST":
             user, shop, _ = self._admin_context(conn, headers, "payments.manage")
             self._csrf(user, headers)
+            payload = self._json(body)
             with atomic(conn):
-                result = mark_counter_paid(conn, shop["id"], segments[1], user["id"], self._json(body).get("method"))
+                result = mark_counter_paid(
+                    conn, shop["id"], segments[1], user["id"],
+                    payload.get("method"),
+                    reference=payload.get("reference"),
+                    accept_and_print=payload.get("accept_and_print") is True,
+                )
             try:
                 enqueue("prepare_order_pdfs", {"shop_id": shop["id"], "order_id": segments[1]},
                         shop_id=shop["id"], idempotency_key=f"prep:{segments[1]}")
@@ -1551,6 +1597,12 @@ class Application:
             # are not part of a payment confirmation response.
             for key in ("tracking_token_hash", "request_hash", "idempotency_key", "source_draft_id"):
                 result.pop(key, None)
+            return json_response(200, {"order": result})
+        if len(segments) == 3 and segments[0] == "orders" and segments[2] == "payment-reject" and method == "POST":
+            user, shop, _ = self._admin_context(conn, headers, "payments.manage")
+            self._csrf(user, headers)
+            payload = self._json(body)
+            result = reject_payment_claim(conn, shop["id"], segments[1], user["id"], payload.get("reason", ""))
             return json_response(200, {"order": result})
         if len(segments) == 3 and segments[0] == "orders" and segments[2] == "print-jobs" and method == "POST":
             user, shop, settings = self._admin_context(conn, headers, "printing.approve")
@@ -1717,13 +1769,19 @@ class Application:
                     "pricing": settings["pricing"],
                     "general": {k: settings["general"][k] for k in ("enabled_paper_sizes", "enabled_add_ons")},
                 }, "shop": {"slug": shop["slug"], "name": shop["name"], "status": shop["status"]}})
+            is_owner = bool(member and member["role"] == "owner")
+            general_view = dict(settings["general"])
+            webhook_configured = bool(general_view.get("upi_webhook_secret"))
+            if not is_owner:
+                general_view["upi_webhook_secret"] = ""
             if config.is_public():
-                settings["general"]["formats"] = [item for item in settings["general"]["formats"]
-                                                   if item in ("pdf", "jpg", "jpeg", "png")]
-            return json_response(200, {"settings": {**settings, "profile": {**settings["profile"], "name": shop["name"]}},
-                                       "shop": {"slug": shop["slug"], "status": shop["status"]},
+                general_view["formats"] = [item for item in general_view["formats"]
+                                           if item in ("pdf", "jpg", "jpeg", "png")]
+            return json_response(200, {"settings": {**settings, "general": general_view, "profile": {**settings["profile"], "name": shop["name"]}},
+                                       "shop": {"slug": shop["slug"], "status": shop["status"], "is_owner": is_owner},
                                        "payments": {"razorpay_configured": config.online_checkout_allowed(shop["slug"]),
-                                                    "webhook_configured": config.online_checkout_allowed(shop["slug"]) and bool(config.RAZORPAY_WEBHOOK_SECRET)}})
+                                                    "webhook_configured": config.online_checkout_allowed(shop["slug"]) and bool(config.RAZORPAY_WEBHOOK_SECRET),
+                                                    "upi_webhook_configured": webhook_configured}})
         if segments == ["settings"] and method == "PUT":
             user, shop, settings = self._admin_context(conn, headers)
             payload = self._json(body)
@@ -1734,16 +1792,23 @@ class Application:
             self._admin_context(conn, headers, required[key])
             self._csrf(user, headers)
             cleaned = self._validate_setting(key, value, settings)
-            old_upi, new_upi = settings["general"].get("upi_id", ""), cleaned.get("upi_id", "") if key == "general" else None
-            if new_upi is not None and new_upi != old_upi:
-                # Customers' money follows this ID, so staff and support cannot redirect it.
+            old_upi = settings["general"].get("upi_id", "")
+            new_upi = cleaned.get("upi_id", "") if key == "general" else None
+            old_secret = settings["general"].get("upi_webhook_secret", "")
+            new_secret = cleaned.get("upi_webhook_secret", "") if key == "general" else None
+            upi_changed = new_upi is not None and new_upi != old_upi
+            secret_changed = new_secret is not None and new_secret != old_secret
+            if upi_changed or secret_changed:
+                # Customers' money follows this ID and webhook secret, so staff and support cannot alter them.
                 member = membership(conn, user["id"], shop["id"])
                 if not member or member["role"] != "owner":
-                    raise HttpError(403, "owner_only", "Only the shop owner can change the UPI ID.")
+                    raise HttpError(403, "owner_only", "Only the shop owner can change the UPI ID or webhook secret.")
             with atomic(conn):
-                if new_upi is not None and new_upi != old_upi:
-                    from .accounts import log_action
+                from .accounts import log_action
+                if upi_changed:
                     log_action(conn, shop["id"], user["id"], "settings.upi_id_changed", "shop_setting", "upi_id", {"from": old_upi, "to": new_upi})
+                if secret_changed:
+                    log_action(conn, shop["id"], user["id"], "settings.upi_webhook_changed", "shop_setting", "upi_webhook_secret", {"configured": bool(new_secret)})
                 save_setting(conn, shop["id"], key, cleaned, user["id"], tuple(DEFAULT_SETTINGS))
                 if key == "profile":
                     conn.execute("UPDATE shops SET name = ? WHERE id = ?", (cleaned.get("name", shop["name"]), shop["id"]))
@@ -1982,7 +2047,16 @@ class Application:
                     raise HttpError(400, "invalid_general", f"{setting.replace('_', ' ').title()} is outside the allowed range.")
             if not isinstance(value.get("cash_allowed"), bool):
                 raise HttpError(400, "invalid_general", "Counter payment must be enabled or disabled.")
+            if not isinstance(value.get("require_upi_reference"), bool):
+                raise HttpError(400, "invalid_general", "Require UPI reference must be enabled or disabled.")
             value["upi_id"] = clean_upi_id(value.get("upi_id", ""))
+            webhook_secret = value.get("upi_webhook_secret", "")
+            if not isinstance(webhook_secret, str):
+                raise HttpError(400, "invalid_general", "UPI webhook secret must be text.")
+            webhook_secret = webhook_secret.strip()
+            if webhook_secret and (len(webhook_secret) < 16 or len(webhook_secret) > 128 or any(ord(ch) < 33 for ch in webhook_secret)):
+                raise HttpError(400, "invalid_general", "UPI webhook secret must be empty or 16-128 non-space characters.")
+            value["upi_webhook_secret"] = webhook_secret
             if value.get("currency") != "INR" or value.get("timezone") != "Asia/Kolkata":
                 raise HttpError(400, "invalid_general", "V1 supports INR and Asia/Kolkata time only.")
             formats = value.get("formats")

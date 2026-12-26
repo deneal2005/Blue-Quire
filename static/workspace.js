@@ -327,11 +327,14 @@ function counterTicketRows(orders, summary = false) {
   return `<ol class="counter-ticket-list ${summary ? "compact" : ""}" aria-label="${summary ? "Newest tickets" : "Matching tickets"}">${orders.map(o => {
     const amount = o.status === "payment_verification" ? "Price in review" : periodMoney(o.total_paise);
     const count = Number.isSafeInteger(o.document_count) ? periodCount(o.document_count) + (o.document_count === 1 ? " file" : " files") : "";
+    const payNote = o.payment_claimed
+      ? (o.payment_reference ? `Verify UPI · ${o.payment_reference}` : "Check UPI payment")
+      : (o.payment_method === "counter" && o.status === "awaiting_payment" ? "Cash pending" : pretty(o.payment_status));
     return `<li><button type="button" data-ticket-open="${esc(o.id)}" class="counter-ticket" aria-label="Open order ${esc(o.ticket)}">
       <span class="ticket-ident"><strong>${esc(o.ticket)}</strong><small>${esc(o.customer_name || "Walk-in customer")}${!summary && o.customer_phone ? " · " + esc(o.customer_phone) : ""}</small></span>
       <span class="ticket-timing"><small>${esc(dateTime(o.created_at))} IST</small>${count ? `<small>${esc(count)}</small>` : ""}</span>
       <span class="ticket-state"><span class="status-badge ${esc(o.status)}">${esc(orderStateLabel(o.status))}</span></span>
-      <span class="ticket-value"><strong>${esc(amount)}</strong><small>${o.payment_claimed ? "Check UPI payment" : esc(pretty(o.payment_status))}</small></span><span class="ticket-chevron" aria-hidden="true">›</span>
+      <span class="ticket-value"><strong>${esc(amount)}</strong><small>${esc(payNote)}</small></span><span class="ticket-chevron" aria-hidden="true">›</span>
     </button></li>`;
   }).join("")}</ol>`;
 }
@@ -595,13 +598,20 @@ async function loadOrderDetail(orderId) {
   const statuses = permittedTicketStages(order).map(status => `<option value="${status}">${esc(orderStateLabel(status))}</option>`).join("");
   const jobsStarted = order.print_jobs.some((job) => ["claimed", "downloading", "submitting", "submitted", "spooler_reported", "printing", "completed"].includes(job.status));
   const canCancel = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing", "failed"].includes(order.status) && !jobsStarted;
-  const claim = order.status === "awaiting_payment" && order.payments.find(payment => payment.claimed_at && payment.status === "pending");
+  const pendingPay = order.status === "awaiting_payment" && order.payments.find(payment => payment.status === "pending" && payment.provider === "counter");
+  const claim = pendingPay?.claimed_at ? pendingPay : null;
+  const awaitingCounterOrUpi = ["counter", "upi"].includes(order.payment_method) && order.status === "awaiting_payment" && order.payment_status === "pending";
+  const canAcceptCounter = awaitingCounterOrUpi && ownerCan("payments.manage");
   const chat = window.AccountPages.whatsappUrl(order.customer_phone, `${state.owner.shop.name}: ${{ completed: "your prints are ready to collect.", ready_for_collection: "your prints are ready to collect.", awaiting_payment: `your order total is ${money(order.total_paise)}. Please pay so we can start printing.`, cancelled: "your print order was cancelled." }[order.status] || "we have a question about your print order."} Ticket ${order.ticket}.`);
   ownerContent(`<div class="detail-actions"><button class="btn subtle small" data-back-orders>Back to results</button><button class="btn secondary small" data-refresh-order>Refresh ticket</button></div>
     <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
       <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(order.payment_method === "upi" ? "UPI" : pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${order.status === "payment_verification" ? "Awaiting page review" : periodMoney(order.total_paise)}</dd>${order.plan_usage ? `<dt>Counts in your plan as</dt><dd>1 order, ${countOf(order.plan_usage.pages, "page")}</dd>` : ""}</dl>
-      ${claim ? `<div class="notice" role="status"><span><strong>The customer says they paid ${money(claim.amount_paise)} by UPI${claim.customer_reference ? `, transaction ${esc(claim.customer_reference)}` : ""}.</strong> Check that it arrived in your UPI app before you confirm.</span></div>` : ""}
-      <div class="detail-actions">${["counter", "upi"].includes(order.payment_method) && order.status === "awaiting_payment" && order.payment_status === "pending" ? (order.payment_method === "upi" ? ["upi", "cash"] : ["cash", "upi"]).map((method, index) => `<button class="btn ${index ? "secondary" : "accent"}" data-counter-paid="${method}">${method === "upi" ? "UPI received" : "Cash received"}</button>`).join("") : ""}
+      ${pendingPay?.verification_note ? `<div class="notice error" role="status"><span><strong>Verification note:</strong> ${esc(pendingPay.verification_note)}</span></div>` : ""}
+      ${claim ? `<div class="notice" role="status"><span><strong>UPI payment submitted:</strong> Customer says they paid <strong>${money(claim.amount_paise)}</strong> by UPI${claim.customer_reference ? `, UTR <code>${esc(claim.customer_reference)}</code>` : " (no UTR provided)"}. Check your UPI app before accepting.</span></div>` : (awaitingCounterOrUpi && order.payment_method === "counter" ? `<div class="notice" role="status"><span><strong>Cash at counter (Pending):</strong> Keep on hold until the customer pays full <strong>${money(order.total_paise)}</strong> cash, then accept to start printing.</span></div>` : "")}
+      ${canAcceptCounter && order.payment_method === "upi" ? `<div class="action-row"><label class="field"><span>Verified UPI UTR / Reference <span class="micro">(optional if already visible)</span></span><input id="owner-utr-input" maxlength="40" autocomplete="off" spellcheck="false" value="${esc(claim?.customer_reference || "")}" placeholder="Enter or confirm 6–40 char UTR"></label></div>` : ""}
+      <div class="detail-actions">${canAcceptCounter ? (order.payment_method === "upi"
+        ? `<button class="btn accent" data-counter-verify="upi">Verify UPI &amp; Send Print</button><button class="btn secondary" data-counter-paid="upi">Verify UPI Only</button><button class="btn secondary" data-counter-verify="cash">Paid Cash &amp; Print</button>${claim ? `<button class="btn danger small" data-reject-claim>Reject Claim</button>` : ""}`
+        : `<button class="btn accent" data-counter-verify="cash">Full Cash Received — Accept &amp; Print</button><button class="btn secondary" data-counter-paid="cash">Mark Cash Paid Only</button><button class="btn secondary" data-counter-verify="upi">Paid UPI &amp; Print</button>`) : ""}
         ${chat ? `<a class="btn secondary" href="${esc(chat)}" target="_blank" rel="noopener">Message on WhatsApp</a>` : ""}
         ${printable && order.documents.some(d => !order.print_jobs.some(j => j.document_id === d.id && j.status === "completed")) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Create manual print jobs</button>${order.automatic_printing_enabled === true ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Approve automatic jobs</button>` : ""}` : ""}
         ${printable && order.print_jobs.some(job => job.status === "completed") ? `<button class="btn secondary small" data-create-print="manual" data-confirm-reprint="true">Request intentional reprint</button>` : ""}
@@ -609,7 +619,7 @@ async function loadOrderDetail(orderId) {
       <div class="detail-section"><h2>Uploaded documents</h2>${docs || emptyState("Documents unavailable", "No documents are attached to this order.")}</div>
       </section>${pageReview}<section class="surface detail-section"><h2>Print jobs</h2>${jobs}</section>
       <section class="surface detail-section"><h2>Order progress</h2>${statuses && ownerCan("orders.manage") ? `<form class="action-row" data-order-status><label class="field"><span class="sr-only">Status</span><select name="status" required><option value="">Choose next stage</option>${statuses}</select></label><button class="btn secondary" type="submit">Update status</button></form>` : '<p class="micro">No manual stage change is available for this ticket and account.</p>'}</section></div>
-      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(receivedBy(payment))}, ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "Confirmed by staff")}, ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
+      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(receivedBy(payment))}, ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "Confirmed by staff")}${payment.verified_by ? ` · ${esc(payment.verified_by)}` : ""}, ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
       ${order.payment_status === "paid" ? `<button class="btn secondary small" data-refund-order>Issue or record refund</button>` : ""}</section>
       <section class="surface detail-section"><h2>Ticket price breakdown</h2>${priceReceipt(order.pricing_snapshot)}</section></aside></div>`);
   document.querySelector("[data-back-orders]")?.addEventListener("click", () => { state.selectedOrder = null; void loadOwnerView(); });
@@ -622,10 +632,26 @@ async function loadOrderDetail(orderId) {
   document.querySelectorAll("[data-job-printer-change]").forEach((select) => select.addEventListener("change", () => {
     void mutateOrder(`/api/admin/print-jobs/${select.dataset.jobPrinterChange}/printer`, "POST", { printer: select.value || null }, select.value ? `Printer set to ${select.value}.` : "Printer returned to automatic routing.");
   }));
+  const readOwnerUtr = () => (document.getElementById("owner-utr-input")?.value || "").trim() || undefined;
+  document.querySelectorAll("[data-counter-verify]").forEach(button => button.addEventListener("click", () => {
+    const method = button.dataset.counterVerify;
+    const msg = method === "upi"
+      ? `Verify ${money(order.total_paise)} arrived in your UPI app? This confirms payment and sends the print request.`
+      : `Confirm you received full cash (${money(order.total_paise)}) from the customer? This accepts the request and sends it to print.`;
+    if (!confirm(msg)) return;
+    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST",
+      { method, reference: readOwnerUtr(), accept_and_print: true },
+      method === "upi" ? "UPI verified & print request sent." : "Cash accepted & print request sent.");
+  }));
   document.querySelectorAll("[data-counter-paid]").forEach(button => button.addEventListener("click", () => {
     if (button.dataset.counterPaid === "upi" && !confirm(`Is ${money(order.total_paise)} in your UPI account? Only confirm after you have seen it in your own UPI app.`)) return;
-    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", { method: button.dataset.counterPaid }, "Payment recorded.");
+    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", { method: button.dataset.counterPaid, reference: readOwnerUtr() }, "Payment recorded.");
   }));
+  document.querySelector("[data-reject-claim]")?.addEventListener("click", () => {
+    const reason = prompt("Reject UPI claim and ask customer to check UTR or pay cash? Reason (optional):", "Payment could not be found in shop UPI app. Check your UTR or pay cash.");
+    if (reason === null) return;
+    void mutateOrder(`/api/admin/orders/${orderId}/payment-reject`, "POST", { reason }, "UPI claim rejected.");
+  });
   document.querySelectorAll("[data-doc-preview]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docPreview, true)));
   document.querySelectorAll("[data-doc-original]").forEach(button => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docOriginal, false, true)));
   document.querySelectorAll("[data-doc-download]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docDownload, false)));
@@ -860,16 +886,50 @@ async function loadPayments() {
     t.unknown_paid_time_paise ? "Older receipts totalling " + money(t.unknown_paid_time_paise) + " have no verified payment date and are excluded from period totals." : "",
     t.payment_exception_paise ? money(t.payment_exception_paise) + " in duplicate captured payments requires reconciliation." : "",
   ].filter(Boolean).map(message => ownerNotice(message)).join("");
+  const canVerify = ownerCan("payments.manage");
+  const pendingOrders = result.pending_orders || [];
+  const pendingRows = pendingOrders.map((po) => {
+    const modeNote = po.payment_method === "upi"
+      ? (po.claimed_at
+        ? `UPI claimed${po.customer_reference ? ` · UTR ${esc(po.customer_reference)}` : ""} (${esc(dateTime(po.claimed_at))})`
+        : "Waiting for customer UPI payment")
+      : "Cash at counter — stays Pending until full cash received";
+    const verifyMethod = po.payment_method === "upi" ? "upi" : "cash";
+    const actionBtn = canVerify
+      ? (verifyMethod === "upi"
+        ? `<div class="detail-actions"><button class="btn accent small" data-verify-pending="${esc(po.order_id)}" data-verify-method="upi" data-verify-amount="${po.amount_paise}" data-verify-ticket="${esc(po.ticket)}">Verify UPI &amp; Print</button>${po.claimed_at ? `<button class="btn danger small" data-reject-pending="${esc(po.order_id)}" data-reject-ticket="${esc(po.ticket)}">Reject</button>` : ""}</div>`
+        : `<button class="btn accent small" data-verify-pending="${esc(po.order_id)}" data-verify-method="cash" data-verify-amount="${po.amount_paise}" data-verify-ticket="${esc(po.ticket)}">Accept Cash &amp; Print</button>`)
+      : statusBadge("awaiting_payment");
+    return `<tr><td><button class="table-link" data-open-order="${esc(po.order_id)}">${esc(po.ticket)}</button><div class="table-secondary">${esc(po.customer_name || "Walk-in customer")}${po.customer_phone ? ` · ${esc(po.customer_phone)}` : ""}</div></td>
+      <td>${esc(modeNote)}${po.verification_note ? `<div class="table-secondary">${esc(po.verification_note)}</div>` : ""}</td><td>${money(po.amount_paise)}</td><td>${actionBtn}</td></tr>`;
+  }).join("");
   const paymentRows = result.payments.map((payment) => `<tr><td><button class="table-link" data-open-order="${esc(payment.order_id)}">${esc(payment.ticket)}</button><div class="table-secondary">${esc(payment.customer_name || "Customer")}</div></td>
-    <td>${esc(receivedBy(payment))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "—")}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(payment.paid_at ? dateTime(payment.paid_at) : ["paid", "captured"].includes(payment.status) ? "Date unavailable" : "—")}</td>
+    <td>${esc(receivedBy(payment))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "—")}${payment.verified_by ? `<div class="table-secondary">Verified: ${esc(payment.verified_by)}</div>` : ""}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(payment.paid_at ? dateTime(payment.paid_at) : ["paid", "captured"].includes(payment.status) ? "Date unavailable" : "—")}</td>
     <td>${payment.status === "captured" || payment.status === "paid" ? `<button class="btn secondary small" data-refund-payment="${payment.order_id}">Refund</button>` : ""}</td></tr>`).join("");
   const refundRows = result.refunds.map((refund) => `<tr><td><button class="table-link" data-open-order="${esc(refund.order_id)}">${esc(refund.ticket)}</button></td><td>${money(refund.amount_paise)}</td><td>${esc(refund.reason || "—")}</td><td>${esc(refund.provider_refund_id || "Counter refund")}</td><td>${statusBadge(refund.status)}</td><td>${esc(dateTime(refund.created_at))}</td></tr>`).join("");
   ownerContent(`<div class="stats-grid payment-stats">${cards.map(([label, value]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div></article>`).join("")}</div>${financeNotices}
-    <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
+    <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Pending payment verifications (${pendingOrders.length})</h2><p>UPI claims wait for app verification; cash orders wait until you collect full payment and accept printing.</p></div></div>
+    ${pendingOrders.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Verification detail</th><th>Amount</th><th>Action</th></tr></thead><tbody>${pendingRows}</tbody></table></div>` : emptyState("No pending verifications", "All submitted UPI claims and counter cash requests are resolved.")}</section>
+    <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
     ${result.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Method</th><th>Transaction reference</th><th>Amount</th><th>State</th><th>Confirmed at</th><th></th></tr></thead><tbody>${paymentRows}</tbody></table></div>` : emptyState("No payments yet", "Verified online and counter collections will appear here.")}
     ${result.total > size || offset ? `<div class="pagination"><span>Showing ${periodCount(offset + (result.payments.length ? 1 : 0))}–${periodCount(offset + result.payments.length)} of ${periodCount(result.total)}</span><div class="detail-actions"><button class="btn secondary small" type="button" data-payment-page="-1" ${offset ? "" : "disabled"}>Newer</button><button class="btn secondary small" type="button" data-payment-page="1" ${offset + size < result.total ? "" : "disabled"}>Older</button></div></div>` : ""}</section>
     <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Refund records</h2><p>Counter refunds are recorded by staff; Razorpay refunds are sent securely from the backend.</p></div></div>${refundRows ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Amount</th><th>Reason</th><th>Provider ref.</th><th>State</th><th>Created</th></tr></thead><tbody>${refundRows}</tbody></table></div>` : emptyState("No refunds", "Refunds and counter adjustments will be recorded here.")}</section>`);
   document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; updateOwnerViewChrome(); void loadOwnerView(); }));
+  document.querySelectorAll("[data-verify-pending]").forEach((button) => button.addEventListener("click", () => {
+    const method = button.dataset.verifyMethod, amount = money(Number(button.dataset.verifyAmount || 0)), ticket = button.dataset.verifyTicket || "this ticket";
+    const promptMsg = method === "upi"
+      ? `Verify ${amount} for ${ticket} arrived in your shop UPI app? This marks it paid and sends the print request.`
+      : `Confirm you received full cash (${amount}) for ${ticket}? This accepts the order and sends the print request.`;
+    if (!confirm(promptMsg)) return;
+    void mutateOrder(`/api/admin/orders/${button.dataset.verifyPending}/counter-payment`, "POST", { method, accept_and_print: true },
+      method === "upi" ? `${ticket} UPI verified & print request sent.` : `${ticket} cash accepted & print request sent.`);
+  }));
+  document.querySelectorAll("[data-reject-pending]").forEach((button) => button.addEventListener("click", () => {
+    const ticket = button.dataset.rejectTicket || "this ticket";
+    const reason = prompt(`Reject unverified UPI claim for ${ticket}? Reason for customer (optional):`, "Payment could not be matched in the shop UPI app. Check your UTR or pay cash.");
+    if (reason === null) return;
+    void mutateOrder(`/api/admin/orders/${button.dataset.rejectPending}/payment-reject`, "POST", { reason }, `Payment claim rejected for ${ticket}.`);
+  }));
   document.querySelectorAll("[data-refund-payment]").forEach((button) => button.addEventListener("click", async () => {
     const ctx = viewContext("refund-details");
     try {
@@ -965,6 +1025,7 @@ async function loadSettings() {
   ]);
   if (!viewCurrent(ctx)) return;
   state.settings = response.settings;
+  state.paymentsMeta = response.payments || {};
   state.agents = agents.agents || [];
   if (printers) state.printerData = printers;
   const tabs = [
@@ -1023,11 +1084,14 @@ function renderGeneralSettings() {
   const g = state.settings.general;
   const formats = ["pdf", "jpg", "jpeg", "png", "doc", "docx"];
   const sizes = ["A4", "A3", "LEGAL", "LETTER"];
+  const webhookUrl = `${location.origin}/api/public/shops/${encodeURIComponent(state.owner.shop.slug)}/upi-webhook`;
   return `<h2>Customer orders</h2><p>Control uploads and customer checkout for this shop.</p>
     <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="30" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
     <label class="field"><span>Maximum files per order</span><input name="max_files" type="number" min="1" max="30" value="${g.max_files}" required></label><label class="field"><span>Maximum pages per file</span><input name="max_pages" type="number" min="1" max="5000" value="${g.max_pages}" required></label></div>
-    <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
-    <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(g.upi_id || "")}" placeholder="shopname@okaxis" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? "Customers pay this ID directly and Blue Quire takes no share. You confirm each payment after checking your UPI app. Leave it empty to turn UPI off." : "Only the shop owner can change this."}</small></label>
+    <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow cash payment at counter (stays pending until accepted)</label></div>
+    <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(g.upi_id || "")}" placeholder="shopname@okaxis" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? "Customers pay this ID directly and Blue Quire takes no share. Print requests start only after UPI verification." : "Only the shop owner can change this."}</small></label>
+    <label class="checkbox-line"><input name="require_upi_reference" type="checkbox" ${g.require_upi_reference ? "checked" : ""}> Require customers to enter a 6–40 char UPI transaction / UTR ID before requesting verification</label>
+    <label class="field"><span>Automatic UPI verification webhook secret <span class="micro">(optional, owner only)</span></span><input name="upi_webhook_secret" type="password" maxlength="128" autocomplete="new-password" spellcheck="false" value="${esc(g.upi_webhook_secret || "")}" placeholder="${state.paymentsMeta?.upi_webhook_configured && !isShopOwner() ? "Configured by shop owner" : "Optional 16+ char HMAC-SHA256 secret"}" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? `Optional: connect your UPI/bank alert forwarder to <code>POST ${esc(webhookUrl)}</code> with header <code>X-UPI-Signature</code> to auto-verify UPI payments and dispatch print jobs immediately.` : "Only the shop owner can view or edit the UPI webhook secret."}</small></label>
     <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Word uploads are disabled unless explicitly enabled in a non-production environment\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", development only" : ""}</label>`).join("")}</div><p class="micro">Word uploads are disabled in production until an isolated document converter is available. Export Word files to PDF before submitting.</p></fieldset>
     <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
     <fieldset class="option-box"><legend>Finishing services</legend><p class="micro">Enable binding if your shop can bind each printed copy. Set its per-copy charge under Print prices. Staff must confirm binding is complete before closing those jobs.</p><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
@@ -1208,8 +1272,13 @@ function bindSettingsForm() {
         const data = new FormData(form);
         value = { ...state.settings.general, max_file_bytes: Number(data.get("max_file_mb")) * 1024 * 1024,
           max_files: Number(data.get("max_files")), max_pages: Number(data.get("max_pages")), retention_days: Number(data.get("retention_days")),
-          cash_allowed: data.has("cash_allowed"), upi_id: (data.get("upi_id") ?? state.settings.general.upi_id ?? "").trim(), formats: [...new Set(data.getAll("format"))],
+          cash_allowed: data.has("cash_allowed"),
+          require_upi_reference: data.has("require_upi_reference"),
+          upi_id: (data.get("upi_id") ?? state.settings.general.upi_id ?? "").trim(),
+          formats: [...new Set(data.getAll("format"))],
           enabled_paper_sizes: data.getAll("paper"), enabled_add_ons: data.getAll("addon") };
+        if (isShopOwner()) value.upi_webhook_secret = (data.get("upi_webhook_secret") ?? "").trim();
+        else delete value.upi_webhook_secret;
       } else if (key === "printing") {
         const data = new FormData(form);
         const { printers: _keepPrinters, ...basePrinting } = state.settings.printing;

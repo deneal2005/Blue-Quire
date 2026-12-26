@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import sqlite3
 import re
@@ -222,8 +224,11 @@ def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id
         notify(conn, payment["shop_id"], "owner", "Possible duplicate payment",
                "A second payment was captured for an order already marked paid; review the payment and refund if needed.", payment["order_id"])
         return "duplicate_captured"
-    conn.execute("UPDATE payments SET status = 'captured', provider_payment_id = ?, updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE id = ?",
-                 (provider_payment_id, now_iso(), now_iso(), payment["id"]))
+    conn.execute(
+        "UPDATE payments SET status = 'captured', provider_payment_id = ?, verified_by = coalesce(verified_by, 'razorpay'), "
+        "verification_note = NULL, updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE id = ?",
+        (provider_payment_id, now_iso(), now_iso(), payment["id"]),
+    )
     if order["status"] != "awaiting_payment":
         # Late capture can never reactivate a cancelled/non-payable ticket.
         conn.execute("UPDATE orders SET payment_status = 'paid', updated_at = ? WHERE shop_id = ? AND id = ?",
@@ -241,12 +246,16 @@ def _capture(conn: sqlite3.Connection, payment: sqlite3.Row, provider_payment_id
     return "paid"
 
 
-def _queue_automatic_if_allowed(conn: sqlite3.Connection, shop_id: str, order_id: str) -> None:
+def _queue_automatic_if_allowed(
+    conn: sqlite3.Connection, shop_id: str, order_id: str, *,
+    force_dispatch: bool = False, actor_id: str | None = None,
+) -> None:
     if not conn.execute("SELECT 1 FROM shops WHERE id = ? AND status = 'active'", (shop_id,)).fetchone():
         return
     settings = shop_settings(conn, shop_id)
     printing = settings["printing"]
-    if printing.get("mode") != "automatic" or not printing.get("automatic_enabled") or printing.get("manual_approval", True):
+    use_auto = bool(printing.get("mode") == "automatic" and printing.get("automatic_enabled"))
+    if not force_dispatch and (not use_auto or printing.get("manual_approval", True)):
         return
     documents = conn.execute("SELECT page_count, needs_review, settings_json FROM documents WHERE shop_id = ? AND order_id = ?",
                              (shop_id, order_id)).fetchall()
@@ -255,24 +264,29 @@ def _queue_automatic_if_allowed(conn: sqlite3.Connection, shop_id: str, order_id
         if any(row["needs_review"] or row["page_count"] is None for row in documents):
             return
         requires_review = False
-        for row in documents:
-            doc_cfg = json.loads(row["settings_json"])
-            if doc_cfg.get("color") == "color" and printing.get("approve_color", True):
-                requires_review = True
-                break
-            pages = selected_page_count(doc_cfg.get("page_selection", "all"), row["page_count"]) or 0
-            output_pages = artifact_page_count(side_count(pages, doc_cfg), doc_cfg) * doc_cfg.get("copies", 1)
-            if output_pages >= printing.get("large_job_pages", 100) and printing.get("approve_large_jobs", True):
-                requires_review = True
-                break
-        if requires_review:
-            notify(conn, shop_id, "owner", "Print approval required",
-                   "A paid order has color or high-page-count print settings that need owner approval before automatic printing.", order_id)
-            return
-        create_print_jobs(conn, shop_id, order_id, "automatic", None, settings, False)
+        if use_auto:
+            for row in documents:
+                doc_cfg = json.loads(row["settings_json"])
+                if doc_cfg.get("color") == "color" and printing.get("approve_color", True):
+                    requires_review = True
+                    break
+                pages = selected_page_count(doc_cfg.get("page_selection", "all"), row["page_count"]) or 0
+                output_pages = artifact_page_count(side_count(pages, doc_cfg), doc_cfg) * doc_cfg.get("copies", 1)
+                if output_pages >= printing.get("large_job_pages", 100) and printing.get("approve_large_jobs", True):
+                    requires_review = True
+                    break
+            if requires_review and not (force_dispatch and actor_id):
+                notify(conn, shop_id, "owner", "Print approval required",
+                       "A paid order has color or high-page-count print settings that need owner approval before automatic printing.", order_id)
+                return
+        method = "automatic" if use_auto else "manual"
+        create_print_jobs(
+            conn, shop_id, order_id, method, actor_id, settings,
+            risk_confirmed=bool(use_auto and force_dispatch and actor_id),
+        )
     except (ValueError, TypeError, KeyError) as error:
         # A printing configuration or document problem must never roll back payment.
-        notify(conn, shop_id, "owner", "Automatic print job was not queued", str(error)[:400], order_id)
+        notify(conn, shop_id, "owner", "Print job could not be queued automatically", str(error)[:400], order_id)
 
 
 def verify_callback(conn: sqlite3.Connection, shop_id: str, order_id: str, tracking_token: str,
@@ -450,9 +464,61 @@ def process_webhook(conn: sqlite3.Connection, raw_body: bytes, signature: str, e
         return result
 
 
+def _clean_utr(reference, *, required: bool = False) -> str:
+    reference = "" if reference is None else reference
+    if not isinstance(reference, str) or not re.fullmatch(r"(?:[A-Za-z0-9]{6,40})?", reference.strip()):
+        raise ValueError("Enter the UPI transaction ID using letters and numbers only, or leave it empty.")
+    cleaned = reference.strip()
+    if required and not cleaned:
+        raise ValueError("Enter your 6-40 character UPI transaction / UTR reference ID so the shop can verify your payment.")
+    return cleaned
+
+
+def _ensure_unique_utr(conn: sqlite3.Connection, shop_id: str, order_id: str, reference: str) -> None:
+    cleaned = reference.strip()
+    if not cleaned:
+        return
+    conflict = conn.execute(
+        "SELECT p.order_id, o.ticket FROM payments p "
+        "JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
+        "WHERE p.shop_id = ? AND p.order_id != ? AND upper(trim(coalesce(p.customer_reference, ''))) = ? "
+        "AND (p.status IN ('paid', 'captured') OR (p.status = 'pending' AND o.status != 'cancelled')) "
+        "LIMIT 1",
+        (shop_id, order_id, cleaned.upper()),
+    ).fetchone()
+    if conflict:
+        raise ValueError(
+            f"This UPI transaction ID is already linked to order {conflict['ticket']}. "
+            "Check your payment app and enter the unique UTR for this order."
+        )
+
+
+def _paise_from_webhook(payload: dict) -> int:
+    if "amount_paise" in payload and payload["amount_paise"] is not None:
+        raw = payload["amount_paise"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            raise ValueError("Webhook amount_paise must be a positive integer.")
+        return raw
+    if "amount" in payload and payload["amount"] is not None:
+        from decimal import Decimal, InvalidOperation
+        raw = payload["amount"]
+        if isinstance(raw, bool):
+            raise ValueError("Webhook amount is invalid.")
+        try:
+            paise = int((Decimal(str(raw).strip()) * 100).to_integral_value())
+        except (InvalidOperation, ValueError) as error:
+            raise ValueError("Webhook amount must be a valid INR amount.") from error
+        if paise <= 0:
+            raise ValueError("Webhook amount must be positive.")
+        return paise
+    raise ValueError("Webhook payload must include amount_paise or amount.")
+
+
 @atomic_operation
-def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, actor_id: str,
-                      method: str | None = None) -> dict:
+def mark_counter_paid(
+    conn: sqlite3.Connection, shop_id: str, order_id: str, actor_id: str,
+    method: str | None = None, reference: str | None = None, accept_and_print: bool = False,
+) -> dict:
     """Staff confirm money they received themselves, as cash or in the shop's own UPI account."""
     order = conn.execute("SELECT id, ticket, payment_status, payment_method, status FROM orders WHERE shop_id = ? AND id = ?",
                          (shop_id, order_id)).fetchone()
@@ -463,6 +529,7 @@ def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, act
     method = method or ("upi" if order["payment_method"] == "upi" else "cash")
     if method not in ("cash", "upi"):
         raise ValueError("Choose whether the customer paid by cash or UPI.")
+    clean_ref = _clean_utr(reference, required=False)
     if order["status"] == "cancelled":
         raise ValueError("A cancelled order cannot receive a counter payment.")
     if order["payment_status"] == "refunded":
@@ -471,21 +538,32 @@ def mark_counter_paid(conn: sqlite3.Connection, shop_id: str, order_id: str, act
         return dict(order)
     if order["status"] != "awaiting_payment":
         raise ValueError("This order is not currently accepting payment.")
+    if clean_ref:
+        _ensure_unique_utr(conn, shop_id, order_id, clean_ref)
     timestamp = now_iso()
     changed = conn.execute(
-        "UPDATE payments SET status = 'paid', method = ?, updated_at = ?, paid_at = coalesce(paid_at, ?) WHERE shop_id = ? AND order_id = ? "
-        "AND provider = 'counter' AND status = 'pending' AND amount_paise = "
-        "(SELECT total_paise FROM orders WHERE id = ? AND shop_id = ?)",
-        (method, timestamp, timestamp, shop_id, order_id, order_id, shop_id),
+        "UPDATE payments SET status = 'paid', method = ?, "
+        "customer_reference = coalesce(nullif(?, ''), customer_reference), "
+        "verified_by = ?, verification_note = NULL, updated_at = ?, paid_at = coalesce(paid_at, ?) "
+        "WHERE shop_id = ? AND order_id = ? AND provider = 'counter' AND status = 'pending' "
+        "AND amount_paise = (SELECT total_paise FROM orders WHERE id = ? AND shop_id = ?)",
+        (method, clean_ref, f"staff:{actor_id}", timestamp, timestamp, shop_id, order_id, order_id, shop_id),
     ).rowcount
     if changed != 1:
         raise ValueError("The counter payment record is missing or does not match the order total.")
     conn.execute("UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
                  (timestamp, shop_id, order_id))
     record_order_usage(conn, shop_id, order_id)
-    log_action(conn, shop_id, actor_id, "payment.counter_received", "order", order_id, {"method": method})
+    log_action(
+        conn, shop_id, actor_id, "payment.counter_received", "order", order_id,
+        {"method": method, **({"reference": clean_ref} if clean_ref else {}), "accept_and_print": bool(accept_and_print)},
+    )
     notify(conn, shop_id, "owner", "UPI payment recorded" if method == "upi" else "Counter payment recorded", f"{order['ticket']} is now paid.", order_id)
-    _queue_automatic_if_allowed(conn, shop_id, order_id)
+    _queue_automatic_if_allowed(
+        conn, shop_id, order_id,
+        force_dispatch=bool(accept_and_print),
+        actor_id=actor_id if accept_and_print else None,
+    )
     invalidate_shop(shop_id)
     refreshed_status = conn.execute("SELECT status FROM orders WHERE shop_id = ? AND id = ?", (shop_id, order_id)).fetchone()["status"]
     return {**dict(order), "payment_status": "paid", "status": refreshed_status}
@@ -499,28 +577,172 @@ def upi_request(conn: sqlite3.Connection, shop_id: str, order: dict) -> dict | N
     if not upi_id:
         return None
     name = conn.execute("SELECT name FROM shops WHERE id = ?", (shop_id,)).fetchone()["name"]
-    return payment_request(upi_id, name, order["total_paise"], order["ticket"])
+    return payment_request(upi_id, name, order["total_paise"], order["ticket"], txn_ref=order["ticket"])
 
 
 @atomic_operation
 def report_upi_payment(conn: sqlite3.Connection, shop_id: str, ticket: str, tracking_token: str, reference) -> None:
     """The customer says they paid. This only tells the shop to look; it never marks the order paid."""
-    reference = "" if reference is None else reference
-    if not isinstance(reference, str) or not re.fullmatch(r"(?:[A-Za-z0-9]{6,40})?", reference.strip()):
-        raise ValueError("Enter the UPI transaction ID using letters and numbers only, or leave it empty.")
+    general = shop_settings(conn, shop_id)["general"]
+    cleaned = _clean_utr(reference, required=bool(general.get("require_upi_reference")))
     row = conn.execute(
-        "SELECT p.id, p.claimed_at, o.id AS order_id, o.ticket, o.total_paise FROM orders o JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
+        "SELECT p.id, p.claimed_at, p.verification_note, o.id AS order_id, o.ticket, o.total_paise FROM orders o "
+        "JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
         "WHERE o.shop_id = ? AND o.ticket = ? AND o.tracking_token_hash = ? AND o.payment_method = 'upi' "
         "AND o.status = 'awaiting_payment' AND p.provider = 'counter' AND p.status = 'pending'",
         (shop_id, ticket, digest(tracking_token))).fetchone()
     if not row:
         raise ValueError("This order is not waiting for a UPI payment.")
+    if cleaned:
+        _ensure_unique_utr(conn, shop_id, row["order_id"], cleaned)
     timestamp = now_iso()
-    conn.execute("UPDATE payments SET claimed_at = coalesce(claimed_at, ?), customer_reference = coalesce(nullif(?, ''), customer_reference), "
-                 "updated_at = ? WHERE id = ?", (timestamp, reference.strip(), timestamp, row["id"]))
-    if not row["claimed_at"]:
+    first_claim = not row["claimed_at"] or bool(row["verification_note"])
+    conn.execute(
+        "UPDATE payments SET claimed_at = ?, customer_reference = coalesce(nullif(?, ''), customer_reference), "
+        "verification_note = NULL, updated_at = ? WHERE id = ?",
+        (timestamp if first_claim else row["claimed_at"], cleaned, timestamp, row["id"]),
+    )
+    if first_claim:
+        detail = f" UTR {cleaned}." if cleaned else ""
         notify(conn, shop_id, "owner", "Check a UPI payment", f"{row['ticket']}: the customer says they paid "
-               f"₹{row['total_paise'] / 100:.2f}. Check your UPI app, then confirm it.", row["order_id"])
+               f"₹{row['total_paise'] / 100:.2f}.{detail} Check your UPI app, then confirm it.", row["order_id"])
+
+
+@atomic_operation
+def reject_payment_claim(
+    conn: sqlite3.Connection, shop_id: str, order_id: str, actor_id: str, reason: str = "",
+) -> dict:
+    """Reject an unverified UPI claim so the customer can correct their UTR or pay cash at counter."""
+    clean_reason = " ".join(str(reason or "").split())[:240]
+    if not clean_reason:
+        clean_reason = "Payment could not be verified in the shop UPI app. Check your UTR or pay cash at the counter."
+    row = conn.execute(
+        "SELECT p.id, p.customer_reference, o.id AS order_id, o.ticket, o.status, o.payment_status, o.payment_method "
+        "FROM orders o JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
+        "WHERE o.shop_id = ? AND o.id = ? AND p.provider = 'counter' AND p.status = 'pending'",
+        (shop_id, order_id),
+    ).fetchone()
+    if not row or row["status"] != "awaiting_payment" or row["payment_status"] != "pending":
+        raise ValueError("Only an awaiting payment claim can be rejected.")
+    timestamp = now_iso()
+    conn.execute(
+        "UPDATE payments SET claimed_at = NULL, customer_reference = NULL, verified_by = NULL, "
+        "verification_note = ?, updated_at = ? WHERE id = ?",
+        (clean_reason, timestamp, row["id"]),
+    )
+    log_action(
+        conn, shop_id, actor_id, "payment.claim_rejected", "order", order_id,
+        {"reason": clean_reason, "rejected_reference": row["customer_reference"]},
+    )
+    notify(conn, shop_id, "owner", "UPI claim rejected", f"{row['ticket']}: marked unverified ({clean_reason}).", order_id)
+    invalidate_shop(shop_id)
+    return {"id": row["order_id"], "ticket": row["ticket"], "status": row["status"], "verification_note": clean_reason}
+
+
+@atomic_operation
+def verify_upi_webhook(conn: sqlite3.Connection, shop_id: str, raw_body: bytes, signature: str) -> dict:
+    """Verify a shop-configured HMAC-signed UPI credit alert and auto-dispatch the print request."""
+    secret = (shop_settings(conn, shop_id)["general"].get("upi_webhook_secret") or "").strip()
+    if not secret:
+        raise PermissionError("UPI webhook verification is not configured for this shop.")
+    sig = (signature or "").strip()
+    if sig.lower().startswith("sha256="):
+        sig = sig[7:].strip()
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    if not sig or not hmac.compare_digest(sig.lower(), expected.lower()):
+        raise PermissionError("Invalid UPI webhook signature.")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("Webhook payload must be valid JSON.") from error
+    if not isinstance(payload, dict):
+        raise ValueError("Webhook payload must be a JSON object.")
+    event_status = str(payload.get("status") or "credited").strip().lower()
+    if event_status not in ("paid", "captured", "success", "credited"):
+        return {"matched": False, "result": "ignored"}
+    raw_ref = payload.get("utr") if payload.get("utr") is not None else (
+        payload.get("reference") if payload.get("reference") is not None else payload.get("transaction_id")
+    )
+    clean_ref = _clean_utr(raw_ref, required=True)
+    amount_paise = _paise_from_webhook(payload)
+    ticket_hint = str(payload.get("ticket") or payload.get("order_ticket") or payload.get("note") or "").strip()
+    existing = conn.execute(
+        "SELECT p.order_id, p.status, o.ticket FROM payments p JOIN orders o ON o.id = p.order_id AND o.shop_id = p.shop_id "
+        "WHERE p.shop_id = ? AND (upper(trim(coalesce(p.customer_reference, ''))) = ? OR p.provider_payment_id = ?) "
+        "AND p.status IN ('paid', 'captured') LIMIT 1",
+        (shop_id, clean_ref.upper(), f"upi:{clean_ref.upper()}"),
+    ).fetchone()
+    if existing:
+        if ticket_hint and existing["ticket"].upper() != ticket_hint.upper():
+            raise ValueError(f"UTR {clean_ref} was already used for order {existing['ticket']}.")
+        return {"matched": True, "result": "already_paid", "order_id": existing["order_id"], "ticket": existing["ticket"]}
+    if ticket_hint:
+        rows = conn.execute(
+            "SELECT p.id, p.order_id, p.claimed_at, o.ticket, o.total_paise FROM orders o "
+            "JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
+            "WHERE o.shop_id = ? AND upper(o.ticket) = ? AND o.payment_method = 'upi' "
+            "AND o.status = 'awaiting_payment' AND p.provider = 'counter' AND p.status = 'pending'",
+            (shop_id, ticket_hint.upper()),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT p.id, p.order_id, p.claimed_at, o.ticket, o.total_paise FROM orders o "
+            "JOIN payments p ON p.order_id = o.id AND p.shop_id = o.shop_id "
+            "WHERE o.shop_id = ? AND upper(trim(coalesce(p.customer_reference, ''))) = ? "
+            "AND o.payment_method = 'upi' AND o.status = 'awaiting_payment' AND p.provider = 'counter' AND p.status = 'pending'",
+            (shop_id, clean_ref.upper()),
+        ).fetchall()
+    if not rows:
+        return {"matched": False, "result": "unmatched"}
+    if len(rows) > 1:
+        return {"matched": False, "result": "ambiguous"}
+    row = rows[0]
+    if row["total_paise"] != amount_paise:
+        timestamp = now_iso()
+        note = (
+            f"UPI credit mismatch: received ₹{amount_paise / 100:.2f}, "
+            f"expected ₹{row['total_paise'] / 100:.2f} (UTR {clean_ref})."
+        )
+        conn.execute(
+            "UPDATE payments SET verification_note = ?, updated_at = ? WHERE id = ?",
+            (note[:240], timestamp, row["id"]),
+        )
+        notify(conn, shop_id, "owner", "UPI amount mismatch", f"{row['ticket']}: {note}", row["order_id"])
+        invalidate_shop(shop_id)
+        return {
+            "matched": False, "result": "amount_mismatch",
+            "order_id": row["order_id"], "ticket": row["ticket"],
+            "expected_paise": row["total_paise"], "received_paise": amount_paise,
+        }
+    _ensure_unique_utr(conn, shop_id, row["order_id"], clean_ref)
+    timestamp = now_iso()
+    changed = conn.execute(
+        "UPDATE payments SET status = 'paid', method = 'upi', customer_reference = ?, provider_payment_id = ?, "
+        "verified_by = 'upi_webhook', verification_note = NULL, claimed_at = coalesce(claimed_at, ?), "
+        "paid_at = coalesce(paid_at, ?), updated_at = ? "
+        "WHERE id = ? AND shop_id = ? AND status = 'pending'",
+        (clean_ref, f"upi:{clean_ref.upper()}", timestamp, timestamp, timestamp, row["id"], shop_id),
+    ).rowcount
+    if changed != 1:
+        return {"matched": False, "result": "conflict"}
+    conn.execute(
+        "UPDATE orders SET payment_status = 'paid', status = 'confirmed', updated_at = ? WHERE shop_id = ? AND id = ?",
+        (timestamp, shop_id, row["order_id"]),
+    )
+    record_order_usage(conn, shop_id, row["order_id"])
+    log_action(
+        conn, shop_id, None, "payment.upi_webhook_verified", "order", row["order_id"],
+        {"reference": clean_ref, "amount_paise": amount_paise},
+    )
+    notify(conn, shop_id, "owner", "UPI payment verified", f"{row['ticket']} verified via UPI webhook (UTR {clean_ref}).", row["order_id"])
+    _queue_automatic_if_allowed(conn, shop_id, row["order_id"], force_dispatch=True)
+    invalidate_shop(shop_id)
+    refreshed = conn.execute("SELECT status FROM orders WHERE shop_id = ? AND id = ?", (shop_id, row["order_id"])).fetchone()
+    return {
+        "matched": True, "result": "paid", "order_id": row["order_id"],
+        "ticket": row["ticket"], "status": refreshed["status"] if refreshed else "confirmed",
+    }
+
 
 
 def create_refund(conn: sqlite3.Connection, shop_id: str, order_id: str, amount_paise: int,
