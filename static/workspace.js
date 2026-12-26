@@ -1111,20 +1111,72 @@ function bindModeCards(form, onAdvancedChange = null) {
   });
 }
 
+function renderPrinterIssuesBanner(printerData) {
+  const issues = printerData?.issue_printers || [];
+  if (!issues.length) return "";
+  const items = issues.map((item) => `<li><strong>${esc(item.name)}</strong>: ${esc(item.detail)}</li>`).join("");
+  return `<div class="notice warning detail-section" role="status"><div><strong>Printer attention needed (automation paused safely for affected trays)</strong><ul class="plain-list">${items}</ul><p class="micro">Unaffected printers keep running. Waiting jobs will failover to healthy backups (if enabled) or resume automatically once paper/hardware is fixed.</p></div></div>`;
+}
+
+function renderDetectionBanner() {
+  const d = state.lastDetection;
+  if (!d) return "";
+  return `<div class="notice ${d.detected_count ? "success" : ""} detail-section" data-detection-banner><div><strong>Printer scan result (${esc(d.host_os || "Host")} · ${d.online_agents || 0} online Print Agent${d.online_agents === 1 ? "" : "s"})</strong><p>${esc(d.message)}</p>${d.unconfigured_count && ownerCan("settings.manage") ? `<div class="detail-actions"><button class="btn small" type="button" data-auto-configure>Auto-add ${d.unconfigured_count} detected printer${d.unconfigured_count === 1 ? "" : "s"}</button></div>` : ""}</div></div>`;
+}
+
+function renderUnattendedOptions(p) {
+  return `<div class="detail-section"><strong>Auto-routing &amp; unattended recovery</strong>
+    <label class="checkbox-line"><input name="auto_select_by_driver" type="checkbox" ${p.auto_select_by_driver !== false ? "checked" : ""}> Auto-route each document by B&amp;W vs Color and connected drivers</label>
+    <label class="checkbox-line"><input name="auto_retry_on_error" type="checkbox" ${p.auto_retry_on_error !== false ? "checked" : ""}> Auto-retry &amp; recover safely if a printer runs out of paper, disconnects, or restarts before spooling</label>
+    <label class="checkbox-line"><input name="fallback_to_color_on_bw_outage" type="checkbox" ${p.fallback_to_color_on_bw_outage ? "checked" : ""}> Failover B&amp;W jobs to Color printer (grayscale) if all B&amp;W printers are out of paper or offline</label>
+    <label class="checkbox-line"><input name="auto_complete_unattended" type="checkbox" ${p.auto_complete_unattended ? "checked" : ""}> Unattended completion: automatically mark non-binding orders Ready for Pickup after clean spooler submission</label>
+  </div>`;
+}
+
+async function runDetectPrinters(button, reloadFn) {
+  if (button) button.disabled = true;
+  try {
+    const res = await api("/api/admin/printers/detect", { method: "POST", body: {} });
+    state.printerData = res;
+    state.lastDetection = res.detection || null;
+    if (res.printing) state.settings = { ...(state.settings || {}), printing: res.printing };
+    toast(res.detection?.message || "Printer scan finished.", res.detection?.detected_count ? "success" : "info");
+    await reloadFn();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message, "error");
+  }
+}
+
+async function runAutoConfigurePrinters(button, reloadFn) {
+  if (button) button.disabled = true;
+  try {
+    const res = await api("/api/admin/printers/auto-configure", { method: "POST", body: {} });
+    const count = Number(res.added || 0);
+    toast(count ? `Auto-configured ${count} new printer${count === 1 ? "" : "s"}.` : "Synced connected printer profiles.", "success");
+    await reloadFn();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message, "error");
+  }
+}
+
 function renderPrintingSettings() {
   const p = state.settings.printing;
   const configured = state.printerData?.printers || [];
   const printers = [...new Set([...configured.map((item) => item.name), ...state.agents.flatMap((agent) => (agent.printers || []).map((printer) => printer.name))])];
   const printerSelect = (name, label, current) => `<label class="field"><span>${esc(label)}</span><select name="${name}"><option value="">Auto-match by driver</option>${printers.map((printer) => `<option value="${esc(printer)}" ${current === printer ? "selected" : ""}>${esc(printer)}</option>`).join("")}</select></label>`;
   const summaryNames = configured.length ? configured.map((item) => `${item.display_name || item.name} (${printerRoleLabel(item.role)})`).join(" · ") : "";
-  return `<h2>Printing and automation</h2><p>Set up your B&amp;W and Color printers once, pick your workflow, and let Blue Quire route each document automatically.</p>
+  return `<h2>Printing and automation</h2><p>Set up your B&amp;W and Color printers once, pick your workflow, and let Blue Quire route and recover jobs automatically.</p>
     <div class="printer-summary-banner"><div class="admin-panel-head"><div><h3>${configured.length ? `Configured printers (${configured.length})` : "No printers configured yet"}</h3>
-      <p class="micro">${configured.length ? esc(summaryNames) : "Detect connected CUPS/Windows printers in one click or add B&W and Color printers manually."}</p></div>
-      <button class="btn ${configured.length ? "secondary" : ""} small" type="button" data-agent-open>Manage printers &amp; routing</button></div></div>
+      <p class="micro">${configured.length ? esc(summaryNames) : "Detect connected CUPS/Windows printers in one click or add B&amp;W and Color printers manually."}</p></div>
+      <div class="detail-actions"><button class="btn secondary small" type="button" data-detect-printers>Detect printers</button><button class="btn ${configured.length ? "secondary" : ""} small" type="button" data-agent-open>Manage printers &amp; routing</button></div></div></div>
+    ${renderPrinterIssuesBanner(state.printerData)}
+    ${renderDetectionBanner()}
     ${renderRoutingPreviewStrip(state.printerData?.routing_preview)}
     <form class="settings-form detail-section" data-save-setting="printing">
       <div><strong>1. Choose printing workflow</strong>${renderAutomationPresetCards(p)}</div>
-      <label class="checkbox-line"><input name="auto_select_by_driver" type="checkbox" ${p.auto_select_by_driver !== false ? "checked" : ""}> Auto-select matching B&amp;W / Color printer from document color &amp; drivers</label>
+      ${renderUnattendedOptions(p)}
       <details class="agent-install-fold"><summary>Advanced approval, fallback printers &amp; limits</summary>
         <div class="field-row"><label class="field"><span>Preferred workflow engine</span><select name="mode"><option value="manual" ${p.mode === "manual" ? "selected" : ""}>Manual dashboard printing</option><option value="automatic" ${p.mode === "automatic" ? "selected" : ""}>Local Print Agent</option></select></label>
         <label class="checkbox-line"><input name="automatic_enabled" type="checkbox" ${p.automatic_enabled ? "checked" : ""}> Allow automatic Print Agent jobs</label></div>
@@ -1134,12 +1186,14 @@ function renderPrintingSettings() {
         <div class="field-row three"><label class="field"><span>Large job threshold (pages)</span><input name="large_job_pages" type="number" min="1" max="5000" value="${p.large_job_pages}" required></label><label class="field"><span>Max pages per job</span><input name="max_pages_per_job" type="number" min="1" max="5000" value="${p.max_pages_per_job}" required></label><label class="field"><span>Max copies per file</span><input name="max_copies" type="number" min="1" max="99" value="${p.max_copies}" required></label></div>
         <label class="field"><span>Automatic retry limit</span><input name="retry_limit" type="number" min="0" max="5" value="${p.retry_limit}" required></label>
       </details>
-      <div class="action-row"><span class="micro">A spooler submission remains unverified until staff checks the paper output.</span><button class="btn" type="submit">Save print settings</button></div></form>`;
+      <div class="action-row"><span class="micro">Enable unattended completion only after checking real output on a sample job.</span><button class="btn" type="submit">Save print settings</button></div></form>`;
 }
 
 function bindSettingsForm() {
   let printingEditSource = "preset";
   bindModeCards(document.querySelector('[data-save-setting="printing"]'), (source) => { printingEditSource = source; });
+  document.querySelectorAll("[data-detect-printers]").forEach((btn) => btn.addEventListener("click", () => void runDetectPrinters(btn, loadSettings)));
+  document.querySelectorAll("[data-auto-configure]").forEach((btn) => btn.addEventListener("click", () => void runAutoConfigurePrinters(btn, loadSettings)));
   document.querySelectorAll("[data-save-setting]").forEach((form) => form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const key = form.dataset.saveSetting;
@@ -1162,7 +1216,11 @@ function bindSettingsForm() {
         const workflowFlags = printingEditSource === "advanced"
           ? { mode: data.get("mode"), automatic_enabled: data.has("automatic_enabled"), manual_approval: data.has("manual_approval") }
           : presetToPrintingFlags(data.get("workflow_preset"));
-        value = { ...basePrinting, ...workflowFlags, auto_select_by_driver: data.has("auto_select_by_driver"),
+        value = { ...basePrinting, ...workflowFlags,
+          auto_select_by_driver: data.has("auto_select_by_driver"),
+          auto_retry_on_error: data.has("auto_retry_on_error"),
+          fallback_to_color_on_bw_outage: data.has("fallback_to_color_on_bw_outage"),
+          auto_complete_unattended: data.has("auto_complete_unattended"),
           approve_color: data.has("approve_color"), approve_large_jobs: data.has("approve_large_jobs"),
           default_printer: data.get("default_printer") || "", color_printer: data.get("color_printer") || "",
           large_job_pages: Number(data.get("large_job_pages")), max_pages_per_job: Number(data.get("max_pages_per_job")),
@@ -1371,11 +1429,13 @@ async function loadAgents() {
   const configured = printerData?.printers || [];
   const discovered = printerData?.discovered || [];
   const unconfigured = printerData?.unconfigured || [];
-  const printing = printerData?.printing || state.settings?.printing || { automatic_enabled: false, manual_approval: true, auto_select_by_driver: true };
+  const printing = printerData?.printing || state.settings?.printing || { automatic_enabled: false, manual_approval: true, auto_select_by_driver: true, auto_retry_on_error: true };
   const command = `python3 print_agent/agent.py pair --url ${location.origin} --name "Shop printer"`;
   const cards = state.agents.map(renderAgentCard).join("");
+  const hardwareFaults = new Set(["out_of_paper", "paper_jam", "door_open", "toner_empty", "bin_full"]);
   const printerCards = configured.map((p) => {
-    const status = p.enabled === false ? "paused" : (p.driver_status === "ready" ? "completed" : "offline");
+    const status = p.enabled === false ? "paused" : (p.driver_status === "ready" ? "completed" : hardwareFaults.has(p.driver_status) ? "failed" : "offline");
+    const statusLabel = p.enabled === false ? "Paused" : (p.driver_status === "ready" ? "Ready" : pretty(p.driver_status));
     const capText = `${p.color ? "Color" : "B&W"} · ${p.duplex ? "Duplex" : "Single-sided"} · ${(p.paper_sizes || ["A4"]).join(", ")}${p.agent_name ? ` · ${p.agent_name}` : ""}`;
     return `<article class="printer-config-card ${p.enabled === false ? "is-paused" : ""}" data-printer-card="${esc(p.id)}">
       <div class="printer-card-top">
@@ -1383,9 +1443,10 @@ async function loadAgents() {
           <div class="printer-title-row"><strong>${esc(p.display_name || p.name)}</strong><span class="printer-tag ${printerRoleBadgeClass(p.role)}">${esc(printerRoleLabel(p.role))}</span>${p.is_default ? `<span class="printer-tag default-tag">Default</span>` : ""}</div>
           ${p.display_name && p.display_name !== p.name ? `<div class="table-secondary">Queue: ${esc(p.name)}</div>` : ""}
         </div>
-        <div class="printer-card-badges">${statusBadge(status)}</div>
+        <div class="printer-card-badges"><span class="status-badge ${esc(status)}">${esc(statusLabel)}</span></div>
       </div>
       <div class="printer-capabilities micro">${esc(capText)}</div>
+      ${p.driver_detail && p.driver_status !== "ready" ? `<div class="printer-route-note warning micro">${esc(p.driver_detail)}</div>` : ""}
       ${p.driver_name ? `<div class="micro">Driver: ${esc(p.driver_name)}</div>` : ""}
       ${p.notes ? `<div class="micro">${esc(p.notes)}</div>` : ""}
       ${canManage ? `<div class="detail-actions">
@@ -1396,46 +1457,51 @@ async function loadAgents() {
     </article>`;
   }).join("");
   const unconfiguredRows = unconfigured.map((d, idx) => `<div class="discovered-driver-row">
-    <div><strong>${esc(d.name)}${d.is_default ? " (OS default)" : ""}</strong><span class="micro">${d.color === true ? "Color capable" : d.color === false ? "B&W driver" : "Color unknown"} · ${d.duplex ? "Duplex" : "Single-sided"} · Suggested: ${esc(printerRoleLabel(d.recommended_role || (d.color ? "color" : "bw")))}${d.driver_name ? ` · ${esc(d.driver_name)}` : ""}</span></div>
+    <div><strong>${esc(d.name)}${d.is_default ? " (OS default)" : ""} <span class="status-badge ${d.status === "ready" ? "completed" : "offline"}">${esc(pretty(d.status))}</span></strong><span class="micro">${d.color === true ? "Color capable" : d.color === false ? "B&W driver" : "Color unknown"} · ${d.duplex ? "Duplex" : "Single-sided"} · Suggested: ${esc(printerRoleLabel(d.recommended_role || (d.color ? "color" : "bw")))}${d.driver_name ? ` · ${esc(d.driver_name)}` : ""}${d.status_detail && d.status !== "ready" ? ` · ${esc(d.status_detail)}` : ""}</span></div>
     ${canManage ? `<button class="btn secondary small" type="button" data-import-driver="${idx}">Configure &amp; add</button>` : ""}
   </div>`).join("");
   ownerContent(`
     <section class="surface admin-panel">
       <div class="admin-panel-head">
-        <div><h2>Printers &amp; Automation</h2><p>Assign your B&amp;W printer (e.g. Canon L3110) and Color printer (e.g. HP 540), or auto-configure straight from connected drivers.</p></div>
+        <div><h2>Printers &amp; Automation</h2><p>Detect connected printers, assign B&amp;W vs Color, and keep unattended orders running even when a tray runs out of paper.</p></div>
         <div class="detail-actions">
-          <button class="btn secondary small" type="button" data-refresh-printers>${icon("refresh")} Refresh</button>
+          ${canManage ? `<button class="btn secondary small" type="button" data-detect-printers>Detect printers</button>` : `<button class="btn secondary small" type="button" data-refresh-printers>${icon("refresh")} Refresh</button>`}
           ${canManage && discovered.length ? `<button class="btn secondary small" type="button" data-auto-configure>Auto-configure drivers (${discovered.length})</button>` : ""}
           ${canManage ? `<button class="btn small" type="button" data-add-printer>Add printer</button>` : ""}
         </div>
       </div>
+      ${renderPrinterIssuesBanner(printerData)}
+      ${renderDetectionBanner()}
       ${renderRoutingPreviewStrip(printerData?.routing_preview)}
       ${canManage ? `<form class="workflow-bar" data-workflow-quick>
         <div><strong>Quick automation mode</strong>${renderAutomationPresetCards(printing, "workflow_preset")}</div>
-        <label class="checkbox-line"><input name="auto_select_by_driver" type="checkbox" ${printing.auto_select_by_driver !== false ? "checked" : ""}> Auto-route each document by color setting and driver capabilities</label>
-        <div class="action-row"><span class="micro">Live B&amp;W / Color routing updates automatically when you add or edit a printer.</span><button class="btn secondary small" type="submit">Apply workflow</button></div>
+        ${renderUnattendedOptions(printing)}
+        <div class="action-row"><span class="micro">Live B&amp;W / Color routing updates automatically when you add, edit, or refill a printer.</span><button class="btn secondary small" type="submit">Apply workflow</button></div>
       </form>` : ""}
     </section>
     <section class="surface admin-panel detail-section">
       <div class="admin-panel-head">
-        <div><h2>Configured shop printers</h2><p>${configured.length ? `${configured.length} printer${configured.length === 1 ? "" : "s"} saved for automatic routing.` : "Add a B&W printer and a Color printer so every job picks the right tray."}</p></div>
+        <div><h2>Configured shop printers</h2><p>${configured.length ? `${configured.length} printer${configured.length === 1 ? "" : "s"} saved for automatic routing.` : "Click Detect printers or Add printer above so every job picks the right tray."}</p></div>
       </div>
-      ${printerCards ? `<div class="printer-cards-grid">${printerCards}</div>` : emptyState("No printers added yet", "Click Add printer above, or pair the local Print Agent to import connected drivers automatically.")}
+      ${printerCards ? `<div class="printer-cards-grid">${printerCards}</div>` : emptyState("No printers added yet", "Click Detect printers above to scan OS/agent drivers, or Add printer manually.")}
     </section>
     <section class="surface admin-panel detail-section">
       <div class="admin-panel-head">
         <div><h2>Connected drivers discovered</h2><p>${discovered.length ? `${discovered.length} OS printer driver${discovered.length === 1 ? "" : "s"} detected from paired agent or host spooler.` : "No live OS printer driver is visible right now."}</p></div>
-        ${canManage && unconfigured.length ? `<button class="btn small" type="button" data-auto-configure>Auto-configure all (${unconfigured.length})</button>` : ""}
+        <div class="detail-actions">
+          ${canManage ? `<button class="btn secondary small" type="button" data-detect-printers>Detect printers</button>` : ""}
+          ${canManage && unconfigured.length ? `<button class="btn small" type="button" data-auto-configure>Auto-configure all (${unconfigured.length})</button>` : ""}
+        </div>
       </div>
-      ${unconfiguredRows ? `<div class="discovered-driver-list">${unconfiguredRows}</div>` : `<p class="micro">${discovered.length ? "Every detected driver is already configured above." : "Run the Print Agent on the shop PC (or add printers manually above) to see Windows/CUPS drivers here."}</p>`}
+      ${unconfiguredRows ? `<div class="discovered-driver-list">${unconfiguredRows}</div>` : `<p class="micro">${discovered.length ? "Every detected driver is already configured above." : "Connect your printer via USB/network and click Detect printers above, or run the Print Agent on a separate shop PC."}</p>`}
     </section>
     <section class="surface admin-panel detail-section">
       <div class="admin-panel-head"><div><h2>Paired shop computers</h2><p>The agent uses outbound HTTPS polling; no public printer port is opened.</p></div>${canManage ? `<button class="btn secondary small" data-new-pairing>Generate pairing code</button>` : ""}</div>
       ${state.pairing && canManage ? `<div class="notice detail-section"><div><strong>Pairing code expires ${esc(dateTime(state.pairing.expires_at))}</strong><div class="code-box">${esc(state.pairing.code)}</div><p>Run this on the shop computer, then enter the code when prompted:</p><div class="code-box">${esc(command)}</div><button class="btn secondary small" data-copy-pair>Copy command</button></div></div>` : ""}
       ${cards || emptyState("No Print Agent paired", "Generate a one-time code, then pair the agent from the shop computer.")}
       <details class="agent-install-fold detail-section"><summary>How to connect your Windows or Linux shop PC</summary>
-        <div class="content-grid equal detail-section"><div class="surface panel"><h2>Install and pair</h2><ol class="plain-list"><li>Copy this project to the Windows or Linux computer connected to the printer.</li><li>Inspect detected drivers anytime with <code>python3 print_agent/agent.py discover</code>.</li><li>Run <code>python3 print_agent/agent.py pair --url ${esc(location.origin)} --name "Shop printer"</code>.</li><li>Run <code>python3 print_agent/agent.py test</code> and check the paper output.</li></ol><p class="micro">Windows uses Get-Printer + SumatraPDF (<code>SMX_SUMATRA_PATH</code>). Linux uses CUPS (<code>lpstat</code>/<code>lpoptions</code>).</p></div>
-        <div class="surface panel"><h2>Run the worker</h2><p>After pairing, start the worker with <code>python3 print_agent/agent.py run</code>. It uploads driver capabilities automatically and routes B&amp;W vs Color jobs safely.</p><p class="micro">Revoke any device that is lost or retired.</p><button class="btn secondary small" data-go-print-settings>Open full Print Settings</button></div></div>
+        <div class="content-grid equal detail-section"><div class="surface panel"><h2>Install and pair</h2><ol class="plain-list"><li>Copy this project to the Windows or Linux computer connected to the printer.</li><li>Inspect detected drivers anytime with <code>python3 print_agent/agent.py discover</code>.</li><li>Run <code>python3 print_agent/agent.py pair --url ${esc(location.origin)} --name "Shop printer"</code>.</li><li>Run <code>python3 print_agent/agent.py test</code> and check the paper output.</li></ol><p class="micro">Windows uses Get-Printer + SumatraPDF (<code>SMX_SUMATRA_PATH</code>). Linux uses CUPS (<code>lpstat</code>/<code>lpoptions</code>). Set <code>SMX_AUTO_ENABLE_CUPS=1</code> on Linux if CUPS pauses USB queues on sleep.</p></div>
+        <div class="surface panel"><h2>Run the worker</h2><p>After pairing, start the worker with <code>python3 print_agent/agent.py run</code>. It detects out-of-paper/jams before spooling, auto-fails over to backup printers, and recovers safely.</p><p class="micro">Revoke any device that is lost or retired.</p><button class="btn secondary small" data-go-print-settings>Open full Print Settings</button></div></div>
       </details>
     </section>`);
   const quickForm = document.querySelector("[data-workflow-quick]");
@@ -1445,7 +1511,14 @@ async function loadAgents() {
     const data = new FormData(quickForm);
     const flags = presetToPrintingFlags(data.get("workflow_preset"));
     const { printers: _keepPrinters, ...basePrinting } = state.settings?.printing || {};
-    const value = { ...basePrinting, ...flags, auto_select_by_driver: data.has("auto_select_by_driver") };
+    const value = {
+      ...basePrinting,
+      ...flags,
+      auto_select_by_driver: data.has("auto_select_by_driver"),
+      auto_retry_on_error: data.has("auto_retry_on_error"),
+      fallback_to_color_on_bw_outage: data.has("fallback_to_color_on_bw_outage"),
+      auto_complete_unattended: data.has("auto_complete_unattended"),
+    };
     try {
       await api("/api/admin/settings", { method: "PUT", body: { key: "printing", value } });
       state.settings = { ...(state.settings || {}), printing: { ...(state.settings?.printing || {}), ...value } };
@@ -1454,6 +1527,7 @@ async function loadAgents() {
     } catch (error) { toast(error.message, "error"); }
   });
   document.querySelector("[data-refresh-printers]")?.addEventListener("click", (e) => { e.currentTarget.disabled = true; void loadAgents(); });
+  document.querySelectorAll("[data-detect-printers]").forEach((btn) => btn.addEventListener("click", () => void runDetectPrinters(btn, loadAgents)));
   document.querySelector("[data-add-printer]")?.addEventListener("click", () => showPrinterModal());
   document.querySelectorAll("[data-edit-printer]").forEach((btn) => btn.addEventListener("click", () => {
     const existing = configured.find((p) => p.id === btn.dataset.editPrinter);
@@ -1480,17 +1554,7 @@ async function loadAgents() {
     const driver = unconfigured[Number(btn.dataset.importDriver)];
     if (driver) showPrinterModal(null, driver);
   }));
-  document.querySelectorAll("[data-auto-configure]").forEach((btn) => btn.addEventListener("click", async () => {
-    btn.disabled = true;
-    try {
-      const res = await api("/api/admin/printers/auto-configure", { method: "POST", body: {} });
-      toast(`Auto-configured ${(res.added || []).length} printer${(res.added || []).length === 1 ? "" : "s"}.`, "success");
-      await loadAgents();
-    } catch (error) {
-      btn.disabled = false;
-      toast(error.message, "error");
-    }
-  }));
+  document.querySelectorAll("[data-auto-configure]").forEach((btn) => btn.addEventListener("click", () => void runAutoConfigurePrinters(btn, loadAgents)));
   document.querySelector("[data-new-pairing]")?.addEventListener("click", async () => {
     try { state.pairing = { ...(await api("/api/admin/agents/pairing-code", { method: "POST", body: {} })), code: "" }; state.pairing.code = state.pairing.pairing_code; await loadAgents(); }
     catch (error) { toast(error.message, "error"); }
@@ -1508,7 +1572,7 @@ async function loadAgents() {
 }
 
 function renderAgentCard(agent) {
-  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? ", default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"}, ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}${printer.recommended_role ? ` · ${esc(printerRoleLabel(printer.recommended_role))}` : ""}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
+  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? ", default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"}, ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}${printer.recommended_role ? ` · ${esc(printerRoleLabel(printer.recommended_role))}` : ""}${printer.status_detail && printer.status !== "ready" ? ` · ${esc(printer.status_detail)}` : ""}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
   return `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(agent.name)}</strong><div class="table-secondary">${esc(agent.version || "Agent version unknown")}, last heartbeat ${esc(dateTime(agent.last_heartbeat_at))}</div></div>${statusBadge(agent.revoked_at ? "revoked" : agent.status)}</div>
     <div class="printer-list">${printers}</div>${agent.active_job_id ? `<p class="micro">Active job: ${esc(agent.active_job_id)}</p>` : ""}${agent.last_error ? ownerNotice(agent.last_error, "error") : ""}
     ${!agent.revoked_at ? `<div class="detail-actions"><button class="btn danger small" data-revoke-agent="${esc(agent.id)}">Revoke device</button></div>` : ""}</article>`;

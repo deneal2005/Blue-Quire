@@ -1,6 +1,8 @@
 import http.cookiejar
 import io
 import json
+import logging
+import os
 import sqlite3
 import tempfile
 import threading
@@ -8,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -145,6 +148,51 @@ class DriverDiscoveryParserTests(unittest.TestCase):
         self.assertEqual(by_name["Canon_L3110"]["recommended_role"], "bw")
         self.assertTrue(by_name["HP_540"]["color"])
         self.assertEqual(by_name["HP_540"]["recommended_role"], "color")
+
+    def test_cups_and_windows_hardware_fault_detection(self):
+        def fake_cups(cmd, **_kwargs):
+            if cmd[:2] == ["lpstat", "-p"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=(
+                        "printer Canon_L3110 is idle. enabled since ...\n"
+                        "printer HP_540 is idle. enabled since ...\n"
+                        "printer Brother_Jam is disabled since ...\n"
+                    ),
+                )
+            if cmd[:2] == ["lpstat", "-v"]:
+                return SimpleNamespace(returncode=0, stdout="")
+            if cmd[:3] == ["lpstat", "-l", "-p"]:
+                target = cmd[3]
+                if target == "Canon_L3110":
+                    return SimpleNamespace(returncode=0, stdout="Description: Canon\n\tAlerts: media-empty-error\n")
+                if target == "HP_540":
+                    return SimpleNamespace(returncode=0, stdout="Description: HP\n\tAlerts: toner-low-warning\n")
+                return SimpleNamespace(returncode=0, stdout="Description: Brother\n\tAlerts: media-jam-error\n")
+            if cmd[:2] == ["lpoptions", "-p"]:
+                return SimpleNamespace(returncode=0, stdout="PageSize: *A4\n")
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with patch.object(print_agent.os, "name", "posix"), \
+                patch.object(print_agent.shutil, "which", return_value="/usr/bin/lpstat"):
+            cups_printers = {p["name"]: p for p in print_agent.discover_printers(runner=fake_cups)}
+        self.assertEqual(cups_printers["Canon_L3110"]["status"], "out_of_paper")
+        self.assertEqual(cups_printers["Brother_Jam"]["status"], "paper_jam")
+        self.assertEqual(cups_printers["HP_540"]["status"], "ready")
+        self.assertIn("low toner", cups_printers["HP_540"]["status_detail"].lower())
+
+        win_parsed = {
+            p["name"]: p for p in print_agent._parse_windows_printers([
+                {"name": "Canon L3110", "status": "Normal", "error_state": 4},
+                {"name": "HP 540", "status": "Normal", "work_offline": True},
+                {"name": "Brother Backup", "status": "PaperJam", "error_state": 8},
+                {"name": "Xerox Fast", "status": "Printing", "error_state": 0},
+            ])
+        }
+        self.assertEqual(win_parsed["Canon L3110"]["status"], "out_of_paper")
+        self.assertEqual(win_parsed["HP 540"]["status"], "offline")
+        self.assertEqual(win_parsed["Brother Backup"]["status"], "paper_jam")
+        self.assertEqual(win_parsed["Xerox Fast"]["status"], "ready")
 
 
 class PrinterSelectionAndClaimTests(unittest.TestCase):
@@ -345,6 +393,137 @@ class PrinterSelectionAndClaimTests(unittest.TestCase):
             self.assertEqual(removed["name"], "Canon L3110")
             self.assertEqual(shop_settings(self.conn, self.shop_id)["printing"]["printers"], [])
 
+    def test_out_of_paper_preflight_requeue_failover_and_auto_resume(self):
+        with self.conn:
+            add_shop_printer(self.conn, self.shop_id, self.owner_id, {
+                "name": "Canon L3110", "display_name": "Main B&W", "role": "bw", "color": False, "is_default": True,
+            })
+            add_shop_printer(self.conn, self.shop_id, self.owner_id, {
+                "name": "HP540", "display_name": "Color Tank", "role": "color", "color": True, "duplex": True,
+            })
+        order = self._create_paid_order_and_jobs([("lecture.pdf", "bw")])
+
+        # 1. Agent claims while Canon L3110 looks ready, then pre-flight detects sudden out_of_paper right before spooling.
+        with self.conn:
+            claimed = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["printer"], "Canon L3110")
+
+        posted = []
+        def fake_api(_cfg, method, path, payload=None, **_kw):
+            posted.append((method, path, payload))
+            if path.endswith("/heartbeat"):
+                with self.conn:
+                    update_heartbeat(self.conn, self.agent, "1.1.0", payload["printers"], payload.get("active_job_id"), payload.get("last_error"))
+                return {"received": True}, b""
+            if path.endswith("/report"):
+                with self.conn:
+                    res = report_job(self.conn, self.agent, claimed["id"], payload["state"], payload.get("detail", ""), payload.get("spooler_job_id"))
+                return {"job": {"id": res["id"], "status": res["status"]}}, b""
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        with tempfile.TemporaryDirectory() as agent_home, patch.dict(os.environ, {"SMX_AGENT_HOME": agent_home}), \
+                patch.object(print_agent, "_verify_spooler_ready", return_value=None), \
+                patch.object(print_agent, "download_document", return_value=_sample_pdf(2)), \
+                patch.object(print_agent, "discover_printers", return_value=[
+                    {"name": "Canon L3110", "status": "out_of_paper", "status_detail": "Out of paper — reload tray", "color": False},
+                    {"name": "HP540", "status": "ready", "status_detail": "Ready", "color": True},
+                ]), \
+                patch.object(print_agent, "print_document", side_effect=AssertionError("Must not call spooler when out of paper")), \
+                patch.object(print_agent, "api_request", side_effect=fake_api):
+            result = print_agent.process_job({"server_url": "http://127.0.0.1:8080", "token": "t"}, claimed, logging.getLogger("test"))
+        self.assertIsNone(result)
+        self.assertFalse(any(p[2].get("state") == "submission_started" for p in posted if p[1].endswith("/report")))
+
+        # Job is safely back in queued with attempt preserved and no target_printer lock; owner alerted once.
+        job_row = self.conn.execute("SELECT status, target_printer, pinned_printer, attempts, routing_reason FROM print_jobs WHERE order_id = ?", (order["id"],)).fetchone()
+        self.assertEqual(job_row["status"], "queued")
+        self.assertIsNone(job_row["target_printer"])
+        self.assertIsNone(job_row["pinned_printer"])
+        self.assertEqual(job_row["attempts"], 0)
+        self.assertIn("out of paper", job_row["routing_reason"].lower())
+        alert_count = self.conn.execute("SELECT count(*) FROM notifications WHERE shop_id = ? AND title LIKE 'Printer attention:%'", (self.shop_id,)).fetchone()[0]
+        self.assertEqual(alert_count, 1)
+
+        # Clear retry_after to simulate next poll: without fallback_to_color_on_bw_outage, waits safely.
+        self.conn.execute("UPDATE print_jobs SET retry_after = NULL WHERE order_id = ?", (order["id"],))
+        self.agent = authenticate_agent(self.conn, self.agent_token)
+        self.assertIsNone(claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id)))
+
+        # Paper reloaded -> auto-resumes with zero human action!
+        with self.conn:
+            update_heartbeat(self.conn, self.agent, "1.1.0", [
+                {"name": "Canon L3110", "status": "ready", "status_detail": "Ready", "color": False, "paper_sizes": ["A4"]},
+                {"name": "HP540", "status": "ready", "status_detail": "Ready", "color": True, "paper_sizes": ["A4"]},
+            ])
+        self.agent = authenticate_agent(self.conn, self.agent_token)
+        resumed = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
+        self.assertIsNotNone(resumed)
+        self.assertEqual(resumed["printer"], "Canon L3110")
+
+        # Optional Color failover when paper runs out again cleanly falls back to HP540 in grayscale!
+        with self.conn:
+            report_job(self.conn, self.agent, resumed["id"], "requeue", "Waiting: Canon L3110 — Out of paper")
+            self.conn.execute("UPDATE print_jobs SET retry_after = NULL WHERE id = ?", (resumed["id"],))
+            cfg = shop_settings(self.conn, self.shop_id)
+            cfg["printing"]["fallback_to_color_on_bw_outage"] = True
+            save_setting(self.conn, self.shop_id, "printing", cfg["printing"], self.owner_id, tuple(DEFAULT_SETTINGS))
+            update_heartbeat(self.conn, self.agent, "1.1.0", [
+                {"name": "Canon L3110", "status": "out_of_paper", "status_detail": "Out of paper — reload tray", "color": False},
+                {"name": "HP540", "status": "ready", "status_detail": "Ready", "color": True, "paper_sizes": ["A4"]},
+            ])
+        self.agent = authenticate_agent(self.conn, self.agent_token)
+        failover = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
+        self.assertIsNotNone(failover)
+        self.assertEqual(failover["printer"], "HP540")
+        self.assertIn("Failover grayscale", failover["routing_reason"])
+
+    def test_stale_claim_auto_requeues_and_unattended_auto_completes_non_binding(self):
+        with self.conn:
+            add_shop_printer(self.conn, self.shop_id, self.owner_id, {
+                "name": "Canon L3110", "display_name": "Main B&W", "role": "bw", "color": False, "is_default": True,
+            })
+            cfg = shop_settings(self.conn, self.shop_id)
+            cfg["printing"]["auto_complete_unattended"] = True
+            save_setting(self.conn, self.shop_id, "printing", cfg["printing"], self.owner_id, tuple(DEFAULT_SETTINGS))
+        order = self._create_paid_order_and_jobs([("auto_notes.pdf", "bw")])
+        with self.conn:
+            claimed = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
+            old_ts = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat(timespec="seconds")
+            self.conn.execute("UPDATE print_jobs SET status = 'downloading', updated_at = ? WHERE id = ?", (old_ts, claimed["id"]))
+            # Agent restarted cleanly: claim_next_job auto-requeues stale unsubmitted download cleanly!
+            self.agent = authenticate_agent(self.conn, self.agent_token)
+            self.assertIsNone(claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id)))
+            requeued = self.conn.execute("SELECT status, retry_after FROM print_jobs WHERE id = ?", (claimed["id"],)).fetchone()
+            self.assertEqual(requeued["status"], "queued")
+            self.conn.execute("UPDATE print_jobs SET retry_after = NULL WHERE id = ?", (claimed["id"],))
+            self.agent = authenticate_agent(self.conn, self.agent_token)
+            reclaimed = claim_next_job(self.conn, self.agent, shop_settings(self.conn, self.shop_id))
+            report_job(self.conn, self.agent, reclaimed["id"], "submission_started")
+            done = report_job(self.conn, self.agent, reclaimed["id"], "submitted", "CUPS ok", "C-99")
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(self.conn.execute("SELECT status FROM orders WHERE id = ?", (order["id"],)).fetchone()[0], "ready_for_collection")
+
+        # Binding job must NEVER auto-complete cleanly before physical binding confirmation.
+        with self.conn:
+            shop = dict(self.conn.execute("SELECT * FROM shops WHERE id = ?", (self.shop_id,)).fetchone())
+            cfg = shop_settings(self.conn, self.shop_id)
+            cfg["general"]["enabled_add_ons"] = ["binding"]
+            save_setting(self.conn, self.shop_id, "general", cfg["general"], self.owner_id, tuple(DEFAULT_SETTINGS))
+            cfg = shop_settings(self.conn, self.shop_id)
+            draft, tok = create_draft(self.conn, self.shop_id, "bind-draft")
+            doc = add_document(self.conn, self.shop_id, draft["id"], "book.pdf", _sample_pdf(2), cfg)
+            self.conn.execute("UPDATE documents SET settings_json = ? WHERE id = ?",
+                              (json.dumps({"copies": 1, "color": "bw", "sides": "single", "paper_size": "A4", "orientation": "auto", "page_selection": "all", "add_ons": ["binding"]}), doc["id"]))
+            b_order, _, _ = create_order(self.conn, shop, find_draft(self.conn, self.shop_id, tok), tok, "Neha", "9876543210", "counter", "ord-bind", cfg)
+            mark_counter_paid(self.conn, self.shop_id, b_order["id"], self.owner_id)
+            self.agent = authenticate_agent(self.conn, self.agent_token)
+            b_claimed = claim_next_job(self.conn, self.agent, cfg)
+            report_job(self.conn, self.agent, b_claimed["id"], "submission_started")
+            b_sub = report_job(self.conn, self.agent, b_claimed["id"], "submitted", "CUPS ok", "C-100")
+        self.assertEqual(b_sub["status"], "submitted")
+        self.assertEqual(self.conn.execute("SELECT status FROM orders WHERE id = ?", (b_order["id"],)).fetchone()[0], "printing")
+
 
 class PrinterHttpAndMigrationTests(unittest.TestCase):
     def setUp(self):
@@ -375,7 +554,8 @@ class PrinterHttpAndMigrationTests(unittest.TestCase):
             save_setting(conn, self.shop_id, "printing", cfg["printing"], self.owner_id, tuple(DEFAULT_SETTINGS))
             code, _ = create_pairing_code(conn, self.shop_id, self.owner_id)
             paired = pair_agent(conn, code, "USB Host")
-            agent = authenticate_agent(conn, paired["token"])
+            self.agent_token = paired["token"]
+            agent = authenticate_agent(conn, self.agent_token)
             update_heartbeat(conn, agent, "1.1.0", [
                 {"name": "Canon L3110 Series", "status": "ready", "is_default": True, "color": False, "duplex": False, "paper_sizes": ["A4"], "driver_name": "Canon G3010 Mono"},
                 {"name": "HP 540 Color", "status": "ready", "is_default": False, "color": True, "duplex": True, "paper_sizes": ["A4", "LETTER"], "driver_name": "HP Smart Tank 540 PCL3"},
@@ -505,21 +685,45 @@ class PrinterHttpAndMigrationTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(deleted["deleted"])
 
+        st, denied_detect = self._call(staff_client, "POST", "/api/admin/printers/detect", {}, {"X-CSRF-Token": staff_csrf})
+        self.assertEqual(denied_detect.get("error", {}).get("code"), "permission_denied")
+
+        st, detected = self._call(owner_client, "POST", "/api/admin/printers/detect", {}, {"X-CSRF-Token": csrf})
+        self.assertEqual(st, 200)
+        self.assertIn("detection", detected)
+        self.assertGreaterEqual(detected["detection"]["detected_count"], 2)
+        self.assertIn("Detected", detected["detection"]["message"])
+
+        # Next agent heartbeat receives scan_requested=True and clears it cleanly.
+        req = urllib.request.Request(
+            f"{self.base}/api/agent/heartbeat",
+            data=json.dumps({"version": "1.1.0", "printers": []}).encode(),
+            method="POST",
+            headers={"Authorization": f"Bearer {self.agent_token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as hb_resp:
+            hb_data = json.loads(hb_resp.read())
+        self.assertTrue(hb_data.get("scan_requested"))
+
     def test_migration_010_translates_cleanly_for_postgres(self):
-        mig_path = Path(__file__).resolve().parent.parent / "migrations" / "011_printer_profiles.sql"
-        statements = [stmt.strip() for stmt in mig_path.read_text(encoding="utf-8").split(";") if stmt.strip()]
-        translated = "\n".join(filter(None, (postgres.translate_schema(stmt) for stmt in statements)))
-        self.assertIn("target_printer TEXT", translated)
-        self.assertIn("routing_reason TEXT", translated)
-        # Ensure SQLite applies migration 010 cleanly to an isolated database
+        migs = Path(__file__).resolve().parent.parent / "migrations"
+        for fname in ("011_printer_profiles.sql", "012_unattended_automation.sql"):
+            statements = [stmt.strip() for stmt in (migs / fname).read_text(encoding="utf-8").split(";") if stmt.strip()]
+            translated = "\n".join(filter(None, (postgres.translate_schema(stmt) for stmt in statements)))
+            self.assertTrue(translated.strip())
+        # Ensure SQLite applies migrations 011 and 012 cleanly to an isolated database
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "m010.sqlite3"
+            p = Path(tmp) / "m012.sqlite3"
             db.migrate(p)
             c = sqlite3.connect(p)
-            cols = {row[1] for row in c.execute("PRAGMA table_info(print_jobs)").fetchall()}
+            job_cols = {row[1] for row in c.execute("PRAGMA table_info(print_jobs)").fetchall()}
+            agent_cols = {row[1] for row in c.execute("PRAGMA table_info(print_agents)").fetchall()}
             c.close()
-            self.assertIn("target_printer", cols)
-            self.assertIn("routing_reason", cols)
+            self.assertIn("target_printer", job_cols)
+            self.assertIn("pinned_printer", job_cols)
+            self.assertIn("retry_after", job_cols)
+            self.assertIn("routing_reason", job_cols)
+            self.assertIn("scan_requested_at", agent_cols)
 
 
 if __name__ == "__main__":

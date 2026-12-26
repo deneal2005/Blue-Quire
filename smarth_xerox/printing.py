@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -16,6 +18,24 @@ from .security import digest, random_token
 ACTIVE_JOB_STATES = "('queued','paused','claimed','downloading','submitting','submitted','spooler_reported','printing')"
 PRINTER_ROLES = ("bw", "color", "both")
 SUPPORTED_PAPER_SIZES = ("A4", "A3", "LEGAL", "LETTER")
+PRINTER_ISSUE_LABELS = {
+    "out_of_paper": "out of paper (reload tray — auto-resumes)",
+    "paper_jam": "paper jam",
+    "door_open": "cover or door open",
+    "toner_empty": "toner or ink empty",
+    "bin_full": "output tray full",
+    "paused": "queue paused",
+    "offline": "offline or unplugged",
+    "agent_offline": "agent PC offline",
+    "unknown": "waiting for agent",
+}
+
+
+def printer_issue_label(status: str | None, detail: str | None = "") -> str:
+    s = str(status or "offline").strip().lower()
+    if detail and s in PRINTER_ISSUE_LABELS:
+        return detail.strip()
+    return PRINTER_ISSUE_LABELS.get(s, s.replace("_", " "))
 
 
 def infer_recommended_role(name: str, driver_name: str = "", color: bool | None = None) -> str:
@@ -228,23 +248,31 @@ def authenticate_agent(conn: sqlite3.Connection, token: str | None) -> dict | No
 
 @atomic_operation
 def update_heartbeat(conn: sqlite3.Connection, agent: dict, version: str,
-                     printers: list, active_job_id: str | None = None, last_error: str | None = None) -> None:
-    _live_agent(conn, agent)
+                     printers: list, active_job_id: str | None = None, last_error: str | None = None) -> bool:
+    current = _live_agent(conn, agent)
     if not isinstance(printers, list) or len(printers) > 50:
         raise ValueError("Printer inventory must be a list of at most 50 printers.")
+    prior_status_by_name = {
+        str(p.get("name", "")).strip().lower(): str(p.get("status", "unknown"))
+        for p in json.loads(current.get("printers_json") or "[]")
+        if isinstance(p, dict) and p.get("name")
+    }
     cleaned = []
     for printer in printers:
         if not isinstance(printer, dict) or not isinstance(printer.get("name"), str) or not printer["name"].strip():
             raise ValueError("Printer inventory is invalid.")
         name = printer["name"].strip()[:160]
         driver_name = str(printer.get("driver_name", "") or "").strip()[:120]
+        status = str(printer.get("status", "unknown"))[:60]
+        status_detail = str(printer.get("status_detail", "") or "").strip()[:120]
         color = printer.get("color") if isinstance(printer.get("color"), bool) else None
         rec_role = printer.get("recommended_role")
         if rec_role not in PRINTER_ROLES:
             rec_role = infer_recommended_role(name, driver_name, color)
         cleaned.append({
             "name": name,
-            "status": str(printer.get("status", "unknown"))[:60],
+            "status": status,
+            "status_detail": status_detail,
             "is_default": bool(printer.get("is_default", False)),
             "color": color,
             "duplex": printer.get("duplex") if isinstance(printer.get("duplex"), bool) else None,
@@ -253,18 +281,27 @@ def update_heartbeat(conn: sqlite3.Connection, agent: dict, version: str,
             "driver_name": driver_name,
             "recommended_role": rec_role,
         })
+        prev_status = prior_status_by_name.get(name.lower())
+        if status in ("out_of_paper", "paper_jam", "door_open", "toner_empty", "bin_full") and prev_status != status:
+            notify(
+                conn, agent["shop_id"], "owner",
+                f"Printer attention: {name}",
+                f"{name} reported {printer_issue_label(status, status_detail)}. Waiting jobs will failover or auto-resume once ready.",
+            )
     active = conn.execute(
         "SELECT id FROM print_jobs WHERE shop_id = ? AND agent_id = ? "
         "AND status IN ('claimed','downloading','submitting') LIMIT 1",
         (agent["shop_id"], agent["id"]),
     ).fetchone()
     active_job_id = active["id"] if active else None
+    scan_was_requested = bool(current.get("scan_requested_at"))
     conn.execute(
         "UPDATE print_agents SET status = 'online', version = ?, printers_json = ?, active_job_id = ?, "
-        "last_error = ?, last_heartbeat_at = ? WHERE id = ? AND shop_id = ? AND revoked_at IS NULL",
+        "last_error = ?, scan_requested_at = NULL, last_heartbeat_at = ? WHERE id = ? AND shop_id = ? AND revoked_at IS NULL",
         (version[:40], json.dumps(cleaned, separators=(",", ":")), active_job_id,
          last_error[:500] if last_error else None, now_iso(), agent["id"], agent["shop_id"]),
     )
+    return scan_was_requested
 
 
 def list_agents(conn: sqlite3.Connection, shop_id: str) -> list[dict]:
@@ -287,6 +324,7 @@ def discover_local_printers() -> list[dict]:
             {
                 "name": str(item.get("name", ""))[:160],
                 "status": str(item.get("status", "ready"))[:60],
+                "status_detail": str(item.get("status_detail", "") or "")[:120],
                 "is_default": bool(item.get("is_default", False)),
                 "color": item.get("color") if isinstance(item.get("color"), bool) else None,
                 "duplex": item.get("duplex") if isinstance(item.get("duplex"), bool) else None,
@@ -392,7 +430,8 @@ def select_printer_for_job(
             return None, f"Selected printer '{profile['name']}' is paused in shop settings.", True
         live = live_by_key.get(tkey)
         if require_live and (not live or live.get("status") != "ready"):
-            return None, f"Selected printer '{target_printer}' is offline or not connected.", False
+            issue = printer_issue_label(live.get("status") if live else "offline", live.get("status_detail") if live else "")
+            return None, f"Waiting — {target_printer}: {issue}.", False
         effective = {**(profile or {}), **(live or {})}
         if "name" not in effective:
             effective["name"] = profile["name"] if profile else target_printer
@@ -413,26 +452,29 @@ def select_printer_for_job(
             if legacy_color:
                 rules.append({"name": legacy_color, "role": "color", "is_default": False, "enabled": True})
 
+    def _merge_rule(rule: dict, live: dict | None) -> dict:
+        return {
+            **rule,
+            **(live or {}),
+            "name": live["name"] if live else rule["name"],
+            "color": rule["color"] if rule.get("color") is not None else (live.get("color") if live else None),
+            "duplex": rule["duplex"] if rule.get("duplex") is not None else (live.get("duplex") if live else None),
+            "paper_sizes": rule.get("paper_sizes") or (live.get("paper_sizes") if live else []) or [],
+        }
+
     matching_rules = [r for r in rules if r.get("enabled", True) and _rule_allows_job(r.get("role", "both"), job_color)]
     if has_configured_rules and matching_rules:
         scored: list[tuple[int, dict, str]] = []
         last_mismatch: str | None = None
-        offline_names: list[str] = []
+        offline_reasons: list[str] = []
         for rule in matching_rules:
             rkey = rule["name"].strip().lower()
             live = live_by_key.get(rkey)
             if require_live and (not live or live.get("status") != "ready"):
-                offline_names.append(rule.get("display_name") or rule["name"])
+                issue = printer_issue_label(live.get("status") if live else "offline", live.get("status_detail") if live else "")
+                offline_reasons.append(f"{rule.get('display_name') or rule['name']}: {issue}")
                 continue
-            merged = {
-                **rule,
-                **(live or {}),
-                "name": live["name"] if live else rule["name"],
-                # Preserve explicit profile limits/role while respecting live driver fields if unset in profile
-                "color": rule["color"] if rule.get("color") is not None else (live.get("color") if live else None),
-                "duplex": rule["duplex"] if rule.get("duplex") is not None else (live.get("duplex") if live else None),
-                "paper_sizes": rule.get("paper_sizes") or (live.get("paper_sizes") if live else []) or [],
-            }
+            merged = _merge_rule(rule, live)
             mismatch = _check_hardware_compatibility(merged, settings)
             if mismatch:
                 last_mismatch = mismatch
@@ -462,11 +504,22 @@ def select_printer_for_job(
             scored.sort(key=lambda item: item[0], reverse=True)
             _, best, label = scored[0]
             return best, label, False
-        if last_mismatch and not offline_names:
+        if offline_reasons and job_color == "bw" and printing.get("fallback_to_color_on_bw_outage", False):
+            # Optional failover: print B&W job in grayscale on a ready Color printer instead of holding customer pickup.
+            for rule in rules:
+                if not rule.get("enabled", True) or rule.get("role") != "color":
+                    continue
+                live = live_by_key.get(rule["name"].strip().lower())
+                if require_live and (not live or live.get("status") != "ready"):
+                    continue
+                merged = _merge_rule(rule, live)
+                if _check_hardware_compatibility(merged, settings) is None:
+                    return merged, f"Failover grayscale on {merged['name']} ({'; '.join(offline_reasons)})", False
+        if last_mismatch and not offline_reasons:
             return None, last_mismatch, True
-        if offline_names:
+        if offline_reasons:
             kind = "Color" if job_color == "color" else "B&W"
-            return None, f"Configured {kind} printer ({', '.join(offline_names)}) is offline or waiting for agent.", False
+            return None, f"Waiting ({kind}) — {'; '.join(offline_reasons)}", False
 
     # If shop explicitly configured rules for other roles (e.g. only 'color' while no 'bw' rule),
     # allow auto-selecting a connected driver if `auto_select_by_driver` is True and another ready driver matches.
@@ -581,24 +634,95 @@ def list_shop_printers(conn: sqlite3.Connection, shop_id: str, shop_config: dict
     live = collect_shop_live_printers(conn, shop_id, include_local=True)
     live_map = {p["name"].strip().lower(): p for p in live}
     configured = []
+    issue_printers = []
     for raw in shop_config["printing"].get("printers") or []:
         drv = live_map.get(raw["name"].strip().lower())
+        drv_status = drv["status"] if drv else "not_connected"
+        drv_detail = drv.get("status_detail", "") if drv else ""
         configured.append({
             **raw,
-            "driver_status": drv["status"] if drv else "not_connected",
+            "driver_status": drv_status,
+            "driver_detail": drv_detail,
             "agent_name": drv.get("agent_name", "") if drv else "",
             "agent_online": bool(drv and drv.get("agent_online")),
             "driver_detected": drv,
         })
+        if raw.get("enabled", True) and drv_status in ("out_of_paper", "paper_jam", "door_open", "toner_empty", "bin_full", "paused", "offline", "agent_offline"):
+            issue_printers.append({
+                "name": raw.get("display_name") or raw["name"],
+                "queue_name": raw["name"],
+                "status": drv_status,
+                "detail": printer_issue_label(drv_status, drv_detail),
+            })
+    seen_issues = {item["queue_name"].strip().lower() for item in issue_printers}
+    for drv in live:
+        qkey = drv["name"].strip().lower()
+        if drv.get("status") in ("out_of_paper", "paper_jam", "door_open", "toner_empty", "bin_full", "paused", "offline") and qkey not in seen_issues:
+            issue_printers.append({
+                "name": drv["name"],
+                "queue_name": drv["name"],
+                "status": drv["status"],
+                "detail": printer_issue_label(drv["status"], drv.get("status_detail")),
+            })
     configured_names = {p["name"].strip().lower() for p in configured}
     discovered_unconfigured = [p for p in live if p["name"].strip().lower() not in configured_names]
     return {
         "printers": configured,
         "discovered": live,
         "unconfigured": discovered_unconfigured,
+        "issue_printers": issue_printers,
         "routing_preview": routing_preview(shop_config, live),
         "printing": shop_config["printing"],
         "local_scan_enabled": bool(getattr(config, "ALLOW_LOCAL_PRINTER_SCAN", False)),
+    }
+
+
+@atomic_operation
+def detect_shop_printers(conn: sqlite3.Connection, shop_id: str, actor_id: str) -> dict:
+    """Trigger an immediate local + paired-agent printer scan and return diagnostics."""
+    now = now_iso()
+    conn.execute(
+        "UPDATE print_agents SET scan_requested_at = ? WHERE shop_id = ? AND revoked_at IS NULL",
+        (now, shop_id),
+    )
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(timespec="seconds")
+    online_agents = conn.execute(
+        "SELECT count(*) FROM print_agents WHERE shop_id = ? AND revoked_at IS NULL "
+        "AND status = 'online' AND last_heartbeat_at >= ?",
+        (shop_id, cutoff),
+    ).fetchone()[0]
+    inventory = list_shop_printers(conn, shop_id, shop_settings(conn, shop_id))
+    detected_count = len(inventory["discovered"])
+    unconfigured_count = len(inventory["unconfigured"])
+    issue_count = len(inventory["issue_printers"])
+    local_ok = bool(getattr(config, "ALLOW_LOCAL_PRINTER_SCAN", False))
+    if detected_count:
+        msg = f"Detected {detected_count} printer(s)"
+        if unconfigured_count:
+            msg += f" ({unconfigured_count} ready to add)"
+        if issue_count:
+            msg += f" · {issue_count} printer alert(s) reported"
+    elif online_agents > 0:
+        msg = "Print Agent is online, but no OS printers were reported by Windows/CUPS yet."
+    elif local_ok:
+        msg = "No OS printers were found on this machine. Check printer power/USB cable, OS spooler, or pair the shop PC's Print Agent."
+    else:
+        msg = "Host driver scan is disabled in hosted mode. Run Print Agent (`python3 print_agent/agent.py run`) on the shop computer to detect connected printers."
+    log_action(conn, shop_id, actor_id, "printer.detected", "printer", None, {
+        "detected": detected_count, "unconfigured": unconfigured_count, "online_agents": online_agents,
+    })
+    return {
+        **inventory,
+        "detection": {
+            "scanned_at": now,
+            "local_scan_enabled": local_ok,
+            "host_os": "Windows" if os.name == "nt" else ("macOS" if sys.platform == "darwin" else "Linux / CUPS"),
+            "online_agents": online_agents,
+            "detected_count": detected_count,
+            "unconfigured_count": unconfigured_count,
+            "issue_count": issue_count,
+            "message": msg,
+        },
     }
 
 
@@ -851,9 +975,9 @@ def create_print_jobs(conn: sqlite3.Connection, shop_id: str, order_id: str, met
         dedupe = f"{order_id}:{document['id']}:{method}:{previous_attempts + 1}"
         conn.execute(
             "INSERT INTO print_jobs(id, shop_id, order_id, document_id, method, status, dedupe_key, attempts, "
-            "target_printer, routing_reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+            "target_printer, pinned_printer, routing_reason, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
             (job_id, shop_id, order_id, document["id"], method, dedupe, previous_attempts,
-             target_printer, routing_reason, now_iso(), now_iso()),
+             target_printer, target_printer, routing_reason, now_iso(), now_iso()),
         )
         conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, state, detail, created_at) VALUES (?, ?, ?, 'queued', ?, ?)",
                      (str(uuid.uuid4()), shop_id, job_id, f"Approved by {actor_id or 'automation'}", now_iso()))
@@ -890,10 +1014,34 @@ def set_job_printer(conn: sqlite3.Connection, shop_id: str, job_id: str, printer
     else:
         matched, reason, _ = select_printer_for_job(shop_cfg, live, doc_settings, require_live=False)
         target_val, reason_val = None, reason
-    conn.execute("UPDATE print_jobs SET target_printer = ?, routing_reason = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
-                 (target_val, reason_val, now_iso(), shop_id, job_id))
+    conn.execute(
+        "UPDATE print_jobs SET target_printer = ?, pinned_printer = ?, routing_reason = ?, updated_at = ? WHERE shop_id = ? AND id = ?",
+        (target_val, target_val, reason_val, now_iso(), shop_id, job_id),
+    )
     log_action(conn, shop_id, actor_id, "print.job.printer_changed", "print_job", job_id, {"printer": target_val or "auto"})
     return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
+
+
+def _release_job_for_retry(conn: sqlite3.Connection, job: dict, reason: str, *,
+                           delay_seconds: int = 5, preserve_attempt: bool = False) -> dict:
+    timestamp = now_iso()
+    retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat(timespec="seconds")
+    pinned = job["pinned_printer"] if "pinned_printer" in job.keys() else None
+    conn.execute(
+        "UPDATE print_jobs SET status = 'queued', agent_id = NULL, target_printer = ?, "
+        "attempts = CASE WHEN ? THEN CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END ELSE attempts END, "
+        "retry_after = ?, routing_reason = ?, error_message = NULL, updated_at = ? WHERE id = ?",
+        (pinned, 1 if preserve_attempt else 0, retry_at, reason[:300], timestamp, job["id"]),
+    )
+    conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?",
+                 (job["agent_id"], job["id"]))
+    _set_order_state(conn, job["shop_id"], job["order_id"], "queued")
+    conn.execute(
+        "INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) "
+        "VALUES (?, ?, ?, ?, 'requeued', ?, ?)",
+        (str(uuid.uuid4()), job["shop_id"], job["id"], job["agent_id"], reason[:500], timestamp),
+    )
+    return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job["id"],)).fetchone())
 
 
 @atomic_operation
@@ -901,18 +1049,28 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     agent = _live_agent(conn, agent)
     if not shop_config["printing"].get("automatic_enabled", False):
         return None
-    stale_before = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    stale_before = (datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat(timespec="seconds")
     stale = conn.execute(
         "SELECT * FROM print_jobs WHERE shop_id = ? AND status IN ('claimed', 'downloading') AND updated_at < ?",
         (agent["shop_id"], stale_before),
     ).fetchall()
+    auto_retry = bool(shop_config["printing"].get("auto_retry_on_error", True))
+    max_attempts = max(0, int(shop_config["printing"].get("retry_limit", 2)))
     for job in stale:
-        conn.execute("UPDATE print_jobs SET status = 'failed', error_message = 'Agent stopped responding during the job.', updated_at = ? WHERE id = ?",
-                     (now_iso(), job["id"]))
-        conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?", (job["agent_id"], job["id"]))
-        _set_order_state(conn, agent["shop_id"], job["order_id"], "failed")
-        notify(conn, agent["shop_id"], "owner", "Print agent stopped responding",
-               "A claimed document did not reach spooler submission. Staff can review and retry.", job["order_id"])
+        if auto_retry and job["attempts"] <= max_attempts:
+            _release_job_for_retry(
+                conn, dict(job),
+                "Auto-requeued: previous Print Agent lost connection before spooling.",
+                delay_seconds=5,
+            )
+            log_action(conn, agent["shop_id"], None, "print_agent.stale_requeued", "print_job", job["id"])
+        else:
+            conn.execute("UPDATE print_jobs SET status = 'failed', error_message = 'Agent stopped responding during the job.', updated_at = ? WHERE id = ?",
+                         (now_iso(), job["id"]))
+            conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?", (job["agent_id"], job["id"]))
+            _set_order_state(conn, agent["shop_id"], job["order_id"], "failed")
+            notify(conn, agent["shop_id"], "owner", "Print agent stopped responding",
+                   "A claimed document did not reach spooler submission. Staff can review and retry.", job["order_id"])
     active = conn.execute("SELECT id FROM print_jobs WHERE shop_id = ? AND agent_id = ? AND status IN ('claimed','downloading','submitting')",
                           (agent["shop_id"], agent["id"])).fetchone()
     if active:
@@ -920,19 +1078,20 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     printers = json.loads(agent.get("printers_json") or "[]")
     if not printers:
         return None
+    now = now_iso()
     candidates = conn.execute(
         "SELECT j.*, o.ticket, o.payment_status, d.original_name, d.storage_name, d.mime_type, d.size_bytes, "
         "d.page_count, d.settings_json FROM print_jobs j JOIN orders o ON o.id = j.order_id AND o.shop_id = j.shop_id "
         "JOIN documents d ON d.id = j.document_id AND d.shop_id = j.shop_id "
         "WHERE j.shop_id = ? AND j.method = 'automatic' AND j.status = 'queued' AND o.payment_status = 'paid' AND o.status != 'cancelled' "
-        "AND d.storage_name NOT LIKE 'expired-%' AND d.needs_review = 0 "
+        "AND coalesce(j.retry_after, '') <= ? AND d.storage_name NOT LIKE 'expired-%' AND d.needs_review = 0 "
         f"AND NOT EXISTS (SELECT 1 FROM print_jobs j2 WHERE j2.shop_id = j.shop_id AND j2.document_id = j.document_id "
         f"AND j2.id != j.id AND j2.status IN {ACTIVE_JOB_STATES}) "
         "AND NOT EXISTS (SELECT 1 FROM payments p JOIN refunds r ON r.payment_id = p.id AND r.shop_id = p.shop_id "
         "WHERE p.order_id = o.id AND p.shop_id = o.shop_id AND p.status IN ('paid','captured') "
         "AND r.status NOT IN ('failed','rejected') GROUP BY p.id HAVING sum(r.amount_paise) >= p.amount_paise) "
         "ORDER BY j.priority DESC, j.created_at ASC LIMIT 15",
-        (agent["shop_id"],),
+        (agent["shop_id"], now),
     ).fetchall()
     if not candidates:
         return None
@@ -943,8 +1102,9 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     chosen_settings = None
     for candidate in candidates:
         settings = json.loads(candidate["settings_json"])
+        pinned = candidate["pinned_printer"] if "pinned_printer" in candidate.keys() else candidate["target_printer"]
         printer, reason, is_hard = select_printer_for_job(
-            shop_config, printers, settings, target_printer=candidate["target_printer"], require_live=True,
+            shop_config, printers, settings, target_printer=pinned, require_live=True,
         )
         if printer is not None:
             chosen_candidate = candidate
@@ -958,13 +1118,19 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
                 (reason[:500], reason[:300], now_iso(), candidate["id"]),
             )
             notify(conn, agent["shop_id"], "owner", "Automatic print blocked", reason[:400], candidate["order_id"])
+        elif reason and candidate["routing_reason"] != reason[:300]:
+            # Surface live hardware wait status (e.g. out of paper) immediately on the dashboard queue.
+            conn.execute(
+                "UPDATE print_jobs SET routing_reason = ? WHERE id = ?",
+                (reason[:300], candidate["id"]),
+            )
 
     if not chosen_candidate or not chosen_printer:
         return None
 
     changed = conn.execute(
         "UPDATE print_jobs SET status = 'claimed', agent_id = ?, attempts = attempts + 1, "
-        "target_printer = ?, routing_reason = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+        "target_printer = ?, retry_after = NULL, routing_reason = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
         (agent["id"], chosen_printer["name"], chosen_reason[:300], now_iso(), chosen_candidate["id"]),
     ).rowcount
     if changed != 1:
@@ -1009,6 +1175,39 @@ def agent_document(conn: sqlite3.Connection, agent: dict, job_id: str) -> dict |
     return dict(row)
 
 
+def _finalize_completed_job(
+    conn: sqlite3.Connection, shop_id: str, job: dict, actor_label: str, *,
+    attempt_state: str = "physically_confirmed", detail: str = "",
+    order_done_status: str = "completed", notify_title: str = "Print jobs completed",
+    notify_message: str = "All document print jobs were confirmed by shop staff.",
+    log_event: str = "print.physically_confirmed", binding_confirmed: bool = False,
+) -> dict:
+    job_id = job["id"]
+    timestamp = now_iso()
+    conn.execute("UPDATE print_jobs SET status = 'completed', updated_at = ? WHERE id = ?", (timestamp, job_id))
+    conn.execute(
+        "INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), shop_id, job_id, job.get("agent_id"), attempt_state, detail or f"Confirmed by {actor_label}", timestamp),
+    )
+    conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?", (job.get("agent_id"), job_id))
+    unfinished = conn.execute(
+        "SELECT 1 FROM documents d WHERE d.shop_id = ? AND d.order_id = ? AND NOT EXISTS "
+        "(SELECT 1 FROM print_jobs j WHERE j.shop_id = d.shop_id AND j.document_id = d.id "
+        "AND j.order_id = d.order_id AND j.status = 'completed') LIMIT 1",
+        (shop_id, job["order_id"]),
+    ).fetchone()
+    active = conn.execute(
+        f"SELECT 1 FROM print_jobs WHERE shop_id = ? AND order_id = ? AND status IN {ACTIVE_JOB_STATES}",
+        (shop_id, job["order_id"]),
+    ).fetchone()
+    if not unfinished and not active:
+        _set_order_state(conn, shop_id, job["order_id"], order_done_status)
+        notify(conn, shop_id, "owner", notify_title, notify_message, job["order_id"])
+    log_action(conn, shop_id, None if actor_label.startswith("agent:") else actor_label,
+               log_event, "print_job", job_id, {"binding_confirmed": binding_confirmed})
+    return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
+
+
 @atomic_operation
 def report_job(conn: sqlite3.Connection, agent: dict, job_id: str, state: str,
                detail: str = "", spooler_job_id: str | None = None) -> dict:
@@ -1016,11 +1215,16 @@ def report_job(conn: sqlite3.Connection, agent: dict, job_id: str, state: str,
     if not isinstance(detail, str) or (spooler_job_id is not None and
                                       (not isinstance(spooler_job_id, str) or len(spooler_job_id) > 200)):
         raise ValueError("Invalid print job report details.")
-    if state not in ("submission_started", "submitted", "failed", "spooler_reported"):
+    if state not in ("submission_started", "submitted", "failed", "spooler_reported", "requeue"):
         raise ValueError("Unsupported print agent job state.")
     job = conn.execute("SELECT * FROM print_jobs WHERE id = ? AND shop_id = ? AND agent_id = ?",
                        (job_id, agent["shop_id"], agent["id"])).fetchone()
     if not job:
+        # Handle idempotent retry of requeue after agent_id was already cleared cleanly.
+        if state == "requeue":
+            existing = conn.execute("SELECT * FROM print_jobs WHERE id = ? AND shop_id = ?", (job_id, agent["shop_id"])).fetchone()
+            if existing and existing["status"] == "queued":
+                return dict(existing)
         raise ValueError("Print job not found for this agent.")
     if job["status"] in ("submitted", "spooler_reported", "completed") and state == "submitted":
         return dict(job)
@@ -1034,9 +1238,25 @@ def report_job(conn: sqlite3.Connection, agent: dict, job_id: str, state: str,
         raise ValueError("This job has not recorded a spooler submission start.")
     if state == "spooler_reported" and job["status"] != "submitted":
         raise ValueError("This job has not been submitted to the printer spooler.")
-    if state == "failed" and job["status"] not in ("claimed", "downloading"):
+    if state in ("failed", "requeue") and job["status"] not in ("claimed", "downloading"):
         raise ValueError("This job cannot accept that update.")
     timestamp = now_iso()
+    shop_cfg = shop_settings(conn, agent["shop_id"])
+    printing_cfg = shop_cfg["printing"]
+    if state == "requeue":
+        is_hardware_wait = detail.startswith("Waiting:")
+        can_retry = bool(printing_cfg.get("auto_retry_on_error", True))
+        if can_retry and (is_hardware_wait or job["attempts"] <= max(0, int(printing_cfg.get("retry_limit", 2)))):
+            requeued = _release_job_for_retry(
+                conn, dict(job),
+                detail[:300] or "Auto-requeued before spooler submission.",
+                delay_seconds=5 if is_hardware_wait else 15,
+                preserve_attempt=is_hardware_wait,
+            )
+            log_action(conn, agent["shop_id"], None, "print_agent.requeue", "print_job", job_id,
+                       {"hardware_wait": is_hardware_wait})
+            return requeued
+        state = "failed"
     if state == "submission_started":
         _require_printable_order(conn, agent["shop_id"], job["order_id"])
         if conn.execute(f"SELECT 1 FROM print_jobs WHERE shop_id = ? AND document_id = ? AND id != ? AND status IN {ACTIVE_JOB_STATES}",
@@ -1058,6 +1278,24 @@ def report_job(conn: sqlite3.Connection, agent: dict, job_id: str, state: str,
         if state == "submitted":
             conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ?", (agent["id"],))
             _set_order_state(conn, agent["shop_id"], job["order_id"], "printing")
+        conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     (str(uuid.uuid4()), agent["shop_id"], job_id, agent["id"], state, detail[:500] or None, timestamp))
+        log_action(conn, agent["shop_id"], None, f"print_agent.{state}", "print_job", job_id)
+        if printing_cfg.get("auto_complete_unattended", False):
+            doc = conn.execute("SELECT settings_json FROM documents WHERE shop_id = ? AND id = ?",
+                               (agent["shop_id"], job["document_id"])).fetchone()
+            binding_required = bool(doc and "binding" in json.loads(doc["settings_json"]).get("add_ons", []))
+            if not binding_required:
+                return _finalize_completed_job(
+                    conn, agent["shop_id"], dict(job), f"agent:{agent['id'][:8]}",
+                    attempt_state="auto_completed",
+                    detail=f"Auto-completed cleanly via unattended spooler submission ({job['target_printer'] or 'agent'})",
+                    order_done_status="ready_for_collection",
+                    notify_title="Order ready for pickup",
+                    notify_message="All non-binding jobs were submitted cleanly to the printer and marked ready for pickup.",
+                    log_event="print.auto_completed",
+                )
+        return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
     conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                  (str(uuid.uuid4()), agent["shop_id"], job_id, agent["id"], state, detail[:500] or None, timestamp))
     log_action(conn, agent["shop_id"], None, f"print_agent.{state}", "print_job", job_id)
@@ -1084,22 +1322,11 @@ def owner_confirm_printed(conn: sqlite3.Connection, shop_id: str, job_id: str, a
     binding_required = "binding" in json.loads(document["settings_json"]).get("add_ons", [])
     if binding_required and binding_confirmed is not True:
         raise ValueError("This document requires binding. Confirm every printed copy has also been bound before completing the job.")
-    conn.execute("UPDATE print_jobs SET status = 'completed', updated_at = ? WHERE id = ?", (now_iso(), job_id))
-    conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, state, detail, created_at) VALUES (?, ?, ?, 'physically_confirmed', ?, ?)",
-                 (str(uuid.uuid4()), shop_id, job_id, f"Confirmed by {actor_id}" + ("; binding confirmed" if binding_required else ""), now_iso()))
-    conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?", (job["agent_id"], job_id))
-    unfinished = conn.execute(
-        "SELECT 1 FROM documents d WHERE d.shop_id = ? AND d.order_id = ? AND NOT EXISTS "
-        "(SELECT 1 FROM print_jobs j WHERE j.shop_id = d.shop_id AND j.document_id = d.id "
-        "AND j.order_id = d.order_id AND j.status = 'completed') LIMIT 1", (shop_id, job["order_id"])).fetchone()
-    active = conn.execute(f"SELECT 1 FROM print_jobs WHERE shop_id = ? AND order_id = ? AND status IN {ACTIVE_JOB_STATES}",
-                          (shop_id, job["order_id"])).fetchone()
-    if not unfinished and not active:
-        _set_order_state(conn, shop_id, job["order_id"], "completed")
-        notify(conn, shop_id, "owner", "Print jobs completed", "All document print jobs were confirmed by shop staff.", job["order_id"])
-    log_action(conn, shop_id, actor_id, "print.physically_confirmed", "print_job", job_id,
-               {"binding_confirmed": binding_required})
-    return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
+    return _finalize_completed_job(
+        conn, shop_id, dict(job), actor_id,
+        detail=f"Confirmed by {actor_id}" + ("; binding confirmed" if binding_required else ""),
+        binding_confirmed=binding_required,
+    )
 
 
 @atomic_operation

@@ -203,7 +203,9 @@ async function select(selector,value) {
   await until("document.querySelectorAll('.plan-list li').length===4 && document.querySelectorAll('.usage-meters .usage-meter').length===2 && document.documentElement.scrollWidth<=window.innerWidth+2","owner plan and usage");
   await cdp("Emulation.setDeviceMetricsOverride",{width:1280,height:900,deviceScaleFactor:1,mobile:false});
   await evaluate("setOwnerView('agent')");
-  await until("document.querySelector('.routing-preview-grid') && document.querySelector('[data-add-printer]') && document.documentElement.scrollWidth<=window.innerWidth+2","Printers & Automation view loads on desktop");
+  await until("document.querySelector('.routing-preview-grid') && document.querySelector('[data-add-printer]') && document.querySelector('[data-detect-printers]') && document.documentElement.scrollWidth<=window.innerWidth+2","Printers & Automation view with Detect button loads on desktop");
+  await click("[data-detect-printers]");
+  await until("document.querySelector('[data-detection-banner]')","Detect printers scan banner displays result");
   await click("[data-add-printer]");
   await until("document.querySelector('[data-printer-form]')","add printer modal opens");
   await evaluate("(()=>{const f=document.querySelector('[data-printer-form]');f.elements.name.value='Canon L3110';f.elements.display_name.value='Counter B&W';f.querySelector('input[name=role][value=bw]').checked=true;f.elements.color.checked=false;f.elements.is_default.checked=true;f.requestSubmit();})()");
@@ -228,7 +230,7 @@ async function select(selector,value) {
   await evaluate(`openOrder(${JSON.stringify(boundOrderId)})`);
   await until("document.querySelector('.printer-route-note')?.textContent.includes('Canon L3110')","order detail shows auto-matched B&W Canon L3110 printer");
   await evaluate("setOwnerView('settings'); state.settingsTab='printing'; loadOwnerView();");
-  await until("document.querySelector('.printer-summary-banner')?.innerText.includes('Main Desk B&W')","printing settings displays configured printers and simplified mode cards");
+  await until("document.querySelector('.printer-summary-banner')?.innerText.includes('Main Desk B&W') && document.querySelector('[data-detect-printers]')","printing settings displays configured printers, Detect button, and simplified mode cards");
   await cdp("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:2,mobile:true});
   await evaluate("setOwnerView('agent')");
   await until("document.querySelector('.printer-cards-grid') && document.documentElement.scrollWidth<=window.innerWidth+2","Printers Studio has zero horizontal overflow on mobile");

@@ -38,11 +38,11 @@ from .payments import (PaymentGatewayError, create_razorpay_attempt, mark_counte
                        create_refund, process_webhook, report_upi_payment, upi_request, verify_callback)
 from .printing import (add_shop_printer, agent_document, authenticate_agent, auto_configure_printers,
                        claim_next_job, collect_shop_live_printers, create_pairing_code,
-                       create_print_jobs, delete_shop_printer, list_agents, list_shop_printers,
-                       manual_job_state, normalize_printer_profiles, owner_confirm_printed,
-                       pair_agent, report_job, resolve_unknown_submission, select_printer_for_job,
-                       set_job_printer, sync_legacy_printer_fields, update_heartbeat,
-                       update_queue_job, update_shop_printer)
+                       create_print_jobs, delete_shop_printer, detect_shop_printers, list_agents,
+                       list_shop_printers, manual_job_state, normalize_printer_profiles,
+                       owner_confirm_printed, pair_agent, report_job, resolve_unknown_submission,
+                       select_printer_for_job, set_job_printer, sync_legacy_printer_fields,
+                       update_heartbeat, update_queue_job, update_shop_printer)
 from .qrcode import svg as make_qr_svg
 from .security import (RateLimiter, RedisRateLimiter, SESSION_TTL_HOURS, SharedRateLimiter, csrf_valid, digest,
                        has_permission, issue_session, list_user_sessions, password_hash, rotate_session,
@@ -1159,9 +1159,11 @@ class Application:
                 raise HttpError(400, "invalid_heartbeat", "Print Agent heartbeat details are invalid.")
             with atomic(conn):
                 agent = self._agent(conn, headers)
-                update_heartbeat(conn, agent, str(payload.get("version", "")), payload.get("printers", []),
-                                 payload.get("active_job_id"), payload.get("last_error"))
-            return json_response(200, {"received": True, "server_time": now_iso()})
+                scan_requested = update_heartbeat(
+                    conn, agent, str(payload.get("version", "")), payload.get("printers", []),
+                    payload.get("active_job_id"), payload.get("last_error"),
+                )
+            return json_response(200, {"received": True, "server_time": now_iso(), "scan_requested": scan_requested})
         if segments == ["jobs", "next"] and method == "GET":
             if not agent.get("last_heartbeat_at"):
                 raise HttpError(409, "heartbeat_required", "Send printer discovery before polling for work.")
@@ -1645,6 +1647,12 @@ class Application:
         if segments == ["printers"] and method == "GET":
             _, shop, settings = self._admin_context(conn, headers, "orders.view")
             return json_response(200, list_shop_printers(conn, shop["id"], settings))
+        if segments == ["printers", "detect"] and method == "POST":
+            user, shop, _ = self._admin_context(conn, headers, "settings.manage")
+            self._csrf(user, headers)
+            with atomic(conn):
+                result = detect_shop_printers(conn, shop["id"], user["id"])
+            return json_response(200, result)
         if segments == ["printers", "auto-configure"] and method == "POST":
             user, shop, _ = self._admin_context(conn, headers, "settings.manage")
             self._csrf(user, headers)
@@ -2004,7 +2012,9 @@ class Application:
             allowed = set(DEFAULT_SETTINGS["printing"])
             if set(incoming) - allowed or value.get("mode") not in ("manual", "automatic"):
                 raise HttpError(400, "invalid_printing", "Printing settings are invalid.")
-            for flag in ("automatic_enabled", "manual_approval", "approve_color", "approve_large_jobs", "auto_select_by_driver"):
+            for flag in ("automatic_enabled", "manual_approval", "approve_color", "approve_large_jobs",
+                         "auto_select_by_driver", "auto_retry_on_error",
+                         "fallback_to_color_on_bw_outage", "auto_complete_unattended"):
                 if not isinstance(value.get(flag), bool):
                     raise HttpError(400, "invalid_printing", f"{flag.replace('_', ' ').title()} must be true or false.")
             for setting, low, high in (("large_job_pages", 1, 5000), ("max_pages_per_job", 1, 5000),

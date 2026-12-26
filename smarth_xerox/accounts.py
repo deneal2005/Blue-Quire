@@ -29,7 +29,11 @@ DEFAULT_SETTINGS = {
         "approve_color": True, "approve_large_jobs": True, "large_job_pages": 100,
         "max_pages_per_job": 200, "max_copies": 20, "retry_limit": 2,
         "default_printer": "", "color_printer": "",
-        "auto_select_by_driver": True, "printers": [],
+        "auto_select_by_driver": True,
+        "auto_retry_on_error": True,
+        "fallback_to_color_on_bw_outage": False,
+        "auto_complete_unattended": False,
+        "printers": [],
     },
 }
 

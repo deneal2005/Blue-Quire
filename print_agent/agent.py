@@ -96,7 +96,17 @@ def download_document(config_value: dict, job_id: str) -> bytes:
     path, data, total = f"/api/agent/jobs/{job_id}/document", b"", None
     while total is None or len(data) < total:
         progress: dict = {}
-        _, piece = api_request(config_value, "GET", path, max_bytes=MAX_DOCUMENT_BYTES, start=len(data), progress=progress)
+        piece = b""
+        for attempt in range(3):
+            try:
+                _, piece = api_request(
+                    config_value, "GET", path, max_bytes=MAX_DOCUMENT_BYTES, start=len(data), progress=progress,
+                )
+                break
+            except (ConnectionError, TimeoutError):
+                if attempt >= 2:
+                    raise
+                time.sleep(1.0 + attempt)
         data += piece
         total = progress.get("total", len(data))
         if not piece or len(data) > MAX_DOCUMENT_BYTES:
@@ -138,6 +148,45 @@ def api_request(config_value: dict, method: str, path: str, payload: dict | None
     if content_type == "application/json":
         return json.loads(body or b"{}"), b""
     return None, body
+
+
+def _classify_printer_problem(text: str) -> tuple[str, str] | None:
+    lower = (text or "").lower()
+    if any(tok in lower for tok in ("media-jam", "paperjam", "paper jam", "jammed")):
+        return "paper_jam", "Paper jam detected"
+    if any(tok in lower for tok in ("media-empty", "media-needed", "paperout", "out of paper", "no paper", "outofpaper", "tray empty")):
+        return "out_of_paper", "Out of paper — reload tray"
+    if any(tok in lower for tok in ("cover-open", "door-open", "cover open", "door open", "dooropen", "coveropen", "interlock-open")):
+        return "door_open", "Printer cover or door is open"
+    if any(tok in lower for tok in ("toner-empty", "marker-supply-empty", "notoner", "no toner", "ink empty", "cartridge-empty")):
+        return "toner_empty", "Toner or ink cartridge is empty"
+    if any(tok in lower for tok in ("output-area-full", "outputbinfull", "bin full", "tray full")):
+        return "bin_full", "Output tray is full"
+    if any(tok in lower for tok in ("offline-report", "offline", "unplugged", "not connected", "disconnected", "power-off")):
+        return "offline", "Printer is offline or disconnected"
+    if "paused" in lower or "paused-by-user" in lower or "cupsdisable" in lower:
+        return "paused", "Printer queue is paused"
+    if any(tok in lower for tok in ("toner-low", "marker-supply-low", "tonerlow", "ink low")):
+        return "ready", "Low toner/ink warning (still ready)"
+    return None
+
+
+def _classify_cups_health(base_state: str, detail_text: str) -> tuple[str, str]:
+    alerts_m = re.search(r"^\s*Alerts:\s*(.+)$", detail_text, flags=re.IGNORECASE | re.MULTILINE)
+    alerts = (alerts_m.group(1).strip() if alerts_m else "")
+    combined = f"{alerts}\n{detail_text}"
+    if alerts and alerts.lower() != "none":
+        problem = _classify_printer_problem(alerts)
+        if problem:
+            return problem
+    problem = _classify_printer_problem(combined)
+    if problem and problem[0] != "ready":
+        return problem
+    if base_state == "disabled":
+        return "offline", "CUPS queue is disabled or unplugged"
+    if problem:
+        return problem
+    return ("ready", "Printing" if base_state == "printing" else "Ready")
 
 
 def _recommended_role(name: str, driver_name: str, color: bool | None) -> str:
@@ -206,6 +255,15 @@ def _parse_cups_lpoptions(text: str) -> dict:
 
 
 def _parse_windows_printers(entries: list[dict]) -> list[dict]:
+    wmi_error_map = {
+        4: ("out_of_paper", "Out of paper — reload tray"),
+        5: ("ready", "Low toner/ink warning (still ready)"),
+        6: ("toner_empty", "Toner or ink cartridge is empty"),
+        7: ("door_open", "Printer cover or door is open"),
+        8: ("paper_jam", "Paper jam detected"),
+        9: ("offline", "Printer is offline or disconnected"),
+        11: ("bin_full", "Output tray is full"),
+    }
     printers = []
     for item in entries:
         if not isinstance(item, dict):
@@ -214,6 +272,24 @@ def _parse_windows_printers(entries: list[dict]) -> list[dict]:
         if not name:
             continue
         state = str(item.get("status", "")).lower()
+        err_code = int(item.get("error_state") or 0) if str(item.get("error_state") or "").isdigit() else 0
+        if err_code in wmi_error_map and wmi_error_map[err_code][0] != "ready":
+            health_status, health_detail = wmi_error_map[err_code]
+        elif item.get("work_offline"):
+            health_status, health_detail = "offline", "Windows printer is set to Use Printer Offline"
+        else:
+            classified = _classify_printer_problem(state)
+            if classified and classified[0] != "ready":
+                health_status, health_detail = classified
+            elif "error" in state:
+                health_status, health_detail = "offline", f"Windows printer error ({item.get('status')})"
+            elif err_code in wmi_error_map:
+                health_status, health_detail = wmi_error_map[err_code]
+            elif classified:
+                health_status, health_detail = classified
+            else:
+                health_status = "ready"
+                health_detail = "Printing" if "printing" in state else "Warming up" if "warm" in state else "Ready"
         raw_sizes = item.get("paper_sizes")
         if isinstance(raw_sizes, list):
             sizes = [str(size).upper() for size in raw_sizes if str(size).strip()]
@@ -231,7 +307,8 @@ def _parse_windows_printers(entries: list[dict]) -> list[dict]:
         duplex = item.get("duplex") if isinstance(item.get("duplex"), bool) else None
         printers.append({
             "name": name,
-            "status": "offline" if "offline" in state or "paused" in state or "error" in state else "ready",
+            "status": health_status,
+            "status_detail": health_detail[:120],
             "is_default": bool(item.get("is_default")),
             "color": color,
             "duplex": duplex,
@@ -286,9 +363,13 @@ def discover_printers(runner=subprocess.run) -> list[dict]:
         script = (
             "Get-Printer | ForEach-Object { "
             "$c = Get-PrintConfiguration -PrinterName $_.Name -ErrorAction SilentlyContinue; "
+            "$w = Get-CimInstance Win32_Printer -Filter (\"Name='\" + ($_.Name -replace \"'\",\"''\") + \"'\") -ErrorAction SilentlyContinue; "
             "$ps = @(); if ($c -and $c.PaperSize) { $ps = @($c.PaperSize.ToString()) }; "
-            "[PSCustomObject]@{name=$_.Name; status=$_.PrinterStatus.ToString(); is_default=$_.Default; "
-            "driver_name=$_.DriverName; color=$(if ($c) { $c.Color } else { $null }); "
+            "[PSCustomObject]@{name=$_.Name; status=$_.PrinterStatus.ToString(); "
+            "work_offline=$(if ($w) { [bool]$w.WorkOffline } else { $false }); "
+            "error_state=$(if ($w -and $w.DetectedErrorState) { [int]$w.DetectedErrorState } else { 0 }); "
+            "is_default=$_.Default; driver_name=$_.DriverName; "
+            "color=$(if ($c) { $c.Color } else { $null }); "
             "duplex=$(if ($c -and $c.DuplexingMode) { $c.DuplexingMode -ne 'OneSided' } else { $null }); "
             "paper_sizes=$ps} } | ConvertTo-Json -Compress"
         )
@@ -313,6 +394,7 @@ def discover_printers(runner=subprocess.run) -> list[dict]:
         vm = re.match(r"device for (.+?):\s*(.+)", line)
         if vm:
             uri_map[vm.group(1).strip()] = vm.group(2).strip()
+    auto_enable_cups = os.getenv("SMX_AUTO_ENABLE_CUPS", "").lower() in ("1", "true", "yes")
     discovered = []
     for line in status.stdout.splitlines():
         match = re.match(r"printer (.+?) (?:is (idle|printing|disabled)|now (printing)|disabled)(?:\b|[.\s]|$)", line)
@@ -329,9 +411,19 @@ def discover_printers(runner=subprocess.run) -> list[dict]:
             driver_name = desc_m.group(1).strip()[:120]
         elif name in uri_map:
             driver_name = uri_map[name][:120]
+        health_status, health_detail = _classify_cups_health(state, f"{line}\n{detail.stdout}")
+        if (auto_enable_cups and state == "disabled" and health_status == "offline"
+                and "none" in detail.stdout.lower() and shutil.which("cupsenable")):
+            runner(["cupsenable", name], capture_output=True, text=True, timeout=5, check=False)
+            recheck = runner(["lpstat", "-l", "-p", name], capture_output=True, text=True, timeout=5, check=False)
+            state_m = re.match(r"printer .+? (?:is (idle|printing|disabled)|now (printing)|disabled)", recheck.stdout)
+            if state_m:
+                new_state = state_m.group(1) or state_m.group(2) or "disabled"
+                health_status, health_detail = _classify_cups_health(new_state, recheck.stdout)
         discovered.append({
             "name": name,
-            "status": "offline" if state == "disabled" else "ready",
+            "status": health_status,
+            "status_detail": health_detail[:120],
             "is_default": name == default_name,
             "color": parsed_opts["color"],
             "duplex": parsed_opts["duplex"],
@@ -454,12 +546,12 @@ def flush_reports(config_value: dict, logger: logging.Logger) -> str | None:
             try:
                 response, _ = api_request(config_value, "GET", f"/api/agent/jobs/{job_id}/state")
                 state = ((response or {}).get("job") or {}).get("status")
-                if state in ("failed", "cancelled", "completed", "submitted", "spooler_reported"):
+                if state in ("queued", "failed", "cancelled", "completed", "submitted", "spooler_reported"):
                     ledger.pop(job_id, None)
                     _save_ledger(ledger)
                     continue
                 if state in ("claimed", "downloading"):
-                    _post_report(config_value, job_id, "failed", "No spooler submission was acknowledged; staff can review and retry.")
+                    _post_report(config_value, job_id, "requeue", "No spooler submission started before agent restart; re-queuing safely.")
                     ledger.pop(job_id, None)
                     _save_ledger(ledger)
                     continue
@@ -467,7 +559,7 @@ def flush_reports(config_value: dict, logger: logging.Logger) -> str | None:
                 pass
             active_id = job_id
             continue
-        if report.get("state") not in ("submitted", "failed"):
+        if report.get("state") not in ("submitted", "failed", "requeue"):
             active_id = job_id
             continue
         try:
@@ -479,7 +571,7 @@ def flush_reports(config_value: dict, logger: logging.Logger) -> str | None:
             try:
                 response, _ = api_request(config_value, "GET", f"/api/agent/jobs/{job_id}/state")
                 state = ((response or {}).get("job") or {}).get("status")
-                if state in ("failed", "cancelled", "completed", "submitted", "spooler_reported"):
+                if state in ("queued", "failed", "cancelled", "completed", "submitted", "spooler_reported"):
                     ledger.pop(job_id, None)
                     _save_ledger(ledger)
                     continue
@@ -505,19 +597,47 @@ def _remove_report(job_id: str) -> None:
         _save_ledger(ledger)
 
 
+def _verify_spooler_ready(config_value: dict) -> None:
+    if os.name == "nt":
+        executable = config_value.get("windows_pdf_printer") or os.getenv("SMX_SUMATRA_PATH", "")
+        if not executable or not Path(executable).is_file():
+            raise RuntimeError("Install SumatraPDF and set SMX_SUMATRA_PATH before enabling Windows automatic printing.")
+    elif not shutil.which("lp"):
+        raise RuntimeError("CUPS `lp` is not installed on this computer.")
+
+
 def process_job(config_value: dict, job: dict, logger: logging.Logger) -> str | None:
     job_id = job.get("id", "")
     if not re.fullmatch(r"[a-f0-9-]{36}", job_id):
         raise ValueError("Server sent an invalid print job identifier.")
     ledger = _read_ledger()
     saved = ledger.get(job_id)
-    if saved and saved.get("state") in ("submitted", "failed", "submitting"):
+    if saved and saved.get("state") in ("submitted", "failed", "submitting", "requeue"):
         return flush_reports(config_value, logger)
-    content_type, data = None, b""
     try:
+        # Check spooler binary & download before marking submission_started.
+        _verify_spooler_ready(config_value)
         # The job ID is a server-generated UUID; the download path is constrained to this agent API.
         data = download_document(config_value, job_id)
         _page_count_hint(data)
+        # Re-check live hardware health right before invoking the OS spooler (catches sudden out-of-paper / jam / unplug).
+        live_printers = discover_printers()
+        target_name = str(job.get("printer", "")).strip().lower()
+        live_match = next((p for p in live_printers if p.get("name", "").strip().lower() == target_name), None)
+        if live_match and live_match.get("status") != "ready":
+            issue_msg = live_match.get("status_detail") or live_match.get("status") or "printer not ready"
+            logger.warning("Pre-flight halted job %s: %s (%s). Re-queuing for failover/paper reload.",
+                           job_id[:8], job["printer"], issue_msg)
+            try:
+                heartbeat(config_value, live_printers, None, last_error=f"{job['printer']}: {issue_msg}")
+            except Exception:
+                pass
+            _store_report(job_id, "requeue", f"Waiting: {job['printer']} — {issue_msg}")
+            try:
+                flush_reports(config_value, logger)
+            except Exception:
+                logger.exception("Could not requeue pre-flight halted job %s", job_id[:8])
+            return None
         suffix = ".pdf" if data.startswith(b"%PDF-") else ".jpg" if data.startswith(b"\xff\xd8\xff") else ".png"
         with tempfile.TemporaryDirectory(prefix="smx-print-") as directory:
             document = Path(directory) / f"{job_id}{suffix}"
@@ -543,23 +663,25 @@ def process_job(config_value: dict, job: dict, logger: logging.Logger) -> str | 
             logger.info("Submitted job %s for ticket %s to printer %s.", job_id[:8], job["ticket"], job["printer"])
             return pending
     except (ConnectionError, RuntimeError, ValueError) as exc:
-        # If no OS submission started, the retry is safe and bounded by owner policy.
+        # If no OS submission started, transient errors can requeue safely while deterministic config errors fail fast.
         current = _read_ledger().get(job_id)
         if not current or current.get("state") != "submitting":
-            _store_report(job_id, "failed", str(exc)[:500])
+            report_state = "requeue" if isinstance(exc, (ConnectionError, TimeoutError)) else "failed"
+            _store_report(job_id, report_state, str(exc)[:500])
             try:
                 flush_reports(config_value, logger)
             except Exception:
-                logger.exception("Could not report job download failure %s", job_id[:8])
+                logger.exception("Could not report job pre-submission status %s", job_id[:8])
         else:
             logger.error("Job %s has uncertain submission state; operator review is required: %s", job_id[:8], exc)
         return job_id if current and current.get("state") == "submitting" else None
 
 
-def heartbeat(config_value: dict, printers: list[dict], active_job_id: str | None, last_error: str | None = None) -> None:
-    api_request(config_value, "POST", "/api/agent/heartbeat", {
+def heartbeat(config_value: dict, printers: list[dict], active_job_id: str | None, last_error: str | None = None) -> dict:
+    payload, _ = api_request(config_value, "POST", "/api/agent/heartbeat", {
         "version": AGENT_VERSION, "printers": printers, "active_job_id": active_job_id, "last_error": last_error,
     })
+    return payload or {}
 
 
 @contextmanager
@@ -607,7 +729,7 @@ def _run_agent(config_value: dict) -> None:
         try:
             printers = discover_printers()
             active_job = pending_active
-            heartbeat(config_value, printers, active_job)
+            hb = heartbeat(config_value, printers, active_job)
             pending_active = flush_reports(config_value, logger)
             active_job = pending_active
             if active_job:
@@ -619,7 +741,7 @@ def _run_agent(config_value: dict) -> None:
                 pending_active = process_job(config_value, job, logger)
                 continue
             backoff = 2
-            time.sleep(5)
+            time.sleep(1 if hb.get("scan_requested") else 5)
         except KeyboardInterrupt:
             logger.info("Print Agent stopping.")
             return
