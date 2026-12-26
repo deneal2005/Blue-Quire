@@ -1,6 +1,6 @@
 # Multi-platform official image manifest, pinned for reproducible Python/base OS.
 # https://github.com/docker-library/repo-info/blob/master/repos/python/remote/3.13.18-slim-bookworm.md
-FROM python:3.13.18-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS base
+FROM python:3.15.3-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
