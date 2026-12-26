@@ -9,8 +9,8 @@ from datetime import datetime, timedelta, timezone
 
 from . import config
 from .accounts import DEFAULT_SETTINGS, log_action, notify, save_setting, shop_settings
-from .cache import invalidate_shop
-from .db import atomic_operation, now_iso
+from .cache import CACHE, invalidate_shop
+from .db import atomic_operation, db_cache_stamp, now_iso
 from .pricing import selected_page_count
 from .security import digest, random_token
 
@@ -401,17 +401,19 @@ def select_printer_for_job(
     *,
     target_printer: str | None = None,
     require_live: bool = True,
+    busy_printers: set[str] | None = None,
 ) -> tuple[dict | None, str, bool]:
     """Choose the best printer for `settings`.
 
     Returns `(printer_dict | None, reason_or_error, is_hard_failure)`.
     When `is_hard_failure` is True under `require_live=True`, the job cannot proceed cleanly;
-    when False and `printer_dict` is None, the job should wait in queue until a matching printer is ready.
+    when False and `printer_dict` is None, the job should wait in queue until a matching printer is free and ready.
     """
     printing = shop_config.get("printing") or {}
     job_color = "color" if settings.get("color") == "color" else "bw"
     needs_duplex = settings.get("sides") == "double"
     paper = str(settings.get("paper_size", "A4")).upper()
+    busy_keys = {b.strip().lower() for b in (busy_printers or ()) if isinstance(b, str) and b.strip()}
 
     live_by_key = {
         p["name"].strip().lower(): p
@@ -429,9 +431,12 @@ def select_printer_for_job(
         if profile and not profile.get("enabled", True):
             return None, f"Selected printer '{profile['name']}' is paused in shop settings.", True
         live = live_by_key.get(tkey)
-        if require_live and (not live or live.get("status") != "ready"):
-            issue = printer_issue_label(live.get("status") if live else "offline", live.get("status_detail") if live else "")
-            return None, f"Waiting — {target_printer}: {issue}.", False
+        if require_live:
+            if tkey in busy_keys or (live and _printer_hw_busy(live)):
+                return None, f"Waiting — {target_printer} is busy printing another order.", False
+            if not live or live.get("status") != "ready":
+                issue = printer_issue_label(live.get("status") if live else "offline", live.get("status_detail") if live else "")
+                return None, f"Waiting — {target_printer}: {issue}.", False
         effective = {**(profile or {}), **(live or {})}
         if "name" not in effective:
             effective["name"] = profile["name"] if profile else target_printer
@@ -467,13 +472,19 @@ def select_printer_for_job(
         scored: list[tuple[int, dict, str]] = []
         last_mismatch: str | None = None
         offline_reasons: list[str] = []
+        busy_reasons: list[str] = []
         for rule in matching_rules:
             rkey = rule["name"].strip().lower()
             live = live_by_key.get(rkey)
-            if require_live and (not live or live.get("status") != "ready"):
-                issue = printer_issue_label(live.get("status") if live else "offline", live.get("status_detail") if live else "")
-                offline_reasons.append(f"{rule.get('display_name') or rule['name']}: {issue}")
-                continue
+            label_name = rule.get("display_name") or rule["name"]
+            if require_live:
+                if rkey in busy_keys or (live and _printer_hw_busy(live)):
+                    busy_reasons.append(f"{label_name}: busy printing another order")
+                    continue
+                if not live or live.get("status") != "ready":
+                    issue = printer_issue_label(live.get("status") if live else "offline", live.get("status_detail") if live else "")
+                    offline_reasons.append(f"{label_name}: {issue}")
+                    continue
             merged = _merge_rule(rule, live)
             mismatch = _check_hardware_compatibility(merged, settings)
             if mismatch:
@@ -504,13 +515,17 @@ def select_printer_for_job(
             scored.sort(key=lambda item: item[0], reverse=True)
             _, best, label = scored[0]
             return best, label, False
+        if busy_reasons:
+            kind = "Color" if job_color == "color" else "B&W"
+            return None, f"Printer busy ({kind}) — waiting for free slot ({'; '.join(busy_reasons)})", False
         if offline_reasons and job_color == "bw" and printing.get("fallback_to_color_on_bw_outage", False):
             # Optional failover: print B&W job in grayscale on a ready Color printer instead of holding customer pickup.
             for rule in rules:
                 if not rule.get("enabled", True) or rule.get("role") != "color":
                     continue
-                live = live_by_key.get(rule["name"].strip().lower())
-                if require_live and (not live or live.get("status") != "ready"):
+                rkey = rule["name"].strip().lower()
+                live = live_by_key.get(rkey)
+                if require_live and (not live or live.get("status") != "ready" or rkey in busy_keys or _printer_hw_busy(live)):
                     continue
                 merged = _merge_rule(rule, live)
                 if _check_hardware_compatibility(merged, settings) is None:
@@ -529,13 +544,19 @@ def select_printer_for_job(
 
     # 3. Driver-based automatic selection across connected drivers.
     disabled_names = {r["name"].strip().lower() for r in rules if not r.get("enabled", True)}
-    candidates = [
+    ready_unfiltered = [
         p for p in live_printers
         if isinstance(p, dict) and p.get("name")
         and p["name"].strip().lower() not in disabled_names
         and (not require_live or p.get("status") == "ready")
     ]
+    candidates = [
+        p for p in ready_unfiltered
+        if not require_live or (p["name"].strip().lower() not in busy_keys and not _printer_hw_busy(p))
+    ]
     if not candidates:
+        if ready_unfiltered:
+            return None, "Printer busy — waiting for a connected printer to finish.", False
         return None, "No ready printer detected from connected drivers.", False
 
     # If shop explicitly locked a printer purely to 'bw' (e.g. Canon L3110 configured Mono-only), do not auto-route
@@ -1026,12 +1047,13 @@ def _release_job_for_retry(conn: sqlite3.Connection, job: dict, reason: str, *,
                            delay_seconds: int = 5, preserve_attempt: bool = False) -> dict:
     timestamp = now_iso()
     retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat(timespec="seconds")
-    pinned = job["pinned_printer"] if "pinned_printer" in job.keys() else None
+    pinned = job["pinned_printer"] if "pinned_printer" in candidate_keys(job) else None
+    attempts_sql = "attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, " if preserve_attempt else ""
     conn.execute(
         "UPDATE print_jobs SET status = 'queued', agent_id = NULL, target_printer = ?, "
-        "attempts = CASE WHEN ? THEN CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END ELSE attempts END, "
+        f"{attempts_sql}"
         "retry_after = ?, routing_reason = ?, error_message = NULL, updated_at = ? WHERE id = ?",
-        (pinned, 1 if preserve_attempt else 0, retry_at, reason[:300], timestamp, job["id"]),
+        (pinned, retry_at, reason[:300], timestamp, job["id"]),
     )
     conn.execute("UPDATE print_agents SET active_job_id = NULL WHERE id = ? AND active_job_id = ?",
                  (job["agent_id"], job["id"]))
@@ -1042,6 +1064,10 @@ def _release_job_for_retry(conn: sqlite3.Connection, job: dict, reason: str, *,
         (str(uuid.uuid4()), job["shop_id"], job["id"], job["agent_id"], reason[:500], timestamp),
     )
     return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job["id"],)).fetchone())
+
+
+def candidate_keys(row) -> tuple[str, ...]:
+    return tuple(row.keys()) if hasattr(row, "keys") else tuple(row)
 
 
 @atomic_operation
@@ -1078,6 +1104,20 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     printers = json.loads(agent.get("printers_json") or "[]")
     if not printers:
         return None
+    busy_printers = {
+        p["name"].strip().lower()
+        for p in printers
+        if isinstance(p, dict) and p.get("name") and _printer_hw_busy(p)
+    }
+    busy_printers.update(
+        row[0].strip().lower()
+        for row in conn.execute(
+            "SELECT DISTINCT target_printer FROM print_jobs "
+            "WHERE shop_id = ? AND target_printer IS NOT NULL AND status IN ('claimed','downloading','submitting','printing')",
+            (agent["shop_id"],),
+        )
+        if row[0] and row[0].strip()
+    )
     now = now_iso()
     candidates = conn.execute(
         "SELECT j.*, o.ticket, o.payment_status, d.original_name, d.storage_name, d.mime_type, d.size_bytes, "
@@ -1104,7 +1144,7 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
         settings = json.loads(candidate["settings_json"])
         pinned = candidate["pinned_printer"] if "pinned_printer" in candidate.keys() else candidate["target_printer"]
         printer, reason, is_hard = select_printer_for_job(
-            shop_config, printers, settings, target_printer=pinned, require_live=True,
+            shop_config, printers, settings, target_printer=pinned, require_live=True, busy_printers=busy_printers,
         )
         if printer is not None:
             chosen_candidate = candidate
@@ -1138,6 +1178,7 @@ def claim_next_job(conn: sqlite3.Connection, agent: dict, shop_config: dict) -> 
     conn.execute("UPDATE print_agents SET active_job_id = ? WHERE id = ?", (chosen_candidate["id"], agent["id"]))
     conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) VALUES (?, ?, ?, ?, 'claimed', ?, ?)",
                  (str(uuid.uuid4()), agent["shop_id"], chosen_candidate["id"], agent["id"], chosen_reason[:500], now_iso()))
+    invalidate_shop(agent["shop_id"])
     from .layout import artifact_page_count, landscape, side_count
     composed = "pages_per_sheet" in chosen_settings
     printed_sides = side_count(selected_page_count(chosen_settings.get("page_selection", "all"), chosen_candidate["page_count"]), chosen_settings) if composed else chosen_candidate["page_count"]
@@ -1295,10 +1336,12 @@ def report_job(conn: sqlite3.Connection, agent: dict, job_id: str, state: str,
                     notify_message="All non-binding jobs were submitted cleanly to the printer and marked ready for pickup.",
                     log_event="print.auto_completed",
                 )
+        invalidate_shop(agent["shop_id"])
         return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
     conn.execute("INSERT INTO print_job_attempts(id, shop_id, print_job_id, agent_id, state, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                  (str(uuid.uuid4()), agent["shop_id"], job_id, agent["id"], state, detail[:500] or None, timestamp))
     log_action(conn, agent["shop_id"], None, f"print_agent.{state}", "print_job", job_id)
+    invalidate_shop(agent["shop_id"])
     return dict(conn.execute("SELECT * FROM print_jobs WHERE id = ?", (job_id,)).fetchone())
 
 
@@ -1415,3 +1458,189 @@ def manual_job_state(conn: sqlite3.Connection, shop_id: str, job_id: str,
     if status == "completed":
         return owner_confirm_printed(conn, shop_id, job_id, actor_id, binding_confirmed=binding_confirmed)
     raise ValueError("This manual print job cannot accept that state transition.")
+
+
+ACTIVE_QUEUE_ORDER_STATUSES = (
+    "confirmed",
+    "queued",
+    "preparing_documents",
+    "ready_for_printing",
+    "printing",
+    "partially_completed",
+)
+
+
+def _printer_hw_busy(printer: dict) -> bool:
+    status = str(printer.get("status") or "").strip().lower()
+    detail = str(printer.get("status_detail") or "").strip().lower()
+    return status in ("printing", "busy", "processing") or detail in ("printing", "busy", "processing")
+
+
+def shop_queue_snapshot(conn: sqlite3.Connection, shop_id: str, *, order_id: str | None = None) -> dict:
+    """Compute real-time print queue depth, busy/ready printer status, and per-order token position."""
+    ver = CACHE.version(f"shop:{shop_id}")
+    cache_key = f"queue_snap:{shop_id}:v{ver}:{db_cache_stamp(conn)}"
+    base = CACHE.get_json(cache_key)
+    if base is None:
+        settings = shop_settings(conn, shop_id)
+        printing = settings.get("printing") or {}
+        live_printers = collect_shop_live_printers(conn, shop_id, include_local=False)
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT o.id, o.ticket, o.status, o.created_at, "
+                "coalesce(max(j.priority), 0) AS max_prio, "
+                "min(CASE WHEN j.status IN ('printing','claimed','downloading','submitting') THEN 0 "
+                "         WHEN j.status IN ('submitted','spooler_reported') THEN 1 ELSE 2 END) AS active_rank, "
+                "max(j.target_printer) AS target_printer, "
+                "max(j.routing_reason) AS routing_reason "
+                "FROM orders o "
+                "LEFT JOIN print_jobs j ON j.shop_id = o.shop_id AND j.order_id = o.id "
+                f"AND j.status IN {ACTIVE_JOB_STATES} "
+                "WHERE o.shop_id = ? "
+                "AND o.status IN ('confirmed','queued','preparing_documents','ready_for_printing','printing','partially_completed') "
+                "GROUP BY o.id, o.ticket, o.status, o.created_at "
+                "ORDER BY max_prio DESC, o.created_at ASC, o.ticket ASC, o.id ASC LIMIT 200",
+                (shop_id,),
+            )
+        ]
+        server_busy_printers = {
+            row["target_printer"].strip().lower()
+            for row in rows
+            if row["active_rank"] == 0 and row.get("target_printer")
+        }
+        printers_summary = []
+        seen_keys: set[str] = set()
+        live_by_key = {p["name"].strip().lower(): p for p in live_printers if isinstance(p, dict) and p.get("name")}
+        for prof in (printing.get("printers") or []):
+            if not prof.get("enabled", True):
+                continue
+            pname = prof.get("name", "").strip()
+            if not pname:
+                continue
+            pkey = pname.lower()
+            seen_keys.add(pkey)
+            live = live_by_key.get(pkey)
+            if live and (_printer_hw_busy(live) or pkey in server_busy_printers):
+                pstate = "printing"
+            elif live and live.get("status") == "ready":
+                pstate = "busy" if pkey in server_busy_printers else "ready"
+            elif not live or live.get("status") in ("offline", "agent_offline"):
+                pstate = "offline"
+            else:
+                pstate = "attention"
+            printers_summary.append({
+                "name": prof.get("display_name") or pname,
+                "role": prof.get("role", "both"),
+                "state": pstate,
+            })
+        for live in live_printers:
+            lname = live.get("name", "").strip()
+            lkey = lname.lower()
+            if not lname or lkey in seen_keys:
+                continue
+            if _printer_hw_busy(live) or lkey in server_busy_printers:
+                lstate = "printing"
+            elif live.get("status") == "ready":
+                lstate = "busy" if lkey in server_busy_printers else "ready"
+            elif live.get("status") in ("offline", "agent_offline"):
+                lstate = "offline"
+            else:
+                lstate = "attention"
+            printers_summary.append({
+                "name": lname,
+                "role": live.get("recommended_role") or ("color" if live.get("color") else "bw"),
+                "state": lstate,
+            })
+
+        printing_rows = [r for r in rows if r["status"] == "printing" or r["active_rank"] == 0]
+        printing_now = len(printing_rows)
+        active_orders = len(rows)
+        waiting_count = max(0, active_orders - printing_now)
+        any_printer_busy = printing_now > 0 or any(p["state"] in ("printing", "busy") for p in printers_summary)
+        any_printer_ready = any(p["state"] == "ready" for p in printers_summary)
+        any_printer_issue = any(p["state"] == "attention" for p in printers_summary)
+        if not printers_summary and not printing.get("automatic_enabled", False):
+            printer_state = "printing" if printing_now > 0 else "manual"
+        elif any_printer_busy and not any_printer_ready:
+            printer_state = "printing"
+        elif any_printer_ready:
+            printer_state = "printing" if printing_now > 0 else "ready"
+        elif any_printer_issue:
+            printer_state = "busy_issue"
+        else:
+            printer_state = "printing" if printing_now > 0 else "offline"
+
+        base = {
+            "active_orders": active_orders,
+            "printing_now": printing_now,
+            "waiting_count": waiting_count,
+            "printer_state": printer_state,
+            "currently_printing_ticket": printing_rows[0]["ticket"] if printing_rows else None,
+            "printers": printers_summary[:8],
+            "line": [
+                {
+                    "id": r["id"],
+                    "ticket": r["ticket"],
+                    "status": r["status"],
+                    "active_rank": r["active_rank"],
+                    "target_printer": r["target_printer"],
+                    "routing_reason": r["routing_reason"],
+                }
+                for r in rows
+            ],
+        }
+        CACHE.set_json(cache_key, base, ttl_seconds=2)
+
+    line = base["line"]
+    public_summary = {
+        "active_orders": base["active_orders"],
+        "printing_now": base["printing_now"],
+        "waiting_count": base["waiting_count"],
+        "printer_state": base["printer_state"],
+        "currently_printing_ticket": base["currently_printing_ticket"],
+        "printers": base["printers"],
+    }
+    if order_id is None:
+        return {**public_summary, "line_tickets": [item["ticket"] for item in line[:6]]}
+
+    idx = next((i for i, item in enumerate(line) if item["id"] == order_id), None)
+    if idx is not None:
+        entry = line[idx]
+        is_printing = entry["status"] == "printing" or entry["active_rank"] == 0
+        ahead_tickets = [item["ticket"] for item in line[:idx][:6]]
+        wait_reason = (
+            entry["routing_reason"]
+            if entry.get("routing_reason") and "busy" in entry["routing_reason"].lower()
+            else (
+                "Printing your order now"
+                if is_printing
+                else (
+                    f"Waiting in queue ({idx} order{'s' if idx != 1 else ''} ahead while printer finishes current job)"
+                    if idx > 0 or base["printer_state"] == "printing"
+                    else "Next up — printer is free and ready"
+                )
+            )
+        )
+        return {
+            **public_summary,
+            "in_queue": True,
+            "position": idx + 1,
+            "ahead_count": idx,
+            "total_in_line": len(line),
+            "ahead_tickets": ahead_tickets,
+            "assigned_printer": entry["target_printer"],
+            "wait_reason": wait_reason,
+        }
+
+    return {
+        **public_summary,
+        "in_queue": False,
+        "position": None,
+        "ahead_count": len(line),
+        "total_in_line": len(line),
+        "ahead_tickets": [item["ticket"] for item in line[:6]],
+        "assigned_printer": None,
+        "wait_reason": "",
+    }
+

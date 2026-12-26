@@ -195,10 +195,13 @@ def pool_stats() -> dict[str, int | str]:
 
 
 def db_cache_stamp(conn) -> str:
-    """Return SQLite change generation token so caches never serve stale rows after raw SQL writes."""
-    if conn is None or is_postgres(conn):
-        return "pg"
-    raw = getattr(conn, "_conn", conn)
+    """Return a database change stamp so caches never serve stale rows after raw SQL writes."""
+    if conn is None:
+        return "0"
+    if is_postgres(conn):
+        from .postgres import write_epoch
+        return f"pg:{write_epoch()}"
+    raw = getattr(conn, "_raw", getattr(conn, "_conn", conn))
     try:
         dv = raw.execute("PRAGMA data_version").fetchone()[0]
         tc = getattr(raw, "total_changes", 0)

@@ -1451,3 +1451,17 @@ picture source { display: none; }  /* Otherwise it counts as an item and shifts 
 .skeleton-top { display: flex; align-items: center; justify-content: space-between; min-height: 72px; }
 .skeleton-top img { border-radius: 13px; }
 .skeleton-hero { min-height: 190px; }
+
+/* Queue line tokens, printer wait state, and geofence controls */
+.queue-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface-soft); font-size: 13px; }
+.queue-card { margin: 16px 0; padding: 16px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface-soft); display: grid; gap: 10px; }
+.queue-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.queue-card-head strong { font-size: 15px; color: var(--ink); }
+.queue-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 0; padding: 0; list-style: none; }
+.queue-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 99px; border: 1px solid var(--line-strong); background: var(--surface); font-size: 12px; font-weight: 600; color: var(--ink-soft); }
+.queue-chip.is-printing { border-color: #c7b57e; background: var(--warning-soft); color: var(--warning); }
+.queue-chip.is-you { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-hover); }
+.geofence-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 12px 0; padding: 14px 16px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface); }
+.geofence-strip strong { display: block; font-size: 14px; color: var(--ink); }
+.geofence-strip small { display: block; font-size: 12px; color: var(--muted); }
+

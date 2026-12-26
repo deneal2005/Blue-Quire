@@ -711,19 +711,36 @@ class PrinterHttpAndMigrationTests(unittest.TestCase):
             statements = [stmt.strip() for stmt in (migs / fname).read_text(encoding="utf-8").split(";") if stmt.strip()]
             translated = "\n".join(filter(None, (postgres.translate_schema(stmt) for stmt in statements)))
             self.assertTrue(translated.strip())
-        # Ensure SQLite applies migrations 011 and 012 cleanly to an isolated database
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "m012.sqlite3"
-            db.migrate(p)
-            c = sqlite3.connect(p)
-            job_cols = {row[1] for row in c.execute("PRAGMA table_info(print_jobs)").fetchall()}
-            agent_cols = {row[1] for row in c.execute("PRAGMA table_info(print_agents)").fetchall()}
-            c.close()
-            self.assertIn("target_printer", job_cols)
-            self.assertIn("pinned_printer", job_cols)
-            self.assertIn("retry_after", job_cols)
-            self.assertIn("routing_reason", job_cols)
-            self.assertIn("scan_requested_at", agent_cols)
+        # Ensure both SQLite and PostgreSQL test environments actually apply migrations 011 and 012 cleanly.
+        if config.DATABASE_URL:
+            with closing(db.connect()) as c:
+                job_cols = {
+                    row[0]
+                    for row in c.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'print_jobs'"
+                    ).fetchall()
+                }
+                agent_cols = {
+                    row[0]
+                    for row in c.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = 'print_agents'"
+                    ).fetchall()
+                }
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "m012.sqlite3"
+                db.migrate(p)
+                c = sqlite3.connect(p)
+                job_cols = {row[1] for row in c.execute("PRAGMA table_info(print_jobs)").fetchall()}
+                agent_cols = {row[1] for row in c.execute("PRAGMA table_info(print_agents)").fetchall()}
+                c.close()
+        self.assertIn("target_printer", job_cols)
+        self.assertIn("pinned_printer", job_cols)
+        self.assertIn("retry_after", job_cols)
+        self.assertIn("routing_reason", job_cols)
+        self.assertIn("scan_requested_at", agent_cols)
 
 
 if __name__ == "__main__":

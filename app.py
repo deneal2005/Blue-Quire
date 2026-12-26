@@ -68,7 +68,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
     allow_reuse_address = True
-    request_queue_size = 128
+    request_queue_size = 256
 
     def __init__(self, server_address, handler_class):
         self._workers = threading.BoundedSemaphore(config.MAX_HTTP_WORKERS)
@@ -90,6 +90,10 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         try:
+            try:
+                request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             super().process_request(request, client_address)
         except BaseException:
             self._workers.release()

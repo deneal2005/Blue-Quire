@@ -22,7 +22,10 @@ DEFAULT_SETTINGS = {
         "max_file_bytes": 30 * 1024 * 1024, "max_files": 10, "max_pages": 1000,
         "retention_days": 7, "currency": "INR", "timezone": "Asia/Kolkata",
         "cash_allowed": True, "upi_id": "", "require_upi_reference": False,
-        "upi_webhook_secret": "", "formats": ["pdf", "jpg", "jpeg", "png"],
+        "upi_webhook_secret": "",
+        "geofence_enabled": False, "geofence_radius_meters": 100,
+        "shop_latitude": None, "shop_longitude": None,
+        "formats": ["pdf", "jpg", "jpeg", "png"],
         "enabled_paper_sizes": ["A4"], "enabled_add_ons": [],
     },
     "printing": {

@@ -42,8 +42,9 @@ from .printing import (add_shop_printer, agent_document, authenticate_agent, aut
                        create_print_jobs, delete_shop_printer, detect_shop_printers, list_agents,
                        list_shop_printers, manual_job_state, normalize_printer_profiles,
                        owner_confirm_printed, pair_agent, report_job, resolve_unknown_submission,
-                       select_printer_for_job, set_job_printer, sync_legacy_printer_fields,
-                       update_heartbeat, update_queue_job, update_shop_printer)
+                       select_printer_for_job, set_job_printer, shop_queue_snapshot,
+                       sync_legacy_printer_fields, update_heartbeat, update_queue_job,
+                       update_shop_printer)
 from .qrcode import svg as make_qr_svg
 from .security import (RateLimiter, RedisRateLimiter, SESSION_TTL_HOURS, SharedRateLimiter, csrf_valid, digest,
                        has_permission, issue_session, list_user_sessions, password_hash, rotate_session,
@@ -443,6 +444,7 @@ class Application:
                         recovered = tracking_order(conn, shop["id"], placed[0]["ticket"], token)
                         if recovered:
                             recovered["upi"] = upi_request(conn, shop["id"], recovered)
+                            recovered["queue"] = shop_queue_snapshot(conn, shop["id"], order_id=recovered["id"])
                             return json_response(200, {"documents": [], "recovered_order": recovered})
                 if shop["status"] != "active":
                     raise HttpError(404, "shop_not_found", "Shop not found.")
@@ -483,6 +485,20 @@ class Application:
         if (len(segments) == 7 and segments[:3] == ["api", "public", "shops"] and segments[4] == "orders"
                 and segments[6] in ("cancel", "upi-paid") and method == "POST"):
             return self._customer_order_action(conn, segments[3], segments[5], segments[6], headers, body)
+        if len(segments) == 5 and segments[:3] == ["api", "public", "shops"] and segments[4] == "location-check" and method == "POST":
+            self._limit([("location-check", remote_ip, 60, 60)])
+            shop_row = conn.execute("SELECT id, name FROM shops WHERE slug = ? AND status = 'active'", (segments[3],)).fetchone()
+            if not shop_row:
+                raise HttpError(404, "shop_not_found", "Shop not found.")
+            general = shop_settings(conn, shop_row["id"])["general"]
+            payload = self._json(body)
+            allowed, dist_m, radius_m = self._check_customer_geofence(general, shop_row["name"], payload)
+            return json_response(200, {
+                "enabled": bool(general.get("geofence_enabled", False) and general.get("shop_latitude") is not None),
+                "allowed": allowed,
+                "distance_meters": dist_m,
+                "radius_meters": radius_m,
+            })
         if len(segments) == 5 and segments[:3] == ["api", "public", "shops"] and segments[4] == "upi-webhook" and method == "POST":
             self._limit([("upi-webhook", remote_ip, 60, 60)])
             shop = conn.execute("SELECT id FROM shops WHERE slug = ? AND status = 'active'", (segments[3],)).fetchone()
@@ -568,37 +584,52 @@ class Application:
     def _public_shop(self, conn, slug: str) -> Response:
         ver_p = CACHE.version("platform")
         cache_key = (
-            f"public_shop:{slug}:vp{ver_p}:{db_cache_stamp(conn)}:{'p' if config.is_public() else 'l'}:"
+            f"public_shop_cfg:{slug}:vp{ver_p}:{db_cache_stamp(conn)}:{'p' if config.is_public() else 'l'}:"
             f"{'o' if config.online_checkout_allowed(slug) else 'x'}:{config.ENV.lower()}:{config.MAX_REQUEST_BYTES}"
         )
-        cached = CACHE.get_json(cache_key)
-        if cached is not None:
-            return json_response(200, cached, {"Cache-Control": "public, max-age=0, s-maxage=5"})
-        row = conn.execute("SELECT * FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
-        if not row:
-            raise HttpError(404, "shop_not_found", "Shop not found.")
-        shop = dict(row)
-        settings = shop_settings(conn, shop["id"])
-        general, pricing, profile = settings["general"], settings["pricing"], settings["profile"]
-        formats = general.get("formats", [])
-        if config.is_public():
-            formats = [item for item in formats if item in ("pdf", "jpg", "jpeg", "png")]
-        enabled_sizes = general.get("enabled_paper_sizes", [])
-        payload = {"shop": {
-            "slug": shop["slug"], "name": shop["name"], "profile": profile,
-            "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - min(64 * 1024, config.MAX_REQUEST_BYTES // 4))),
-            "max_files": general.get("max_files"), "paper_sizes": enabled_sizes,
-            "add_ons": general.get("enabled_add_ons", []),
-            "add_on_prices_paise": {service: pricing.get(f"{service}_per_copy_paise", 0)
-                                    for service in ("binding", "stapling") if service in general.get("enabled_add_ons", [])},
-            "available": profile.get("service_available", True) and accepting_orders(conn, shop["id"]),
-            "approved": bool(shop["approved_at"]), "trial": config.ENV.lower() == "trial",
-            "pricing_ready": self._pricing_ready(settings), "cash_allowed": general.get("cash_allowed", False),
-            "upi_available": bool(general.get("upi_id")),
-            "require_upi_reference": bool(general.get("require_upi_reference", False)),
-            "online_payment_available": config.online_checkout_allowed(shop["slug"]),
-        }}
-        CACHE.set_json(cache_key, payload, ttl_seconds=30)
+        cfg = CACHE.get_json(cache_key)
+        if cfg is None:
+            row = conn.execute("SELECT * FROM shops WHERE slug = ? AND status = 'active'", (slug,)).fetchone()
+            if not row:
+                raise HttpError(404, "shop_not_found", "Shop not found.")
+            shop = dict(row)
+            settings = shop_settings(conn, shop["id"])
+            general, pricing, profile = settings["general"], settings["pricing"], settings["profile"]
+            formats = general.get("formats", [])
+            if config.is_public():
+                formats = [item for item in formats if item in ("pdf", "jpg", "jpeg", "png")]
+            enabled_sizes = general.get("enabled_paper_sizes", [])
+            cfg = {
+                "id": shop["id"],
+                "service_available": bool(profile.get("service_available", True)),
+                "shop": {
+                    "slug": shop["slug"], "name": shop["name"], "profile": profile,
+                    "formats": formats, "max_file_bytes": min(general.get("max_file_bytes", 30 * 1024 ** 2), 30 * 1024 ** 2, max(0, config.MAX_REQUEST_BYTES - min(64 * 1024, config.MAX_REQUEST_BYTES // 4))),
+                    "max_files": general.get("max_files"), "paper_sizes": enabled_sizes,
+                    "add_ons": general.get("enabled_add_ons", []),
+                    "add_on_prices_paise": {service: pricing.get(f"{service}_per_copy_paise", 0)
+                                            for service in ("binding", "stapling") if service in general.get("enabled_add_ons", [])},
+                    "approved": bool(shop["approved_at"]), "trial": config.ENV.lower() == "trial",
+                    "pricing_ready": self._pricing_ready(settings), "cash_allowed": general.get("cash_allowed", False),
+                    "upi_available": bool(general.get("upi_id")),
+                    "require_upi_reference": bool(general.get("require_upi_reference", False)),
+                    "online_payment_available": config.online_checkout_allowed(shop["slug"]),
+                    "geofence": {
+                        "enabled": bool(general.get("geofence_enabled", False)),
+                        "radius_meters": int(general.get("geofence_radius_meters", 100)),
+                        "configured": general.get("shop_latitude") is not None and general.get("shop_longitude") is not None,
+                    },
+                },
+            }
+            CACHE.set_json(cache_key, cfg, ttl_seconds=30)
+        shop_id = cfg["id"]
+        payload = {
+            "shop": {
+                **cfg["shop"],
+                "available": cfg["service_available"] and accepting_orders(conn, shop_id),
+                "queue": shop_queue_snapshot(conn, shop_id),
+            }
+        }
         # A CDN may answer for a few seconds, so a rush on one shop does not reach the database.
         return json_response(200, payload, {"Cache-Control": "public, max-age=0, s-maxage=5"})
 
@@ -857,26 +888,36 @@ class Application:
             raise HttpError(400, "invalid_payment_method", "Choose an available payment method.")
         with atomic(conn):
             draft = find_draft(conn, shop["id"], token)
-            if not draft:
+            existing_order = conn.execute(
+                "SELECT source_draft_id FROM orders WHERE shop_id = ? AND idempotency_key = ? "
+                "AND tracking_token_hash = ?", (shop["id"], key, digest(token))
+            ).fetchone()
+            if not draft and existing_order:
                 # An expired/pruned draft authorizes ONLY an exact idempotent replay,
                 # never a new checkout. The core validates the original request hash.
-                existing = conn.execute(
-                    "SELECT source_draft_id FROM orders WHERE shop_id = ? AND idempotency_key = ? "
-                    "AND tracking_token_hash = ?", (shop["id"], key, digest(token))
-                ).fetchone()
-                if existing:
-                    row = conn.execute("SELECT id, shop_id, token_hash FROM drafts WHERE shop_id = ? AND token_hash = ?",
-                                       (shop["id"], digest(token))).fetchone()
-                    if row:
-                        draft = dict(row)
-                    elif existing["source_draft_id"]:
-                        draft = {"id": existing["source_draft_id"], "shop_id": shop["id"], "token_hash": digest(token)}
+                row = conn.execute("SELECT id, shop_id, token_hash FROM drafts WHERE shop_id = ? AND token_hash = ?",
+                                   (shop["id"], digest(token))).fetchone()
+                if row:
+                    draft = dict(row)
+                elif existing_order["source_draft_id"]:
+                    draft = {"id": existing_order["source_draft_id"], "shop_id": shop["id"], "token_hash": digest(token)}
             if not draft:
                 raise HttpError(401, "draft_expired", "This upload session has expired. Start a new order.")
+            current_settings = shop_settings(conn, shop["id"])
+            if not existing_order and current_settings["general"].get("geofence_enabled"):
+                allowed, dist_m, radius_m = self._check_customer_geofence(
+                    current_settings["general"], shop["name"], payload.get("customer_location"),
+                )
+                if not allowed:
+                    raise HttpError(
+                        403,
+                        "outside_shop_radius",
+                        f"You are {dist_m}m away from {shop['name']}. This shop is currently busy and accepts requests only within {radius_m}m of the counter.",
+                    )
             from .orders import QuoteChangedError
             try:
                 order, tracking_token, replay = create_order(
-                    conn, shop, draft, token, name, phone, method, key, shop_settings(conn, shop["id"]),
+                    conn, shop, draft, token, name, phone, method, key, current_settings,
                     accepted_total_paise=payload.get("accepted_total_paise"), quote_revision=payload.get("quote_revision"),
                 )
             except QuoteChangedError as exc:
@@ -884,6 +925,7 @@ class Application:
             order["upi"] = upi_request(conn, shop["id"], order)
         if not replay:
             invalidate_shop(shop["id"])
+        order["queue"] = shop_queue_snapshot(conn, shop["id"], order_id=order["id"])
         return json_response(200 if replay else 201, {
             "order": order,
             "tracking_url": f"/track?shop={shop['slug']}&ticket={order['ticket']}#{tracking_token}",
@@ -899,6 +941,7 @@ class Application:
         if not order:
             raise HttpError(404, "order_not_found", "Order not found.")
         order["upi"] = upi_request(conn, shop["id"], order)
+        order["queue"] = shop_queue_snapshot(conn, shop["id"], order_id=order["id"])
         return json_response(200, {"order": order})
 
     def _customer_order_action(self, conn, slug, ticket, action, headers, body) -> Response:
@@ -942,6 +985,7 @@ class Application:
                                  payload.get("razorpay_order_id", ""), payload.get("razorpay_payment_id", ""),
                                  payload.get("razorpay_signature", ""))
         if result.get("payment_status") == "paid":
+            invalidate_shop(shop["id"])
             try:
                 enqueue("prepare_order_pdfs", {"shop_id": shop["id"], "order_id": order_id},
                         shop_id=shop["id"], idempotency_key=f"prep:{order_id}")
@@ -1498,6 +1542,8 @@ class Application:
             if dashboard is None:
                 dashboard = self._dashboard(conn, shop)
                 CACHE.set_json(dash_key, dashboard, ttl_seconds=15)
+            dashboard = dict(dashboard)
+            dashboard["queue"] = shop_queue_snapshot(conn, shop["id"])
             if not has_permission(user, member, "reports.view"):
                 for key in ("today_revenue_paise", "today_refunds_paise", "today_net_collected_paise",
                             "unknown_paid_time_paise", "unknown_refund_time_paise", "pending_amount_paise"):
@@ -1520,6 +1566,12 @@ class Application:
                     dashboard["printer_summary"] = " · ".join(summary_parts) if summary_parts else ""
                 if has_permission(user, member, "settings.manage"):
                     dashboard["plan_usage"] = shop_state(conn, shop["id"])
+                    general_cfg = settings["general"]
+                    dashboard["geofence"] = {
+                        "enabled": bool(general_cfg.get("geofence_enabled", False)),
+                        "radius_meters": int(general_cfg.get("geofence_radius_meters", 100)),
+                        "configured": general_cfg.get("shop_latitude") is not None and general_cfg.get("shop_longitude") is not None,
+                    }
                     dashboard["setup"] = {
                         "profile": bool(settings["profile"].get("address") and settings["profile"].get("phone")),
                         "prices": self._pricing_ready(settings),
@@ -1818,6 +1870,37 @@ class Application:
                     invalidate_platform()
             invalidate_shop(shop["id"], shop["slug"])
             return json_response(200, {"saved": key})
+        if segments == ["geofence"] and method == "POST":
+            user, shop, settings = self._admin_context(conn, headers, "settings.manage")
+            self._csrf(user, headers)
+            payload = self._json(body)
+            patch = {}
+            if "enabled" in payload:
+                patch["geofence_enabled"] = payload["enabled"]
+            if "radius_meters" in payload and payload["radius_meters"] is not None:
+                patch["geofence_radius_meters"] = payload["radius_meters"]
+            if "latitude" in payload:
+                patch["shop_latitude"] = payload["latitude"]
+            if "longitude" in payload:
+                patch["shop_longitude"] = payload["longitude"]
+            cleaned = self._validate_setting("general", patch, settings)
+            with atomic(conn):
+                from .accounts import log_action
+                save_setting(conn, shop["id"], "general", cleaned, user["id"], tuple(DEFAULT_SETTINGS))
+                log_action(
+                    conn, shop["id"], user["id"], "settings.geofence_toggled", "shop_setting", "geofence",
+                    {"enabled": cleaned["geofence_enabled"], "radius_meters": cleaned["geofence_radius_meters"]},
+                )
+            invalidate_shop(shop["id"], shop["slug"])
+            return json_response(200, {
+                "geofence": {
+                    "enabled": bool(cleaned["geofence_enabled"]),
+                    "radius_meters": int(cleaned["geofence_radius_meters"]),
+                    "configured": cleaned["shop_latitude"] is not None and cleaned["shop_longitude"] is not None,
+                    "shop_latitude": cleaned["shop_latitude"],
+                    "shop_longitude": cleaned["shop_longitude"],
+                }
+            })
         if segments == ["qr.svg"] and method == "GET":
             _, shop, _ = self._admin_context(conn, headers, "settings.manage")
             qr = make_qr_svg(f"{config.PUBLIC_BASE_URL}/?shop={shop['slug']}")
@@ -1994,6 +2077,48 @@ class Application:
             raise HttpError(403, "permission_delegation_denied", "You can only manage staff within your own permission scope.")
 
     @staticmethod
+    def _parse_coord(raw, label: str, low: float, high: float) -> float | None:
+        if raw is None or raw == "":
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise HttpError(400, "invalid_general", f"{label} must be a valid number.")
+        val = float(raw)
+        if not math.isfinite(val) or not (low <= val <= high):
+            raise HttpError(400, "invalid_general", f"{label} must be between {int(low)} and {int(high)}.")
+        return round(val, 6)
+
+    @staticmethod
+    def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+        r = 6_371_000.0
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp, dl = math.radians(lat2 - lat1), math.radians(lng2 - lng1)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 2 * r * math.asin(min(1.0, math.sqrt(max(0.0, a))))
+
+    @classmethod
+    def _check_customer_geofence(cls, general: dict, shop_name: str, customer_loc) -> tuple[bool, int | None, int]:
+        radius = int(general.get("geofence_radius_meters", 100))
+        shop_lat = general.get("shop_latitude")
+        shop_lng = general.get("shop_longitude")
+        if not general.get("geofence_enabled") or shop_lat is None or shop_lng is None:
+            return True, None, radius
+        if not isinstance(customer_loc, dict):
+            raise HttpError(
+                403,
+                "location_required",
+                f"{shop_name} is currently accepting orders only within {radius}m of the shop counter. Allow location access and retry.",
+            )
+        raw_lat, raw_lng = customer_loc.get("lat"), customer_loc.get("lng")
+        if (isinstance(raw_lat, bool) or isinstance(raw_lng, bool)
+                or not isinstance(raw_lat, (int, float)) or not isinstance(raw_lng, (int, float))):
+            raise HttpError(403, "location_required", "Valid GPS coordinates are required to send a request at this shop.")
+        clat, clng = float(raw_lat), float(raw_lng)
+        if not math.isfinite(clat) or not math.isfinite(clng) or not (-90.0 <= clat <= 90.0) or not (-180.0 <= clng <= 180.0):
+            raise HttpError(400, "invalid_location", "Location coordinates are out of range.")
+        dist_m = round(cls._haversine_meters(float(shop_lat), float(shop_lng), clat, clng))
+        return dist_m <= radius, dist_m, radius
+
+    @staticmethod
     def _validate_setting(key: str, incoming: dict, current: dict) -> dict:
         if not isinstance(incoming, dict):
             raise HttpError(400, "invalid_setting", "Setting value must be an object.")
@@ -2049,6 +2174,18 @@ class Application:
                 raise HttpError(400, "invalid_general", "Counter payment must be enabled or disabled.")
             if not isinstance(value.get("require_upi_reference"), bool):
                 raise HttpError(400, "invalid_general", "Require UPI reference must be enabled or disabled.")
+            if not isinstance(value.get("geofence_enabled"), bool):
+                raise HttpError(400, "invalid_general", "Counter radius mode must be enabled or disabled.")
+            radius = value.get("geofence_radius_meters", 100)
+            if isinstance(radius, bool) or not isinstance(radius, int) or not 25 <= radius <= 5000:
+                raise HttpError(400, "invalid_general", "Shop radius must be between 25 and 5000 meters.")
+            value["geofence_radius_meters"] = radius
+            value["shop_latitude"] = Application._parse_coord(value.get("shop_latitude"), "Shop latitude", -90.0, 90.0)
+            value["shop_longitude"] = Application._parse_coord(value.get("shop_longitude"), "Shop longitude", -180.0, 180.0)
+            if (value["shop_latitude"] is None) != (value["shop_longitude"] is None):
+                raise HttpError(400, "invalid_general", "Enter both shop latitude and longitude, or leave both blank.")
+            if value["geofence_enabled"] and value["shop_latitude"] is None:
+                raise HttpError(422, "location_required", "Set your shop latitude and longitude before limiting orders by counter radius.")
             value["upi_id"] = clean_upi_id(value.get("upi_id", ""))
             webhook_secret = value.get("upi_webhook_secret", "")
             if not isinstance(webhook_secret, str):

@@ -47,8 +47,8 @@ ENV = os.getenv("SMX_ENV") or ("trial" if VERCEL else "development")
 DATABASE_URL = _secret_env("SMX_DATABASE_URL")
 REDIS_URL = _secret_env("SMX_REDIS_URL")
 REDIS_TIMEOUT_SECONDS = float(os.getenv("SMX_REDIS_TIMEOUT_SECONDS", "1.5"))
-DB_POOL_MAX = int(os.getenv("SMX_DB_POOL_MAX", "24"))
-DB_POOL_IDLE = int(os.getenv("SMX_DB_POOL_IDLE", "8"))
+DB_POOL_MAX = int(os.getenv("SMX_DB_POOL_MAX", "32"))
+DB_POOL_IDLE = int(os.getenv("SMX_DB_POOL_IDLE", "12"))
 DB_STATEMENT_TIMEOUT_MS = int(os.getenv("SMX_DB_STATEMENT_TIMEOUT_MS", "15000"))
 DATABASE = Path(os.getenv("SMX_DATABASE", "data/xerox.sqlite3"))
 if not DATABASE.is_absolute():
@@ -68,9 +68,9 @@ TRANSFER_CHUNK_BYTES = 4_000_000
 # Forwarded client IPs are ignored unless the immediate peer is explicitly trusted.
 TRUSTED_PROXY_CIDRS = os.getenv("SMX_TRUSTED_PROXY_CIDRS", "")
 # File checks and print layouts use much memory, so only a few run at once. Others wait a moment.
-UPLOAD_WORKERS = int(os.getenv("SMX_UPLOAD_WORKERS", "4" if VERCEL else "2"))
+UPLOAD_WORKERS = int(os.getenv("SMX_UPLOAD_WORKERS", "6" if VERCEL else "4"))
 LAYOUT_WORKERS = int(os.getenv("SMX_LAYOUT_WORKERS", "2"))
-MAX_HTTP_WORKERS = int(os.getenv("SMX_MAX_HTTP_WORKERS", "32"))
+MAX_HTTP_WORKERS = int(os.getenv("SMX_MAX_HTTP_WORKERS", "64"))
 REQUEST_TIMEOUT_SECONDS = int(os.getenv("SMX_REQUEST_TIMEOUT_SECONDS", "20"))
 MAX_ACTIVE_DRAFTS_PER_SHOP = int(os.getenv("SMX_MAX_ACTIVE_DRAFTS_PER_SHOP", "200"))
 MAX_SHOP_STORAGE_BYTES = int(os.getenv("SMX_MAX_SHOP_STORAGE_BYTES", str(150 * 1024 ** 2 if DATABASE_URL else 2 * 1024 ** 3)))

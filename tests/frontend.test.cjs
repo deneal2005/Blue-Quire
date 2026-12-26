@@ -156,6 +156,12 @@ const pendingTickets = evaluate(`counterTicketRows([
 ])`);
 assert.match(pendingTickets, /Cash pending/);
 assert.match(pendingTickets, /Verify UPI · 412345678901/);
+assert.match(evaluate('renderShopQueueBanner({active_orders:3,printer_state:"printing",currently_printing_ticket:"CP-01"})'), /Printer busy · 3 orders in queue.*CP-01/s);
+assert.match(evaluate(`renderOrderQueueCard({ticket:"CP-03",status:"queued",queue:{in_queue:true,position:3,ahead_count:2,total_in_line:3,ahead_tickets:["CP-01","CP-02"],printer_state:"printing",printing_now:1,wait_reason:"Waiting in queue",assigned_printer:"Canon L3110"}})`), /Token CP-03.*#3 of 3.*Printing: CP-01.*You \(#3\): CP-03/s);
+evaluate('state.shop = {available:true, pricing_ready:true, cash_allowed:true, geofence:{enabled:true, configured:true, radius_meters:100}}; state.locationCheck = null;');
+assert.equal(evaluate('customerActionDisabled("checkout")'), true);
+evaluate('state.locationCheck = {allowed:true, distance_meters:24, radius_meters:100};');
+assert.equal(evaluate('customerActionDisabled("checkout")'), false);
 assert.equal(evaluate('jobInGroup({status:"failed"},"work") && jobInGroup({status:"submitted"},"check") && !jobInGroup({status:"completed"},"work") && jobInGroup({status:"cancelled"},"history")'),true);
 assert.equal(evaluate('activeOrderFilterCount({...cleanOrderFilters(),status:"confirmed",offset:25})'),1);
 const grouped = evaluate('groupedWorkspaceNav(availableOwnerNav(),([id])=>id)');

@@ -256,9 +256,68 @@ function customerAside(checkoutAction = "") {
     </section></aside>`;
 }
 
+function renderShopQueueBanner(queue) {
+  if (!queue) return "";
+  if (!queue.active_orders && queue.printer_state === "manual") return "";
+  const isBusy = queue.printer_state === "printing" || queue.active_orders > 0;
+  const label = isBusy
+    ? `Printer busy · ${queue.active_orders} order${queue.active_orders === 1 ? "" : "s"} in queue${queue.currently_printing_ticket ? ` (printing ${esc(queue.currently_printing_ticket)})` : ""}`
+    : queue.printer_state === "busy_issue"
+      ? "Printer requires shop attention — orders stay queued"
+      : "Printer free & ready — no wait in line";
+  const badge = isBusy ? `<span class="status-badge awaiting_payment">In queue: ${queue.active_orders}</span>` : `<span class="status-badge queued">Ready</span>`;
+  return `<div class="queue-banner" role="status"><span>${icon("clock")} <strong>${label}</strong></span>${badge}</div>`;
+}
+
+function renderGeofenceNotice() {
+  const geo = state.shop?.geofence;
+  if (!geo?.enabled || !geo?.configured) return "";
+  const lc = state.locationCheck;
+  if (!lc || lc.pending) {
+    return `<div class="notice" role="status"><div><strong>Counter-only mode active:</strong> ${esc(state.shop.name)} currently accepts requests only within ${esc(geo.radius_meters)}m of the shop counter. Checking your GPS location… <div class="detail-actions"><button type="button" class="btn secondary small" data-check-location>Allow / check location</button></div></div></div>`;
+  }
+  if (lc.allowed) {
+    return `<div class="notice success" role="status"><div><strong>Counter location verified</strong> (${esc(lc.distance_meters)}m from counter — limit ${esc(lc.radius_meters)}m). Ready to send request.</div></div>`;
+  }
+  const msg = lc.error || `You are ${lc.distance_meters}m away from ${state.shop.name} (counter limit ${lc.radius_meters}m). Step within range to submit.`;
+  return `<div class="notice error" role="alert"><div>${esc(msg)} <div class="detail-actions"><button type="button" class="btn secondary small" data-check-location>Re-check GPS location</button></div></div></div>`;
+}
+
+async function checkCustomerLocation(showErrors = false) {
+  const geo = state.shop?.geofence;
+  if (!geo?.enabled || !geo?.configured) return;
+  if (typeof navigator === "undefined" || !navigator.geolocation) {
+    state.locationCheck = { checked: true, allowed: false, error: "Location access is not supported in this browser. Ask the shop counter to disable counter radius or open from a phone browser." };
+    rerenderCurrentStage();
+    return;
+  }
+  state.locationCheck = { ...(state.locationCheck || {}), pending: true };
+  rerenderCurrentStage();
+  try {
+    const pos = await new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }));
+    const lat = Number(pos.coords.latitude), lng = Number(pos.coords.longitude), accuracy_m = Number(pos.coords.accuracy || 0);
+    const res = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/location-check`, { method: "POST", body: { lat, lng, accuracy_m } });
+    state.locationCheck = { checked: true, pending: false, allowed: Boolean(res.allowed), distance_meters: res.distance_meters, radius_meters: res.radius_meters, lat, lng, accuracy_m, error: "" };
+  } catch (error) {
+    const msg = error?.code === 1
+      ? `Location permission was denied. Enable location access to confirm you are within ${geo.radius_meters}m of the counter.`
+      : (error?.message || "Could not determine your GPS location. Retry at the shop counter.");
+    state.locationCheck = { checked: true, pending: false, allowed: false, error: msg };
+    if (showErrors) toast(msg, "error");
+  }
+  rerenderCurrentStage();
+}
+
+function rerenderCurrentStage() {
+  if (state.placedOrder) return renderCustomerTicket();
+  if (state.customerStage === "checkout") return void renderCheckout();
+  return renderCustomerOrder();
+}
+
 function customerActionDisabled(stage = state.customerStage) {
   if (state.redirectingToTicket || state.customerBusy || state.placingOrder || state.uploadXhr || state.restoreError || !state.documents.length ||
       !state.quote || !state.shop?.available || !state.shop?.pricing_ready) return true;
+  if (stage === "checkout" && state.shop?.geofence?.enabled && state.shop?.geofence?.configured && !state.locationCheck?.allowed) return true;
   return stage === "checkout" && !state.quote.needs_review && !state.shop.cash_allowed && !state.shop.upi_available && !state.shop.online_payment_available;
 }
 
@@ -300,6 +359,7 @@ async function startCustomer() {
     if (!state.shop) return; // A shop picker has already been rendered.
     if (await restoreDraft()) return;
     renderCustomerOrder();
+    if (state.shop.geofence?.enabled && state.shop.geofence?.configured) void checkCustomerLocation(false);
   } catch (error) {
     if (state.redirectingToTicket || (state.shopSlug && await restoreDraft({ recoveryOnly: true }))) return;
     document.title = "Shop unavailable | Blue Quire";
@@ -589,6 +649,7 @@ function renderCustomerOrder() {
   const blocked = !state.shop.available || !state.shop.pricing_ready || state.restoreError || state.customerBusy;
   const hasFiles = state.documents.length > 0;
   const upload = `<section class="surface panel"><div class="panel-head"><div><h2 data-document-heading>${icon("file")}${hasFiles ? "Your print settings" : "Your documents"}</h2><p>${hasFiles ? "Check each file’s layout and price before you review your order." : "Choose the documents you want the shop to print."}</p></div>${state.documents.length ? `<span class="status-badge">${state.documents.length} / ${state.shop.max_files} files</span>` : ""}</div>
+    ${renderShopQueueBanner(state.shop.queue)}${renderGeofenceNotice()}
     ${state.shop.trial ? renderNotice("This is a trial website. Please upload test files only, not private documents.") : ""}${state.shop.available ? "" : state.shop.approved === false ? renderNotice("This shop is getting ready and cannot take orders yet. Please check back soon.") : renderNotice("The shop has temporarily paused new orders. Please try again later.", "error")}
     ${state.shop.pricing_ready ? "" : renderNotice("This shop has not finished configuring print prices yet. Please ask at the counter.", "error")}
     ${state.restoreError ? `<div class="notice error" role="alert"><div>${esc(state.restoreError)}<div class="detail-actions"><button class="btn secondary small" type="button" data-retry-restore>Retry recovery</button></div></div></div>` : ""}
@@ -610,6 +671,7 @@ function renderCustomerOrder() {
 }
 
 function bindCustomerUpload() {
+  document.querySelectorAll("[data-check-location]").forEach(btn => btn.addEventListener("click", () => void checkCustomerLocation(true)));
   const zone = document.querySelector(".upload-zone");
   if (!zone) return;
   const picker = zone.querySelector("#file-picker");
@@ -863,12 +925,13 @@ async function renderCheckout(reviewNotice = "") {
     canOnline ? `<label class="payment-choice"><input type="radio" name="payment-method" value="razorpay" ${state.checkout.method === "razorpay" ? "checked" : ""}><span><strong>Pay online</strong><small>UPI, cards, and netbanking — instant verification sends your print request right away.</small></span></label>` : "",
   ].filter(Boolean).join("");
   const placeButton = `<button class="btn accent full desktop-order-action" type="button" data-place-order ${customerActionDisabled("checkout") ? "disabled" : ""}>${quote.needs_review ? "Request price review" : "Place order"}</button>`;
-  const content = `<div class="customer-main"><div class="customer-content">${renderNotice(reviewNotice)}<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Order details</h2><p>Double-check each file before submitting.</p></div></div>
+  const content = `<div class="customer-main"><div class="customer-content">${renderNotice(reviewNotice)}${renderGeofenceNotice()}<section class="surface panel"><div class="panel-head"><div><h2>${icon("file")}Order details</h2><p>Double-check each file before submitting.</p></div></div>
       <div class="file-list">${quote.items.map((item) => `<div class="file-card"><div class="file-head"><span class="file-type">${icon("file")}</span><div class="file-head-main"><div class="file-name">${esc(item.name)}</div><div class="file-size">${item.pages == null ? "Page count to confirm" : `${item.pages} ${item.pages === 1 ? "page" : "pages"}`}, ${item.copies} ${item.copies === 1 ? "copy" : "copies"}, ${esc(item.paper_size)}, ${esc(item.color === "bw" ? "Black & white" : "Color")}, ${esc(item.sides)}-side · ${perSheetLabel(item)} · ${item.physical_sheets ?? "—"} sheets</div><div class="file-size finishing-summary">${esc(finishingLabel(item))}${item.add_ons_paise ? ` · Finishing ${money(item.add_ons_paise)}` : ""}</div></div><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div></div>`).join("")}</div>
     </section><section class="surface panel"><div class="panel-head"><div><h2>Contact for collection</h2><p>Optional details that can help the shop identify your order.</p></div></div><div class="field-row"><div class="field"><label for="customer-name">Name <span class="micro">(optional)</span></label><input id="customer-name" autocomplete="name" maxlength="120" placeholder="Name for your ticket" value="${esc(state.checkout.name)}"></div><div class="field"><label for="customer-phone">Mobile <span class="micro">(optional)</span></label><input id="customer-phone" type="tel" autocomplete="tel" maxlength="32" placeholder="Contact number" value="${esc(state.checkout.phone)}"></div></div></section>
       <section class="surface panel"><div class="panel-head"><div><h2>${icon("payments")}${quote.needs_review ? "Before payment" : "Payment method"}</h2><p>${quote.needs_review ? "Your price must be confirmed first." : "Select the method offered by your shop."}</p></div></div><fieldset class="payment-methods"><legend class="sr-only">Payment method</legend>${paymentMethods || renderNotice("No payment method is currently enabled for this shop.", "error")}</fieldset>
       <p class="checkout-legal micro">Review the <a href="/legal#terms">terms of service</a> and <a href="/legal#refunds">cancellation and refund policy</a> before placing your order.</p><div class="action-row"><button class="btn secondary" type="button" data-back-upload>Edit documents</button></div></section></div>${customerAside(placeButton)}</div>`;
   renderCustomerShell(content, "checkout");
+  document.querySelectorAll("[data-check-location]").forEach(btn => btn.addEventListener("click", () => void checkCustomerLocation(true)));
   document.getElementById("customer-name")?.addEventListener("input", (event) => { state.checkout.name = event.target.value; });
   document.getElementById("customer-phone")?.addEventListener("input", (event) => { state.checkout.phone = event.target.value; });
   document.querySelectorAll("[name=payment-method]").forEach(input => input.addEventListener("change", () => { if (input.checked) state.checkout.method = input.value; }));
@@ -886,9 +949,12 @@ async function placeOrder() {
   const customerMain = document.querySelector(".customer-main");
   if (customerMain) { customerMain.inert = true; customerMain.setAttribute("aria-busy", "true"); }
   try {
+    const locBody = state.locationCheck?.lat != null
+      ? { customer_location: { lat: state.locationCheck.lat, lng: state.locationCheck.lng, accuracy_m: state.locationCheck.accuracy_m ?? null } }
+      : {};
     const response = await api(`/api/public/shops/${encodeURIComponent(state.shopSlug)}/orders`, {
       method: "POST", headers: { "X-Order-Draft": state.draftToken, "Idempotency-Key": `order-${state.draftId}` },
-      body: { customer_name: state.checkout.name || "", customer_phone: state.checkout.phone || "", payment_method: paymentMethod, quote_revision: state.quote.quote_revision, accepted_total_paise: state.quote.total_paise },
+      body: { customer_name: state.checkout.name || "", customer_phone: state.checkout.phone || "", payment_method: paymentMethod, quote_revision: state.quote.quote_revision, accepted_total_paise: state.quote.total_paise, ...locBody },
     });
     state.placedOrder = response.order;
     state.trackingToken = response.tracking_token;
@@ -904,6 +970,14 @@ async function placeOrder() {
     } else renderCustomerTicket();
   } catch (error) {
     if ((!error.status || error.status >= 500 || error.code === "draft_expired") && await restoreDraft({ recoveryOnly: true })) return;
+    if (error.code === "location_required" || error.code === "outside_shop_radius") {
+      state.placingOrder = false;
+      state.locationCheck = { ...(state.locationCheck || {}), checked: true, allowed: false, error: error.message };
+      if (customerMain) { customerMain.inert = false; customerMain.removeAttribute("aria-busy"); }
+      await renderCheckout(error.message);
+      toast(error.message, "error");
+      return;
+    }
     if (error.code === "quote_changed" || /your quote (changed|total changed)/i.test(error.message)) {
       state.placingOrder = false;
       await refreshQuote();
@@ -1071,6 +1145,33 @@ function bindCustomerOrderActions(order) {
   });
 }
 
+function renderOrderQueueCard(order) {
+  const q = order.queue;
+  if (!q) return "";
+  if (["completed", "ready_for_collection", "cancelled", "failed"].includes(order.status) && !q.in_queue) return "";
+  const stateLabel = order.status === "printing" || (q.in_queue && q.ahead_count === 0 && q.printer_state === "printing" && q.printing_now > 0)
+    ? "Printing now"
+    : q.printer_state === "printing" || q.ahead_count > 0
+      ? "Printer busy — waiting in queue"
+      : q.printer_state === "busy_issue"
+        ? "Printer needs shop attention"
+        : "Printer ready";
+  const badgeClass = stateLabel === "Printing now" ? "queued" : q.printer_state === "busy_issue" ? "failed" : "awaiting_payment";
+  const ahead = q.ahead_tickets || [];
+  const chips = [
+    ...ahead.map((t, i) => `<li class="queue-chip ${i === 0 && q.printer_state === "printing" ? "is-printing" : ""}">${i === 0 && q.printer_state === "printing" ? "Printing: " : `#${i + 1}: `}${esc(t)}</li>`),
+    `<li class="queue-chip is-you">${q.in_queue ? `You (#${q.position}): ` : "Next after pay: "}${esc(order.ticket)}</li>`,
+  ].join("");
+  const detailLine = q.in_queue
+    ? `${q.ahead_count === 0 ? "You are #1 in line" : `Token position #${q.position} of ${q.total_in_line} (${q.ahead_count} ahead)`}${q.assigned_printer ? ` · ${esc(q.assigned_printer)}` : ""}`
+    : `${q.active_orders} order${q.active_orders === 1 ? "" : "s"} currently in print line · enters queue position #${q.active_orders + 1} after verification`;
+  return `<section class="queue-card" aria-label="Live print queue">
+    <div class="queue-card-head"><strong>Token ${esc(order.ticket)} · ${esc(detailLine)}</strong><span class="status-badge ${badgeClass}">${esc(stateLabel)}</span></div>
+    ${q.wait_reason ? `<p class="micro">${esc(q.wait_reason)}</p>` : ""}
+    <ol class="queue-line" aria-label="Active queue order">${chips}</ol>
+  </section>`;
+}
+
 function renderCustomerTicket(note = "") {
   const order = state.placedOrder;
   if (!order) return;
@@ -1078,7 +1179,7 @@ function renderCustomerTicket(note = "") {
   const message = STATUS_COPY[order.status] || "The shop is updating your order.";
   const summaryItems = (order.items || []).map((item) => `<div class="summary-line"><span>${esc(item.name)}, ${item.pages ?? "Pages to confirm"}${item.pages == null ? "" : ` pages × ${item.copies}`}<small class="finishing-summary">${esc(finishingLabel(item))}</small></span><strong>${item.needs_review ? "To confirm" : money(item.total_paise)}</strong></div>`).join("");
   const canPay = !state.paymentUnknown && !state.payPending && order.payment_method === "razorpay" && order.status === "awaiting_payment" && order.payment_status !== "paid";
-  const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("receipt")}</span><div><span class="eyebrow">ORDER TICKET</span><h1 class="ticket-heading">Your print ticket</h1></div></div><div class="ticket-code"><span class="micro">Show this ticket at the shop</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p>${esc(message)}</p>${renderNotice(note)}${upiPanel(order)}
+  const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("receipt")}</span><div><span class="eyebrow">ORDER TICKET</span><h1 class="ticket-heading">Your print ticket</h1></div></div><div class="ticket-code"><span class="micro">Your token number</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p>${esc(message)}</p>${renderNotice(note)}${renderOrderQueueCard(order)}${upiPanel(order)}
     <div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${{ counter: " at counter", upi: " by UPI" }[order.payment_method] || ""}</strong></div>
     ${summaryItems}${order.status === "payment_verification" ? `<div class="notice">No payment has been collected. The shop will confirm the page count and final price first.</div>` : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`}<p class="micro">Keep this ticket and show it at ${esc(state.shop.name)}.</p>
     <p class="micro private-link-note">${icon("lock")} Your tracking link is private. Only share it with someone who should see this order.</p>
@@ -1130,7 +1231,7 @@ async function renderTrackingPage(note = "") {
       ? `<button class="btn accent" data-track-pay>Pay online</button>` : "";
     const price = order.status === "payment_verification" ? `<div class="notice">The shop has not collected payment. The final total will appear here after page-count review.</div>`
       : `<div class="summary-total"><span>Order total</span><span>${money(order.total_paise)}</span></div>`;
-    const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("track")}</span><div><span class="eyebrow">ORDER TRACKING</span><h1 class="ticket-heading">Track your prints</h1></div></div><div class="ticket-code"><span class="micro">Your ticket number</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p role="status">${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${renderNotice(note)}${order.customer_notice ? renderNotice(order.customer_notice) : ""}${!shop ? renderNotice("The shop ordering page is currently unavailable. Your tracking ticket remains accessible.") : ""}${upiPanel(order)}
+    const content = `<section class="surface ticket-card"><div class="ticket-top"><span class="empty-icon">${icon("track")}</span><div><span class="eyebrow">ORDER TRACKING</span><h1 class="ticket-heading">Track your prints</h1></div></div><div class="ticket-code"><span class="micro">Your token number</span><p class="ticket-number">${esc(order.ticket)}</p>${statusBadge(order.status)}</div><p role="status">${esc(STATUS_COPY[order.status] || "The shop is updating your order.")}</p>${renderNotice(note)}${order.customer_notice ? renderNotice(order.customer_notice) : ""}${!shop ? renderNotice("The shop ordering page is currently unavailable. Your tracking ticket remains accessible.") : ""}${renderOrderQueueCard(order)}${upiPanel(order)}
       ${order.binding_copies ? `<div class="notice finishing-notice">Binding requested for ${esc(order.binding_copies)} cop${order.binding_copies === 1 ? "y" : "ies"}. The shop confirms finishing before marking the order complete.</div>` : ""}${trackingTimeline(order.status)}<div class="ticket-divider"></div><div class="summary-line"><span>Payment</span><strong>${esc(pretty(order.payment_status))}${{ counter: " at counter", upi: " by UPI" }[order.payment_method] || ""}</strong></div>${price}<div class="ticket-actions">${payButton}<button type="button" class="btn secondary" data-refresh-ticket>${icon("refresh")} Refresh status</button><a class="btn secondary" href="/?shop=${encodeURIComponent(slug)}">New order</a>${order.can_cancel ? '<button type="button" class="btn subtle" data-customer-cancel>Cancel order</button>' : ""}</div><p class="micro">Last shop update ${esc(dateTime(order.updated_at))} (IST). This page refreshes automatically.</p></section>`;
     renderCustomerShell(content, "ticket");
     bindCustomerOrderActions(order);
@@ -1213,7 +1314,8 @@ function startApplication() {
   } else if (location.pathname.startsWith("/track")) {
     const scheduleTrackPoll = () => {
       clearTimeout(state.trackPoll);
-      const delay = state.trackStatus === "awaiting_payment" ? 4000 : 15000;
+      const liveStages = ["awaiting_payment", "payment_verification", "confirmed", "queued", "preparing_documents", "ready_for_printing", "printing", "partially_completed"];
+      const delay = liveStages.includes(state.trackStatus) ? 4000 : 15000;
       state.trackPoll = setTimeout(async () => {
         if (!location.pathname.startsWith("/track")) return;
         if (!document.hidden && !state.trackBusy && !state.payPending && !state.paymentUnknown && !document.querySelector("[data-upi-paid] input")?.value && !document.activeElement?.closest("input,button,a,textarea,select") && !document.querySelector("[data-open-track]")) {

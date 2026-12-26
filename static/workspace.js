@@ -378,12 +378,17 @@ function renderCounterBrief(d, recent) {
     : "";
   const recentSection = recent === null ? `<div class="inline-fetch-error" role="status"><strong>Tickets couldn’t load</strong><span>Other overview totals are still available.</span><button class="btn secondary small" type="button" data-retry-overview>Try again</button></div>`
     : recent.length ? counterTicketRows(recent, true) : emptyState("No tickets yet", "Customer tickets will appear here as orders arrive.");
+  const geofenceStrip = (d.geofence && ownerCan("settings.manage"))
+    ? `<section class="geofence-strip" aria-label="Counter radius ordering control"><div><strong>${d.geofence.enabled ? `Counter-only lock ON · ${periodCount(d.geofence.radius_meters)}m radius` : d.geofence.configured ? "Away orders OPEN · any distance" : "Geofence not configured yet"}</strong><small>${d.geofence.enabled ? "Only customers physically near the shop counter can submit requests." : d.geofence.configured ? "Customers can submit orders from anywhere right now. Enable lock during counter rush." : "Set your shop GPS coordinates in Customer orders to lock ordering to your counter radius."}</small></div>${d.geofence.configured ? `<button type="button" class="btn ${d.geofence.enabled ? "secondary" : "accent"} small" data-toggle-geofence="${d.geofence.enabled ? "false" : "true"}">${d.geofence.enabled ? "Accept away orders (Unlock)" : `Limit to ${d.geofence.radius_meters}m counter`}</button>` : `<button type="button" class="btn secondary small" data-setup="general">Set shop GPS</button>`}</section>`
+    : "";
+  const queuePill = d.queue ? `<small class="floor-printer-summary">Queue line: ${periodCount(d.queue.active_orders)} active · ${d.queue.printer_state === "printing" ? `Printing ${esc(d.queue.currently_printing_ticket || "now")}` : esc(pretty(d.queue.printer_state))}</small>` : "";
   return `<div class="counter-board">${setupChecklist(d)}<section class="shift-brief" aria-labelledby="shift-title"><div class="brief-meta"><span>${icon("shop")} Counter brief</span><span>${esc(date)}</span></div><div class="brief-main"><div><h2 id="shift-title">${esc(focus.copy[0])}</h2><p>${esc(focus.copy[1])}</p></div>${a}</div></section>
+    ${geofenceStrip}
     <dl class="counter-metrics" aria-label="Key shop measures">${metrics.map(m => counterMetric(...m)).join("")}</dl>${d.plan_usage ? planUsageStrip(d.plan_usage) : ""}
     <div class="counter-columns"><section class="surface counter-panel" aria-labelledby="lane-title"><div class="counter-panel-head"><div><span class="counter-kicker">Work by stage</span><h2 id="lane-title">Action inbox</h2><p>Open a stage to see its tickets across all dates.</p></div></div><div class="lane-stack">${actionList}</div></section>
     <section class="surface counter-panel" aria-labelledby="recent-title"><div class="counter-panel-head"><div><span class="counter-kicker">Ticket register</span><h2 id="recent-title">Recent orders</h2><p>Newest submissions first.</p></div><button type="button" class="counter-link" data-order-lane="">All orders ${icon("arrow")}</button></div>${recentSection}</section></div>
     <section aria-labelledby="floor-title" class="surface counter-panel counter-floor"><div class="counter-panel-head"><div><span class="counter-kicker">On the floor</span><h2 id="floor-title">Print production</h2></div><button type="button" class="counter-link" data-counter-view="queue">Print queue ${icon("arrow")}</button></div><dl class="floor-facts">
-    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${printerRoutingNote}${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
+    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${printerRoutingNote}${queuePill}${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
     ${ownerCan("reports.view") ? `<details class="surface counter-panel finance-fold"><summary><span class="counter-kicker">Cashbook</span><strong>Collection breakdown</strong></summary><dl class="floor-facts"><div><dt>Net collected today</dt><dd>${periodMoney(d.today_net_collected_paise)}</dd><small>Verified receipts less processed refunds · IST</small></div><div><dt>Refunds today</dt><dd>${periodMoney(d.today_refunds_paise)}</dd><small>Processed refunds · IST</small></div><div><dt>Pending collection</dt><dd>${periodMoney(d.pending_amount_paise)}</dd><small>Open unpaid tickets · all dates</small></div></dl><button type="button" class="counter-link" data-counter-view="payments">Payments & reports ${icon("arrow")}</button></details>` : ""}
     <div class="counter-refresh"><span>Snapshot checked ${esc(new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }))} IST. Refresh for changes.</span><button type="button" class="counter-link" data-retry-overview>${icon("refresh")} Refresh overview</button></div>
     ${ownerCan("reports.view") && d.unknown_paid_time_paise ? ownerNotice("Older receipts totalling " + money(d.unknown_paid_time_paise) + " have no verified payment date and are excluded from today’s collections.") : ""}</div>`;
@@ -401,6 +406,15 @@ async function loadOverview() {
   if (recent.status === "rejected" && [401, 403].includes(recent.reason?.status)) throw recent.reason;
   ownerContent(renderCounterBrief(dashboard.value.dashboard, recent.status === "fulfilled" ? recent.value.orders : null));
   bindTicketButtons();
+  document.querySelectorAll("[data-toggle-geofence]").forEach(b => b.addEventListener("click", async () => {
+    const nextEnabled = b.dataset.toggleGeofence === "true";
+    b.disabled = true;
+    try {
+      await api("/api/admin/geofence", { method: "POST", body: { enabled: nextEnabled } });
+      toast(nextEnabled ? "Counter-only radius lock enabled." : "Away orders enabled — customers can order from anywhere.", "success");
+      await loadOverview();
+    } catch (error) { b.disabled = false; toast(error.message, "error"); }
+  }));
   document.querySelectorAll("[data-order-lane]").forEach(b => b.addEventListener("click", () => openOrderLane(b.dataset.orderLane)));
   document.querySelectorAll("[data-counter-view]").forEach(b => b.addEventListener("click", () => setOwnerView(b.dataset.counterView)));
   document.querySelectorAll("[data-setup]").forEach(b => b.addEventListener("click", () => {
@@ -1092,6 +1106,13 @@ function renderGeneralSettings() {
     <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(g.upi_id || "")}" placeholder="shopname@okaxis" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? "Customers pay this ID directly and Blue Quire takes no share. Print requests start only after UPI verification." : "Only the shop owner can change this."}</small></label>
     <label class="checkbox-line"><input name="require_upi_reference" type="checkbox" ${g.require_upi_reference ? "checked" : ""}> Require customers to enter a 6–40 char UPI transaction / UTR ID before requesting verification</label>
     <label class="field"><span>Automatic UPI verification webhook secret <span class="micro">(optional, owner only)</span></span><input name="upi_webhook_secret" type="password" maxlength="128" autocomplete="new-password" spellcheck="false" value="${esc(g.upi_webhook_secret || "")}" placeholder="${state.paymentsMeta?.upi_webhook_configured && !isShopOwner() ? "Configured by shop owner" : "Optional 16+ char HMAC-SHA256 secret"}" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? `Optional: connect your UPI/bank alert forwarder to <code>POST ${esc(webhookUrl)}</code> with header <code>X-UPI-Signature</code> to auto-verify UPI payments and dispatch print jobs immediately.` : "Only the shop owner can view or edit the UPI webhook secret."}</small></label>
+    <fieldset class="option-box"><legend>Counter location lock (Geofence)</legend>
+      <label class="checkbox-line"><input name="geofence_enabled" type="checkbox" ${g.geofence_enabled ? "checked" : ""}> Limit requests to customers inside the shop counter radius (turn off anytime to accept away orders when the shop is free)</label>
+      <div class="field-row three"><label class="field"><span>Allowed radius (meters)</span><input name="geofence_radius_meters" type="number" min="25" max="5000" step="5" value="${Number(g.geofence_radius_meters || 100)}" required></label>
+      <label class="field"><span>Shop latitude</span><input name="shop_latitude" type="number" min="-90" max="90" step="any" value="${g.shop_latitude ?? ""}" placeholder="e.g. 28.613900"></label>
+      <label class="field"><span>Shop longitude</span><input name="shop_longitude" type="number" min="-180" max="180" step="any" value="${g.shop_longitude ?? ""}" placeholder="e.g. 77.209000"></label></div>
+      <div class="detail-actions"><button type="button" class="btn secondary small" data-detect-shop-gps>${icon("pin")} Use current shop GPS</button><span class="micro">Set coordinates while at the counter, or paste decimal latitude/longitude from Google Maps.</span></div>
+    </fieldset>
     <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Word uploads are disabled unless explicitly enabled in a non-production environment\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", development only" : ""}</label>`).join("")}</div><p class="micro">Word uploads are disabled in production until an isolated document converter is available. Export Word files to PDF before submitting.</p></fieldset>
     <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
     <fieldset class="option-box"><legend>Finishing services</legend><p class="micro">Enable binding if your shop can bind each printed copy. Set its per-copy charge under Print prices. Staff must confirm binding is complete before closing those jobs.</p><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
@@ -1256,6 +1277,29 @@ function renderPrintingSettings() {
 function bindSettingsForm() {
   let printingEditSource = "preset";
   bindModeCards(document.querySelector('[data-save-setting="printing"]'), (source) => { printingEditSource = source; });
+  document.querySelector("[data-detect-shop-gps]")?.addEventListener("click", (event) => {
+    const btn = event.currentTarget;
+    if (!navigator.geolocation) { toast("Browser geolocation is unavailable on this device.", "error"); return; }
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "Reading GPS…";
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const form = btn.closest("form");
+        const latInput = form?.querySelector('[name="shop_latitude"]');
+        const lngInput = form?.querySelector('[name="shop_longitude"]');
+        if (latInput) latInput.value = String(Number(pos.coords.latitude.toFixed(6)));
+        if (lngInput) lngInput.value = String(Number(pos.coords.longitude.toFixed(6)));
+        btn.disabled = false; btn.textContent = prev;
+        toast(`Detected shop coordinates (±${Math.round(pos.coords.accuracy || 0)}m). Click Save order settings to apply.`, "success");
+      },
+      (err) => {
+        btn.disabled = false; btn.textContent = prev;
+        toast(err?.message || "Could not read GPS location. Check browser location permission or enter coordinates manually.", "error");
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+    );
+  });
   document.querySelectorAll("[data-detect-printers]").forEach((btn) => btn.addEventListener("click", () => void runDetectPrinters(btn, loadSettings)));
   document.querySelectorAll("[data-auto-configure]").forEach((btn) => btn.addEventListener("click", () => void runAutoConfigurePrinters(btn, loadSettings)));
   document.querySelectorAll("[data-save-setting]").forEach((form) => form.addEventListener("submit", async (event) => {
@@ -1270,10 +1314,16 @@ function bindSettingsForm() {
           service_available: data.has("service_available"), estimated_minutes: data.get("estimated_minutes") ? Number(data.get("estimated_minutes")) : null };
       } else if (key === "general") {
         const data = new FormData(form);
+        const rawLat = String(data.get("shop_latitude") ?? "").trim();
+        const rawLng = String(data.get("shop_longitude") ?? "").trim();
         value = { ...state.settings.general, max_file_bytes: Number(data.get("max_file_mb")) * 1024 * 1024,
           max_files: Number(data.get("max_files")), max_pages: Number(data.get("max_pages")), retention_days: Number(data.get("retention_days")),
           cash_allowed: data.has("cash_allowed"),
           require_upi_reference: data.has("require_upi_reference"),
+          geofence_enabled: data.has("geofence_enabled"),
+          geofence_radius_meters: Number(data.get("geofence_radius_meters") || 100),
+          shop_latitude: rawLat ? Number(rawLat) : null,
+          shop_longitude: rawLng ? Number(rawLng) : null,
           upi_id: (data.get("upi_id") ?? state.settings.general.upi_id ?? "").trim(),
           formats: [...new Set(data.getAll("format"))],
           enabled_paper_sizes: data.getAll("paper"), enabled_add_ons: data.getAll("addon") };

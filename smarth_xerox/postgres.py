@@ -23,6 +23,19 @@ from psycopg.pq import TransactionStatus
 _WRITE_LOCK = 7_310_001
 _WAIT = "10s"
 _MAX_IDLE = 8
+_WRITE_EPOCH = 0
+_WRITE_EPOCH_LOCK = threading.Lock()
+
+
+def _bump_write_epoch() -> None:
+    global _WRITE_EPOCH
+    with _WRITE_EPOCH_LOCK:
+        _WRITE_EPOCH += 1
+
+
+def write_epoch() -> int:
+    with _WRITE_EPOCH_LOCK:
+        return _WRITE_EPOCH
 
 
 class _BoolAsInteger(Dumper):
@@ -125,6 +138,9 @@ class Connection:
         return self._raw.info.transaction_status != TransactionStatus.IDLE
 
     def execute(self, sql, parameters=()):
+        verb = sql.lstrip()[:7].upper()
+        if verb.startswith(("INSERT", "UPDATE", "DELETE", "ALTER ", "CREATE", "DROP ")):
+            _bump_write_epoch()
         try:
             if sql == "BEGIN IMMEDIATE":
                 self._raw.execute(f"BEGIN; SET LOCAL lock_timeout = '{_WAIT}'; SELECT pg_advisory_xact_lock({_WRITE_LOCK})")
@@ -138,6 +154,7 @@ class Connection:
             raise _translated(error) from error
 
     def raw(self, sql):
+        _bump_write_epoch()
         try:
             self._raw.execute(sql)
         except psycopg.Error as error:
