@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 _WORDS = frozenset("""api public auth admin super-admin agent payments webhooks health live maintenance static shops drafts documents
     parts quote orders payment cancel upi-paid settings preview replace default-shop razorpay verify login logout me signup reset password
     two-step dashboard billing staff audit notifications read read-all agents jobs queue reports refunds print-jobs heartbeat pair document
-    status qr platform pricing legal track analytics activity plans""".split())
+    printers printer auto-configure status qr platform pricing legal track analytics activity plans""".split())
 
 
 def route_name(path: str) -> str:

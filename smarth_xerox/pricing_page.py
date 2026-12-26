@@ -1,11 +1,13 @@
 """Public pricing page, always rendered from the plans the platform admin set."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from html import escape
 
 from .billing import indian, plans, rules
+from .cache import CACHE
 from .db import connect
 from .legal import _EMAIL
 
@@ -27,12 +29,18 @@ def _card(plan: dict, trial_plan: str, contact: str) -> str:
 
 
 def render_pricing_html(template: bytes) -> bytes:
+    email = os.getenv("SMX_SUPPORT_EMAIL", "").strip()
+    ver = CACHE.version("platform")
+    digest_key = hashlib.sha256(template + b"|" + email.encode("utf-8")).hexdigest()[:16]
+    cache_key = f"pricing_page:v{ver}:{digest_key}"
+    cached = CACHE.get_bytes(cache_key)
+    if cached is not None:
+        return cached
     conn = connect()
     try:
         catalog, policy = plans(conn), rules(conn)
     finally:
         conn.close()
-    email = os.getenv("SMX_SUPPORT_EMAIL", "").strip()
     support = f"mailto:{escape(email, quote=True)}?subject=Blue%20Quire%20for%20my%20shop" if _EMAIL.fullmatch(email) else "/legal#support"
     contact = "/signup" if policy["signups_open"] else support
     values = {
@@ -47,4 +55,6 @@ def render_pricing_html(template: bytes) -> bytes:
         "EXTRA_PRICE": _rupees(policy["extra_price_paise"]),
         "PAUSE": str(policy["pause_percent"]),
     }
-    return re.sub(r"\{\{(\w+)\}\}", lambda match: values[match.group(1)], template.decode("utf-8")).encode("utf-8")
+    rendered = re.sub(r"\{\{(\w+)\}\}", lambda match: values[match.group(1)], template.decode("utf-8")).encode("utf-8")
+    CACHE.set_bytes(cache_key, rendered, ttl_seconds=120)
+    return rendered

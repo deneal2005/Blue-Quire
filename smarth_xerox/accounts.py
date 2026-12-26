@@ -21,7 +21,11 @@ DEFAULT_SETTINGS = {
     "general": {
         "max_file_bytes": 30 * 1024 * 1024, "max_files": 10, "max_pages": 1000,
         "retention_days": 7, "currency": "INR", "timezone": "Asia/Kolkata",
-        "cash_allowed": True, "upi_id": "", "formats": ["pdf", "jpg", "jpeg", "png"],
+        "cash_allowed": True, "upi_id": "", "require_upi_reference": False,
+        "upi_webhook_secret": "",
+        "geofence_enabled": False, "geofence_radius_meters": 100,
+        "shop_latitude": None, "shop_longitude": None,
+        "formats": ["pdf", "jpg", "jpeg", "png"],
         "enabled_paper_sizes": ["A4"], "enabled_add_ons": [],
     },
     "printing": {
@@ -29,6 +33,11 @@ DEFAULT_SETTINGS = {
         "approve_color": True, "approve_large_jobs": True, "large_job_pages": 100,
         "max_pages_per_job": 200, "max_copies": 20, "retry_limit": 2,
         "default_printer": "", "color_printer": "",
+        "auto_select_by_driver": True,
+        "auto_retry_on_error": True,
+        "fallback_to_color_on_bw_outage": False,
+        "auto_complete_unattended": False,
+        "printers": [],
     },
 }
 
@@ -102,6 +111,7 @@ def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, pass
                 verifier: str | None = None, action: str = "shop.created") -> tuple[str, str]:
     """Create a shop and its owner. A caller that already hashed the password passes the verifier."""
     from .billing import start_trial
+    from .cache import invalidate_platform, invalidate_shop
     name, clean_slug, clean_email, owner_name, address, phone = _shop_identity(
         name, slug, email, owner_name, address, phone)
     shop_id, user_id, timestamp = str(uuid.uuid4()), str(uuid.uuid4()), now_iso()
@@ -118,6 +128,8 @@ def create_shop(conn: sqlite3.Connection, name: str, slug: str, email: str, pass
                      (shop_id, key, json.dumps(initial, separators=(",", ":")), user_id, timestamp))
     start_trial(conn, shop_id)
     log_action(conn, shop_id, None if action == "shop.created" else user_id, action, "shop", shop_id)
+    invalidate_shop(shop_id, clean_slug)
+    invalidate_platform()
     return shop_id, user_id
 
 
@@ -163,16 +175,30 @@ def membership(conn: sqlite3.Connection, user_id: str, shop_id: str) -> dict | N
 
 
 def shop_settings(conn: sqlite3.Connection, shop_id: str) -> dict:
+    from .cache import CACHE
+    from .db import db_cache_stamp
+    ver = CACHE.version(f"shop:{shop_id}")
+    cache_key = f"shop_settings:{shop_id}:v{ver}:{db_cache_stamp(conn)}"
+    cached = CACHE.get_json(cache_key)
+    if cached is not None:
+        return cached
     result = json.loads(json.dumps(DEFAULT_SETTINGS))
     rows = conn.execute("SELECT setting_key, value_json FROM shop_settings WHERE shop_id = ?", (shop_id,))
     for row in rows:
-        if row["setting_key"] in result:
-            result[row["setting_key"]] = json.loads(row["value_json"])
+        key = row["setting_key"]
+        if key in result:
+            loaded = json.loads(row["value_json"])
+            if isinstance(result[key], dict) and isinstance(loaded, dict):
+                result[key] = {**result[key], **loaded}
+            else:
+                result[key] = loaded
+    CACHE.set_json(cache_key, result, ttl_seconds=60)
     return result
 
 
 def save_setting(conn: sqlite3.Connection, shop_id: str, key: str, value: dict,
                  actor_id: str, allowed_keys: tuple[str, ...]) -> None:
+    from .cache import invalidate_shop
     if key not in allowed_keys:
         raise ValueError("This setting cannot be changed here.")
     if not isinstance(value, dict):
@@ -189,3 +215,4 @@ def save_setting(conn: sqlite3.Connection, shop_id: str, key: str, value: dict,
         (shop_id, key, json.dumps(value, separators=(",", ":")), actor_id, now_iso()),
     )
     log_action(conn, shop_id, actor_id, f"settings.{key}.updated", "shop_setting", key)
+    invalidate_shop(shop_id)

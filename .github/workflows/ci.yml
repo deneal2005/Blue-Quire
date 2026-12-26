@@ -37,6 +37,7 @@ jobs:
           cp .env.example .env
           chmod 600 .env
           docker compose config -q
+          docker compose -f compose.prod.yaml config -q
           docker build --pull --target test --tag copera:ci-test .
       - name: Run isolated tests (no external payment or printer connectivity)
         run: |
@@ -100,9 +101,10 @@ jobs:
                   conn.execute("INSERT INTO documents(id,shop_id,draft_id,original_name,storage_name,mime_type,size_bytes,page_count,settings_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                                ("document-ci",shop,"draft-ci","dummy.pdf",filename,"application/pdf",len(data),1,"{}",stamp))
               env = os.environ | {"SMX_ENV":"development", "SMX_DATABASE":str(database), "SMX_STORAGE":str(storage),
+                                  "SMX_BACKUP_KEY":"synthetic-ci-backup-passphrase-1234",
                                   "RAZORPAY_KEY_ID":"", "RAZORPAY_KEY_SECRET":"", "RAZORPAY_WEBHOOK_SECRET":""}
-              def run(*args, success=True):
-                  result = subprocess.run([sys.executable,"manage.py", *map(str,args)], env=env,
+              def run(*args, success=True, extra_env=None):
+                  result = subprocess.run([sys.executable,"manage.py", *map(str,args)], env=(env | (extra_env or {})),
                                           text=True, capture_output=True, timeout=30)
                   assert (result.returncode == 0) == success, (args, result.stdout, result.stderr)
               db_only = root/"db-only.sqlite3"
@@ -118,6 +120,13 @@ jobs:
               assert (restored/"private-documents"/shop/filename).read_bytes() == data
               with sqlite3.connect(restored/"xerox.sqlite3") as conn:
                   assert conn.execute("SELECT COUNT(*) FROM documents").fetchone() == (1,)
+              enc_bundle = root/"bundle-enc"
+              run("backup-bundle","--output",enc_bundle,"--service-stopped","--encrypt")
+              run("verify-backup","--input",enc_bundle)
+              run("verify-backup","--input",enc_bundle, success=False, extra_env={"SMX_BACKUP_KEY":"wrong-key-should-fail-000"})
+              enc_restored = root/"restored-enc"
+              run("restore-bundle","--input",enc_bundle,"--output",enc_restored)
+              assert (enc_restored/"private-documents"/shop/filename).read_bytes() == data
               run("restore-bundle","--input",bundle,"--output",restored, success=False)
               (bundle/"documents"/shop/filename).write_bytes(b"damaged fixture")
               run("verify-backup","--input",bundle,success=False)
@@ -130,7 +139,7 @@ jobs:
               (path.parent/"symlink").symlink_to(path)
               run("backup-bundle","--output",root/"unsafe","--service-stopped",success=False)
               assert not (root/"unsafe").exists()
-              print("Complete backup, verification, corruption rejection and isolated restore passed.")
+              print("Complete plaintext & encrypted backup, verification, corruption rejection and isolated restore passed.")
           PY
       - name: Build final runtime image, verify least privilege and smoke-test HTTP entry points
         run: |
@@ -146,14 +155,14 @@ jobs:
           trap 'docker logs copera-ci-smoke || true; docker rm -f copera-ci-smoke || true' EXIT
           healthy=false
           for attempt in $(seq 1 20); do
-            if docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; import json; r=urlopen("http://127.0.0.1:8080/api/health", timeout=3); assert r.status==200 and json.load(r)["status"]=="ok"'; then
+            if docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; import json; r=urlopen("http://127.0.0.1:8080/api/health/ready", timeout=3); assert r.status==200 and json.load(r).get("ready") is True'; then
               healthy=true
               break
             fi
             sleep 1
           done
           test "$healthy" = true
-          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/signup", "/reset", "/api/live", "/static/account.js", "/static/workspace.js", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
+          docker exec copera-ci-smoke python -c 'from urllib.request import urlopen; paths=("/", "/admin", "/legal", "/signup", "/reset", "/api/live", "/api/health/live", "/api/health/ready", "/static/account.js", "/static/workspace.js", "/static/app.js", "/static/styles.css"); assert all(urlopen("http://127.0.0.1:8080"+p, timeout=3).status==200 for p in paths)'
           docker stop --time 45 copera-ci-smoke
       - name: Exercise the actual browser customer and admin flow
         run: |

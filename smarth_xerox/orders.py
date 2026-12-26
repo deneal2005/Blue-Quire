@@ -313,7 +313,11 @@ def tracking_order(conn, shop_id: str, ticket: str, tracking_token: str) -> dict
         "(SELECT n.message FROM notifications n WHERE n.shop_id = orders.shop_id AND n.order_id = orders.id "
         "AND n.audience = 'customer' ORDER BY n.created_at DESC LIMIT 1) AS customer_notice, "
         "(SELECT p.claimed_at FROM payments p WHERE p.shop_id = orders.shop_id AND p.order_id = orders.id "
-        "AND p.claimed_at IS NOT NULL LIMIT 1) AS payment_claimed_at "
+        "AND p.claimed_at IS NOT NULL LIMIT 1) AS payment_claimed_at, "
+        "(SELECT p.customer_reference FROM payments p WHERE p.shop_id = orders.shop_id AND p.order_id = orders.id "
+        "ORDER BY p.created_at DESC LIMIT 1) AS payment_reference, "
+        "(SELECT p.verification_note FROM payments p WHERE p.shop_id = orders.shop_id AND p.order_id = orders.id "
+        "AND p.status = 'pending' ORDER BY p.created_at DESC LIMIT 1) AS payment_verification_note "
         "FROM orders WHERE shop_id = ? AND ticket = ? AND tracking_token_hash = ?",
         (shop_id, ticket, hashlib.sha256(tracking_token.encode()).hexdigest()),
     ).fetchone()

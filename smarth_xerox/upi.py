@@ -25,18 +25,22 @@ def clean_upi_id(value) -> str:
     return text
 
 
-def payment_request(upi_id: str, payee: str, amount_paise: int, note: str) -> dict:
+def payment_request(upi_id: str, payee: str, amount_paise: int, note: str, txn_ref: str = "") -> dict:
     """A link that opens any UPI app with the amount filled in, and the same link as a QR."""
+    clean_ref = re.sub(r"[^A-Za-z0-9._-]", "", txn_ref.strip())[:35]
+    ref_part = f"&tr={quote(clean_ref, safe='')}" if clean_ref else ""
     tail = f"&am={amount_paise // 100}.{amount_paise % 100:02}&cu=INR&tn={quote(note, safe='')}"
     head = f"upi://pay?pa={quote(upi_id, safe='@')}&pn="
-    # The name is only a label, so shorten it rather than fail to draw the QR.
+    # Include tr when the shortened merchant label still keeps the URI within QR capacity.
+    use_ref = len(head + "Shop" + ref_part + tail) <= _QR_BYTES
+    full_tail = (ref_part + tail) if use_ref else tail
     name = payee.strip()
-    while len(name) > 1 and len(head + quote(name, safe="") + tail) > _QR_BYTES:
+    while len(name) > 1 and len(head + quote(name, safe="") + full_tail) > _QR_BYTES:
         name = name[:-1]
-    uri = head + quote(name.strip() or "Shop", safe="") + tail
+    uri = head + quote(name.strip() or "Shop", safe="") + full_tail
     try:
         image = qrcode.svg(uri, foreground="#000000", label="UPI payment QR code")
         qr = "data:image/svg+xml;base64," + base64.b64encode(image.encode()).decode()
     except ValueError:
         qr = ""
-    return {"upi_id": upi_id, "uri": uri, "qr": qr, "amount_paise": amount_paise}
+    return {"upi_id": upi_id, "uri": uri, "qr": qr, "amount_paise": amount_paise, "txn_ref": clean_ref}

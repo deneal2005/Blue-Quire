@@ -6,14 +6,14 @@
 const OWNER_NAV = [
   ["overview", "Overview"], ["orders", "Orders"], ["queue", "Print queue"],
   ["payments", "Payments & reports"], ["settings", "Shop settings"],
-  ["agent", "Print Agent"], ["staff", "Staff access"], ["billing", "Plan & usage"],
+  ["agent", "Printers & Agents"], ["staff", "Staff access"], ["billing", "Plan & usage"],
 ];
 const ORDER_STATUSES = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing",
   "printing", "partially_completed", "ready_for_collection", "completed", "cancelled", "failed"];
 const STAFF_PERMISSIONS = ["orders.view", "orders.download", "orders.manage", "printing.approve",
   "payments.manage", "reports.view", "prices.manage", "settings.manage", "staff.manage"];
 const VIEW_PERMISSIONS = { overview: ["orders.view"], orders: ["orders.view"], queue: ["orders.view"],
-  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve"], staff: ["staff.manage"], billing: ["settings.manage"] };
+  payments: ["reports.view"], settings: ["settings.manage", "prices.manage"], agent: ["printing.approve", "settings.manage"], staff: ["staff.manage"], billing: ["settings.manage"] };
 function ownerCan(permission) {
   return !!(state.owner?.user?.global_role === "super_admin" || (state.owner?.shop?.role === "owner") ||
     state.owner?.shop?.permissions?.[permission] === true);
@@ -152,7 +152,7 @@ const OWNER_VIEW_COPY = {
     queue: ["Print queue", "Review jobs waiting for a printer or staff action."],
     payments: ["Payments & reports", "Review receipts, pending amounts, and refunds."],
     settings: ["Shop settings", "Manage your public profile, prices, and print rules."],
-    agent: ["Local Print Agent", "Connect this shop computer to the secure print queue."],
+    agent: ["Printers & Automation", "Auto-detect connected B&W and color drivers, set routing rules, and manage Print Agents."],
     billing: ["Plan & usage", "Your Blue Quire plan and how much of it you have used."],
     staff: ["Staff & activity", "Manage team access and review recent changes in this shop."],
     platform: ["Platform", "Manage registered shops and platform activity."],
@@ -171,7 +171,7 @@ function renderOwnerShell() {
   const shopSelect = showShopSelect ? `<label class="sidebar-shop-select"><span>WORKSPACE</span><select data-shop-select aria-label="Choose shop workspace">${shopOptions}</select></label>` :
     `<div class="sidebar-shop"><span>WORKSPACE</span><strong>${esc(owner.shop?.name || "Platform administration")}</strong><small>${esc(owner.shop ? `/${owner.shop.slug}` : "All registered shops")}</small></div>`;
   const navButtons = groupedWorkspaceNav(nav, ([id, label]) => `<button type="button" data-owner-view="${id}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}${esc(label)}</button>`);
-  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printer", staff: "Staff", billing: "Plan", platform: "Platform" };
+  const mobileLabels = { overview: "Overview", orders: "Orders", queue: "Queue", payments: "Payments", settings: "Settings", agent: "Printers", staff: "Staff", billing: "Plan", platform: "Platform" };
   const primaryMobile = nav.filter(([id]) => ["overview", "orders", "queue"].includes(id));
   const shortcuts = primaryMobile.length ? primaryMobile : nav.slice(0, 3);
   const mobileNav = shortcuts.map(([id, label]) => `<button type="button" data-owner-view="${id}" aria-label="${esc(label)}" ${state.ownerView === id ? 'aria-current="page"' : ""} class="${state.ownerView === id ? "active" : ""}">${icon(id)}<span>${mobileLabels[id] || esc(label)}</span></button>`).join("");
@@ -327,11 +327,14 @@ function counterTicketRows(orders, summary = false) {
   return `<ol class="counter-ticket-list ${summary ? "compact" : ""}" aria-label="${summary ? "Newest tickets" : "Matching tickets"}">${orders.map(o => {
     const amount = o.status === "payment_verification" ? "Price in review" : periodMoney(o.total_paise);
     const count = Number.isSafeInteger(o.document_count) ? periodCount(o.document_count) + (o.document_count === 1 ? " file" : " files") : "";
+    const payNote = o.payment_claimed
+      ? (o.payment_reference ? `Verify UPI · ${o.payment_reference}` : "Check UPI payment")
+      : (o.payment_method === "counter" && o.status === "awaiting_payment" ? "Cash pending" : pretty(o.payment_status));
     return `<li><button type="button" data-ticket-open="${esc(o.id)}" class="counter-ticket" aria-label="Open order ${esc(o.ticket)}">
       <span class="ticket-ident"><strong>${esc(o.ticket)}</strong><small>${esc(o.customer_name || "Walk-in customer")}${!summary && o.customer_phone ? " · " + esc(o.customer_phone) : ""}</small></span>
       <span class="ticket-timing"><small>${esc(dateTime(o.created_at))} IST</small>${count ? `<small>${esc(count)}</small>` : ""}</span>
       <span class="ticket-state"><span class="status-badge ${esc(o.status)}">${esc(orderStateLabel(o.status))}</span></span>
-      <span class="ticket-value"><strong>${esc(amount)}</strong><small>${o.payment_claimed ? "Check UPI payment" : esc(pretty(o.payment_status))}</small></span><span class="ticket-chevron" aria-hidden="true">›</span>
+      <span class="ticket-value"><strong>${esc(amount)}</strong><small>${esc(payNote)}</small></span><span class="ticket-chevron" aria-hidden="true">›</span>
     </button></li>`;
   }).join("")}</ol>`;
 }
@@ -344,11 +347,12 @@ function openOrderLane(status) {
 }
 function setupChecklist(d) {
   const s = d.setup;
-  if (!s || (s.profile && s.prices && s.payments && s.approved && d.total_orders)) return "";
+  if (!s || (s.profile && s.prices && s.payments && s.printers && s.approved && d.total_orders)) return "";
   const steps = [
     [s.profile, "Add your address and phone", "Customers see these on your order page.", "profile", "Add details"],
     [s.prices, "Set your prices", "Every quote is worked out from these.", "pricing", "Set prices"],
     [s.upi, "Add your UPI ID", "Get paid before customers arrive. Skip this if you only take cash.", "general", "Add UPI"],
+    [s.printers, "Set up your printers", "Auto-detect connected B&W and color drivers or add printers manually.", "printers", "Configure printers"],
     [s.approved, "Wait for our call", "We check every new shop before customers can send files.", "", ""],
     [d.total_orders > 0, "Put your QR on the counter", s.approved ? "Print the poster and place your first test order." : "Print the poster now. It works as soon as you are approved.", "poster", "Print poster"],
   ];
@@ -369,14 +373,22 @@ function renderCounterBrief(d, recent) {
       ["Print complete", periodCount(d.completed_orders), "Completed tickets · all dates", "check"],
   ];
   const printerDetail = Number.isSafeInteger(d.print_agents_online) ? (d.print_agents_online === 0 ? "No recent agent heartbeat" : periodCount(d.print_agents_online) + " reporting online") : "Connection count unavailable";
+  const printerRoutingNote = ownerCan("printing.approve")
+    ? (d.printer_summary ? `<small class="floor-printer-summary">${esc(d.printer_summary)}${d.automatic_enabled ? " · Auto-route on" : ""}</small>` : (d.printers_configured === 0 ? `<small class="floor-printer-summary">No B&amp;W or color printers configured yet.</small>` : ""))
+    : "";
   const recentSection = recent === null ? `<div class="inline-fetch-error" role="status"><strong>Tickets couldn’t load</strong><span>Other overview totals are still available.</span><button class="btn secondary small" type="button" data-retry-overview>Try again</button></div>`
     : recent.length ? counterTicketRows(recent, true) : emptyState("No tickets yet", "Customer tickets will appear here as orders arrive.");
+  const geofenceStrip = (d.geofence && ownerCan("settings.manage"))
+    ? `<section class="geofence-strip" aria-label="Counter radius ordering control"><div><strong>${d.geofence.enabled ? `Counter-only lock ON · ${periodCount(d.geofence.radius_meters)}m radius` : d.geofence.configured ? "Away orders OPEN · any distance" : "Geofence not configured yet"}</strong><small>${d.geofence.enabled ? "Only customers physically near the shop counter can submit requests." : d.geofence.configured ? "Customers can submit orders from anywhere right now. Enable lock during counter rush." : "Set your shop GPS coordinates in Customer orders to lock ordering to your counter radius."}</small></div>${d.geofence.configured ? `<button type="button" class="btn ${d.geofence.enabled ? "secondary" : "accent"} small" data-toggle-geofence="${d.geofence.enabled ? "false" : "true"}">${d.geofence.enabled ? "Accept away orders (Unlock)" : `Limit to ${d.geofence.radius_meters}m counter`}</button>` : `<button type="button" class="btn secondary small" data-setup="general">Set shop GPS</button>`}</section>`
+    : "";
+  const queuePill = d.queue ? `<small class="floor-printer-summary">Queue line: ${periodCount(d.queue.active_orders)} active · ${d.queue.printer_state === "printing" ? `Printing ${esc(d.queue.currently_printing_ticket || "now")}` : esc(pretty(d.queue.printer_state))}</small>` : "";
   return `<div class="counter-board">${setupChecklist(d)}<section class="shift-brief" aria-labelledby="shift-title"><div class="brief-meta"><span>${icon("shop")} Counter brief</span><span>${esc(date)}</span></div><div class="brief-main"><div><h2 id="shift-title">${esc(focus.copy[0])}</h2><p>${esc(focus.copy[1])}</p></div>${a}</div></section>
+    ${geofenceStrip}
     <dl class="counter-metrics" aria-label="Key shop measures">${metrics.map(m => counterMetric(...m)).join("")}</dl>${d.plan_usage ? planUsageStrip(d.plan_usage) : ""}
     <div class="counter-columns"><section class="surface counter-panel" aria-labelledby="lane-title"><div class="counter-panel-head"><div><span class="counter-kicker">Work by stage</span><h2 id="lane-title">Action inbox</h2><p>Open a stage to see its tickets across all dates.</p></div></div><div class="lane-stack">${actionList}</div></section>
     <section class="surface counter-panel" aria-labelledby="recent-title"><div class="counter-panel-head"><div><span class="counter-kicker">Ticket register</span><h2 id="recent-title">Recent orders</h2><p>Newest submissions first.</p></div><button type="button" class="counter-link" data-order-lane="">All orders ${icon("arrow")}</button></div>${recentSection}</section></div>
     <section aria-labelledby="floor-title" class="surface counter-panel counter-floor"><div class="counter-panel-head"><div><span class="counter-kicker">On the floor</span><h2 id="floor-title">Print production</h2></div><button type="button" class="counter-link" data-counter-view="queue">Print queue ${icon("arrow")}</button></div><dl class="floor-facts">
-    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
+    <div><dt>Printed sides</dt><dd>${periodCount(d.printed?.printed_sides)}</dd><small>Confirmed jobs · all dates</small></div><div><dt>Physical sheets</dt><dd>${periodCount(d.printed?.physical_sheets)}</dd><small>Includes copies and duplex · all dates</small></div><div><dt>Printer connections</dt><dd class="printer-pulse">${esc(printerDetail)}</dd>${printerRoutingNote}${queuePill}${ownerCan("printing.approve") ? '<button class="counter-link" type="button" data-counter-view="agent">View Print Agents</button>' : '<small>Manual printing does not require an agent.</small>'}</div></dl></section>
     ${ownerCan("reports.view") ? `<details class="surface counter-panel finance-fold"><summary><span class="counter-kicker">Cashbook</span><strong>Collection breakdown</strong></summary><dl class="floor-facts"><div><dt>Net collected today</dt><dd>${periodMoney(d.today_net_collected_paise)}</dd><small>Verified receipts less processed refunds · IST</small></div><div><dt>Refunds today</dt><dd>${periodMoney(d.today_refunds_paise)}</dd><small>Processed refunds · IST</small></div><div><dt>Pending collection</dt><dd>${periodMoney(d.pending_amount_paise)}</dd><small>Open unpaid tickets · all dates</small></div></dl><button type="button" class="counter-link" data-counter-view="payments">Payments & reports ${icon("arrow")}</button></details>` : ""}
     <div class="counter-refresh"><span>Snapshot checked ${esc(new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }))} IST. Refresh for changes.</span><button type="button" class="counter-link" data-retry-overview>${icon("refresh")} Refresh overview</button></div>
     ${ownerCan("reports.view") && d.unknown_paid_time_paise ? ownerNotice("Older receipts totalling " + money(d.unknown_paid_time_paise) + " have no verified payment date and are excluded from today’s collections.") : ""}</div>`;
@@ -394,10 +406,20 @@ async function loadOverview() {
   if (recent.status === "rejected" && [401, 403].includes(recent.reason?.status)) throw recent.reason;
   ownerContent(renderCounterBrief(dashboard.value.dashboard, recent.status === "fulfilled" ? recent.value.orders : null));
   bindTicketButtons();
+  document.querySelectorAll("[data-toggle-geofence]").forEach(b => b.addEventListener("click", async () => {
+    const nextEnabled = b.dataset.toggleGeofence === "true";
+    b.disabled = true;
+    try {
+      await api("/api/admin/geofence", { method: "POST", body: { enabled: nextEnabled } });
+      toast(nextEnabled ? "Counter-only radius lock enabled." : "Away orders enabled — customers can order from anywhere.", "success");
+      await loadOverview();
+    } catch (error) { b.disabled = false; toast(error.message, "error"); }
+  }));
   document.querySelectorAll("[data-order-lane]").forEach(b => b.addEventListener("click", () => openOrderLane(b.dataset.orderLane)));
   document.querySelectorAll("[data-counter-view]").forEach(b => b.addEventListener("click", () => setOwnerView(b.dataset.counterView)));
   document.querySelectorAll("[data-setup]").forEach(b => b.addEventListener("click", () => {
     if (b.dataset.setup === "poster") return void window.AccountPages.showPoster();
+    if (b.dataset.setup === "printers") return void setOwnerView("agent");
     state.settingsTab = b.dataset.setup; setOwnerView("settings");
   }));
   document.querySelectorAll("[data-retry-overview]").forEach(b => b.addEventListener("click", () => { b.disabled = true; b.textContent = "Refreshing…"; void loadOwnerView(); }));
@@ -521,6 +543,7 @@ async function loadOrders() {
 function openOrder(orderId) {
   clearTimeout(state.orderSearchTimer);
   if (state.ownerView !== "orders") { state.ownerView = "orders"; updateOwnerViewChrome(); }
+  state.orderPrinterOverrides = {};
   state.selectedOrder = orderId;
   void loadOwnerView();
 }
@@ -549,10 +572,22 @@ async function loadOrderDetail(orderId) {
   const result = await api(`/api/admin/orders/${encodeURIComponent(orderId)}`);
   if (!viewCurrent(ctx) || state.selectedOrder !== orderId) return;
   const order = result.order;
+  const printerChoices = order.available_printers || order.configured_printers || [];
+  const roleTag = (role) => role === "bw" ? "B&W" : role === "color" ? "Color" : "Color + B&W";
+  const printable = order.payment_status === "paid" && order.status !== "cancelled" && order.documents.length > 0 && !order.documents.some(d => d.file_available === false) && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
+  const overridesMap = (state.orderPrinterOverrides ||= {});
   const docs = order.documents.map((doc) => {
     const settings = doc.settings || {};
     const opts = `${esc(pretty(settings.color))}, ${esc(pretty(settings.sides))}, ${esc(settings.paper_size)}, ${esc(settings.copies)} ${settings.copies === 1 ? "copy" : "copies"}, ${esc(settings.page_selection || "all pages")}, ${perSheetLabel(settings)}`;
-    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small></div>
+    const hasCompleted = order.print_jobs.some(j => j.document_id === doc.id && j.status === "completed");
+    const picked = overridesMap[doc.id] || "";
+    const routeText = doc.recommended_printer
+      ? `Auto printer: ${doc.recommended_printer}${doc.routing_reason ? ` (${doc.routing_reason})` : ""}`
+      : (doc.routing_reason || "");
+    const picker = printable && order.automatic_printing_enabled === true && !hasCompleted && printerChoices.length
+      ? `<label class="inline-printer-pick"><span>Printer</span><select data-doc-printer="${esc(doc.id)}" aria-label="Select printer for ${esc(doc.original_name)}"><option value="">Auto (${esc(doc.recommended_printer || "Match at print")})</option>${printerChoices.map(p => `<option value="${esc(p.name)}" ${picked === p.name ? "selected" : ""}>${esc(p.display_name || p.name)} (${roleTag(p.role)})</option>`).join("")}</select></label>`
+      : "";
+    return `<div class="doc-row"><span class="file-type">${esc(doc.mime_type.split("/").pop().toUpperCase())}</span><div class="doc-row-main"><strong title="${esc(doc.original_name)}">${esc(doc.original_name)}</strong><small>${doc.page_count ?? "?"} pages, ${sizeLabel(doc.size_bytes)}, ${opts}</small><small class="${bindingRequired(settings) ? "binding-required" : "finishing-summary"}">${esc(finishingLabel(settings))}</small>${routeText ? `<small class="printer-route-note ${doc.routing_warning ? "warning" : ""}">${esc(routeText)}</small>` : ""}${picker}</div>
       ${doc.file_available === false ? '<small class="micro">File expired under shop retention.</small>' : `<button class="btn secondary small" data-doc-preview="${esc(doc.id)}">Preview</button><button class="btn secondary small" data-doc-download="${esc(doc.id)}">${settings.pages_per_sheet ? "Print PDF" : "Download"}</button><button class="btn subtle small" data-doc-original="${esc(doc.id)}">Original</button>`}</div>`;
   }).join("");
   const payable = Object.values(order.available_payment_methods || {}).some(Boolean);
@@ -562,23 +597,35 @@ async function loadOrderDetail(orderId) {
     <button class="btn" type="submit" ${payable ? "" : "disabled"}>Confirm count and final price</button></form>
     ${payable ? "" : ownerNotice("Turn on counter or UPI payment in Customer orders settings before confirming a price.", "error")}</section>` : "";
   const needsBinding = job => bindingRequired(order.documents.find(doc => doc.id === job.document_id)?.settings);
-  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small>${needsBinding(job) ? '<small class="binding-required">Binding required before completion</small>' : ""}</div>${statusBadge(job.status)}
+  const jobs = order.print_jobs.length ? order.print_jobs.map((job) => {
+    const jobPrinter = job.target_printer || job.predicted_printer || "";
+    const jobPrinterControl = job.method === "automatic" && ["queued", "paused"].includes(job.status) && ownerCan("printing.approve") && printerChoices.length
+      ? `<select class="job-printer-select" data-job-printer-change="${esc(job.id)}" aria-label="Change printer for ${esc(job.original_name)}"><option value="" ${!job.target_printer ? "selected" : ""}>Auto (${esc(job.predicted_printer || "Match on claim")})</option>${printerChoices.map(p => `<option value="${esc(p.name)}" ${job.target_printer === p.name ? "selected" : ""}>${esc(p.display_name || p.name)} (${roleTag(p.role)})</option>`).join("")}</select>`
+      : "";
+    return `<div class="job-row"><span class="file-type">${job.method === "manual" ? "MAN" : "AUTO"}</span><div class="job-row-main"><strong>${esc(job.original_name)}</strong><small>${esc(job.method)}${jobPrinter ? ` · Printer: ${esc(jobPrinter)}` : ""}, ${esc(job.error_message || job.status)}, attempt ${job.attempts + 1}</small>${job.routing_reason ? `<small class="micro">${esc(job.routing_reason)}</small>` : ""}${needsBinding(job) ? '<small class="binding-required">Binding required before completion</small>' : ""}</div>${jobPrinterControl}${statusBadge(job.status)}
     ${job.status === "queued" && job.method === "manual" ? `<button class="btn secondary small" data-manual-start="${job.id}">Mark printing</button>` : ""}
     ${["printing", "queued"].includes(job.status) && job.method === "manual" ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Mark printed"}</button>` : ""}
     ${job.status === "failed" ? `<button class="btn secondary small" data-retry-method="${job.method}" data-retry-job="${job.id}">Retry ${job.method}</button>` : ""}
     ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="printed" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm printed"}</button><button class="btn secondary small" data-resolve-job="${job.id}" data-resolve-result="not_printed">Confirm not printed</button>` : ""}
-    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm physical print"}</button>` : ""}</div>`).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
+    ${job.method === "automatic" && ["submitted", "spooler_reported"].includes(job.status) ? `<button class="btn secondary small" data-confirm-job="${job.id}" data-binding-required="${needsBinding(job)}">${needsBinding(job) ? "Confirm printed &amp; bound" : "Confirm physical print"}</button>` : ""}</div>`;
+  }).join("") : emptyState("No print jobs", "Create manual jobs now or approve this order for the paired Print Agent.");
   const statuses = permittedTicketStages(order).map(status => `<option value="${status}">${esc(orderStateLabel(status))}</option>`).join("");
-  const printable = order.payment_status === "paid" && order.status !== "cancelled" && order.documents.length > 0 && !order.documents.some(d => d.file_available === false) && !order.print_jobs.some(j => !["completed","failed","cancelled"].includes(j.status));
   const jobsStarted = order.print_jobs.some((job) => ["claimed", "downloading", "submitting", "submitted", "spooler_reported", "printing", "completed"].includes(job.status));
   const canCancel = ["payment_verification", "awaiting_payment", "confirmed", "queued", "preparing_documents", "ready_for_printing", "failed"].includes(order.status) && !jobsStarted;
-  const claim = order.status === "awaiting_payment" && order.payments.find(payment => payment.claimed_at && payment.status === "pending");
+  const pendingPay = order.status === "awaiting_payment" && order.payments.find(payment => payment.status === "pending" && payment.provider === "counter");
+  const claim = pendingPay?.claimed_at ? pendingPay : null;
+  const awaitingCounterOrUpi = ["counter", "upi"].includes(order.payment_method) && order.status === "awaiting_payment" && order.payment_status === "pending";
+  const canAcceptCounter = awaitingCounterOrUpi && ownerCan("payments.manage");
   const chat = window.AccountPages.whatsappUrl(order.customer_phone, `${state.owner.shop.name}: ${{ completed: "your prints are ready to collect.", ready_for_collection: "your prints are ready to collect.", awaiting_payment: `your order total is ${money(order.total_paise)}. Please pay so we can start printing.`, cancelled: "your print order was cancelled." }[order.status] || "we have a question about your print order."} Ticket ${order.ticket}.`);
   ownerContent(`<div class="detail-actions"><button class="btn subtle small" data-back-orders>Back to results</button><button class="btn secondary small" data-refresh-order>Refresh ticket</button></div>
     <div class="order-detail"><div><section class="surface detail-section"><div class="admin-panel-head"><div><h2>${esc(order.ticket)}</h2></div>${statusBadge(order.status)}</div>
       <dl class="detail-kv"><dt>Customer</dt><dd>${esc(order.customer_name || "Walk-in customer")}</dd><dt>Phone</dt><dd>${esc(order.customer_phone || "Not provided")}</dd><dt>Created</dt><dd>${esc(dateTime(order.created_at))}</dd><dt>Payment</dt><dd>${statusBadge(order.payment_status)}, ${esc(order.payment_method === "upi" ? "UPI" : pretty(order.payment_method))}</dd><dt>Order total</dt><dd>${order.status === "payment_verification" ? "Awaiting page review" : periodMoney(order.total_paise)}</dd>${order.plan_usage ? `<dt>Counts in your plan as</dt><dd>1 order, ${countOf(order.plan_usage.pages, "page")}</dd>` : ""}</dl>
-      ${claim ? `<div class="notice" role="status"><span><strong>The customer says they paid ${money(claim.amount_paise)} by UPI${claim.customer_reference ? `, transaction ${esc(claim.customer_reference)}` : ""}.</strong> Check that it arrived in your UPI app before you confirm.</span></div>` : ""}
-      <div class="detail-actions">${["counter", "upi"].includes(order.payment_method) && order.status === "awaiting_payment" && order.payment_status === "pending" ? (order.payment_method === "upi" ? ["upi", "cash"] : ["cash", "upi"]).map((method, index) => `<button class="btn ${index ? "secondary" : "accent"}" data-counter-paid="${method}">${method === "upi" ? "UPI received" : "Cash received"}</button>`).join("") : ""}
+      ${pendingPay?.verification_note ? `<div class="notice error" role="status"><span><strong>Verification note:</strong> ${esc(pendingPay.verification_note)}</span></div>` : ""}
+      ${claim ? `<div class="notice" role="status"><span><strong>UPI payment submitted:</strong> Customer says they paid <strong>${money(claim.amount_paise)}</strong> by UPI${claim.customer_reference ? `, UTR <code>${esc(claim.customer_reference)}</code>` : " (no UTR provided)"}. Check your UPI app before accepting.</span></div>` : (awaitingCounterOrUpi && order.payment_method === "counter" ? `<div class="notice" role="status"><span><strong>Cash at counter (Pending):</strong> Keep on hold until the customer pays full <strong>${money(order.total_paise)}</strong> cash, then accept to start printing.</span></div>` : "")}
+      ${canAcceptCounter && order.payment_method === "upi" ? `<div class="action-row"><label class="field"><span>Verified UPI UTR / Reference <span class="micro">(optional if already visible)</span></span><input id="owner-utr-input" maxlength="40" autocomplete="off" spellcheck="false" value="${esc(claim?.customer_reference || "")}" placeholder="Enter or confirm 6–40 char UTR"></label></div>` : ""}
+      <div class="detail-actions">${canAcceptCounter ? (order.payment_method === "upi"
+        ? `<button class="btn accent" data-counter-verify="upi">Verify UPI &amp; Send Print</button><button class="btn secondary" data-counter-paid="upi">Verify UPI Only</button><button class="btn secondary" data-counter-verify="cash">Paid Cash &amp; Print</button>${claim ? `<button class="btn danger small" data-reject-claim>Reject Claim</button>` : ""}`
+        : `<button class="btn accent" data-counter-verify="cash">Full Cash Received — Accept &amp; Print</button><button class="btn secondary" data-counter-paid="cash">Mark Cash Paid Only</button><button class="btn secondary" data-counter-verify="upi">Paid UPI &amp; Print</button>`) : ""}
         ${chat ? `<a class="btn secondary" href="${esc(chat)}" target="_blank" rel="noopener">Message on WhatsApp</a>` : ""}
         ${printable && order.documents.some(d => !order.print_jobs.some(j => j.document_id === d.id && j.status === "completed")) ? `<button class="btn" data-create-print="manual" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Create manual print jobs</button>${order.automatic_printing_enabled === true ? `<button class="btn secondary" data-create-print="automatic" data-confirm-reprint="false" data-confirm-retry="${order.print_jobs.some(job => job.status === "failed")}">Approve automatic jobs</button>` : ""}` : ""}
         ${printable && order.print_jobs.some(job => job.status === "completed") ? `<button class="btn secondary small" data-create-print="manual" data-confirm-reprint="true">Request intentional reprint</button>` : ""}
@@ -586,15 +633,39 @@ async function loadOrderDetail(orderId) {
       <div class="detail-section"><h2>Uploaded documents</h2>${docs || emptyState("Documents unavailable", "No documents are attached to this order.")}</div>
       </section>${pageReview}<section class="surface detail-section"><h2>Print jobs</h2>${jobs}</section>
       <section class="surface detail-section"><h2>Order progress</h2>${statuses && ownerCan("orders.manage") ? `<form class="action-row" data-order-status><label class="field"><span class="sr-only">Status</span><select name="status" required><option value="">Choose next stage</option>${statuses}</select></label><button class="btn secondary" type="submit">Update status</button></form>` : '<p class="micro">No manual stage change is available for this ticket and account.</p>'}</section></div>
-      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(receivedBy(payment))}, ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "Confirmed by staff")}, ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
+      <aside><section class="surface detail-section"><h2>Payment history</h2>${order.payments.length ? order.payments.map((payment) => `<div class="job-row"><div class="job-row-main"><strong>${esc(receivedBy(payment))}, ${money(payment.amount_paise)}</strong><small>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "Confirmed by staff")}${payment.verified_by ? ` · ${esc(payment.verified_by)}` : ""}, ${esc(dateTime(payment.created_at))}</small></div>${statusBadge(payment.status)}</div>`).join("") : `<p class="micro">No payment event is recorded yet.</p>`}
       ${order.payment_status === "paid" ? `<button class="btn secondary small" data-refund-order>Issue or record refund</button>` : ""}</section>
       <section class="surface detail-section"><h2>Ticket price breakdown</h2>${priceReceipt(order.pricing_snapshot)}</section></aside></div>`);
   document.querySelector("[data-back-orders]")?.addEventListener("click", () => { state.selectedOrder = null; void loadOwnerView(); });
   document.querySelector("[data-refresh-order]")?.addEventListener("click", () => void loadOwnerView());
+  document.querySelectorAll("[data-doc-printer]").forEach((select) => select.addEventListener("change", () => {
+    const map = (state.orderPrinterOverrides ||= {});
+    if (select.value) map[select.dataset.docPrinter] = select.value;
+    else delete map[select.dataset.docPrinter];
+  }));
+  document.querySelectorAll("[data-job-printer-change]").forEach((select) => select.addEventListener("change", () => {
+    void mutateOrder(`/api/admin/print-jobs/${select.dataset.jobPrinterChange}/printer`, "POST", { printer: select.value || null }, select.value ? `Printer set to ${select.value}.` : "Printer returned to automatic routing.");
+  }));
+  const readOwnerUtr = () => (document.getElementById("owner-utr-input")?.value || "").trim() || undefined;
+  document.querySelectorAll("[data-counter-verify]").forEach(button => button.addEventListener("click", () => {
+    const method = button.dataset.counterVerify;
+    const msg = method === "upi"
+      ? `Verify ${money(order.total_paise)} arrived in your UPI app? This confirms payment and sends the print request.`
+      : `Confirm you received full cash (${money(order.total_paise)}) from the customer? This accepts the request and sends it to print.`;
+    if (!confirm(msg)) return;
+    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST",
+      { method, reference: readOwnerUtr(), accept_and_print: true },
+      method === "upi" ? "UPI verified & print request sent." : "Cash accepted & print request sent.");
+  }));
   document.querySelectorAll("[data-counter-paid]").forEach(button => button.addEventListener("click", () => {
     if (button.dataset.counterPaid === "upi" && !confirm(`Is ${money(order.total_paise)} in your UPI account? Only confirm after you have seen it in your own UPI app.`)) return;
-    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", { method: button.dataset.counterPaid }, "Payment recorded.");
+    void mutateOrder(`/api/admin/orders/${orderId}/counter-payment`, "POST", { method: button.dataset.counterPaid, reference: readOwnerUtr() }, "Payment recorded.");
   }));
+  document.querySelector("[data-reject-claim]")?.addEventListener("click", () => {
+    const reason = prompt("Reject UPI claim and ask customer to check UTR or pay cash? Reason (optional):", "Payment could not be found in shop UPI app. Check your UTR or pay cash.");
+    if (reason === null) return;
+    void mutateOrder(`/api/admin/orders/${orderId}/payment-reject`, "POST", { reason }, "UPI claim rejected.");
+  });
   document.querySelectorAll("[data-doc-preview]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docPreview, true)));
   document.querySelectorAll("[data-doc-original]").forEach(button => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docOriginal, false, true)));
   document.querySelectorAll("[data-doc-download]").forEach((button) => button.addEventListener("click", () => void openAdminDocument(orderId, button.dataset.docDownload, false)));
@@ -659,7 +730,8 @@ async function createPrintJobs(orderId, method, reprintConfirmed = false, retryC
   if (!confirm(text)) return;
   state.adminMutation = true;
   try {
-    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed, confirm_retry: retryConfirmed } });
+    const overrides = method === "automatic" && Object.keys(state.orderPrinterOverrides || {}).length ? state.orderPrinterOverrides : undefined;
+    const result = await api(`/api/admin/orders/${orderId}/print-jobs`, { method: "POST", body: { method, confirm_risk: method === "automatic", confirm_reprint: reprintConfirmed, confirm_retry: retryConfirmed, printer_overrides: overrides } });
     toast(`${result.jobs.length} print job${result.jobs.length === 1 ? "" : "s"} queued.`, "success");
     if (viewCurrent(ctx)) await loadOwnerView();
   } catch (error) { toast(error.message, "error"); }
@@ -709,21 +781,25 @@ async function loadQueue() {
   const ctx = viewContext("queue");
   const result = await api("/api/admin/print-jobs");
   if (!viewCurrent(ctx)) return;
-  renderJobWorklist(result.jobs || []);
+  state.queueInventory = result.jobs || [];
+  renderJobWorklist(state.queueInventory);
 }
 function renderJobWorklist(inventory) {
   const selected = state.queueFilter;
   const jobs = inventory.filter(job => jobInGroup(job, selected));
-  const body = jobs.length ? jobs.map(job => `<tr><td data-cell="Ticket"><button class="table-link" data-open-order="${esc(job.order_id)}">${esc(job.ticket)}</button><div class="table-secondary">${esc(dateTime(job.created_at))} IST</div></td>
+  const body = jobs.length ? jobs.map(job => {
+    const printerLabel = job.target_printer || job.effective_printer || "";
+    return `<tr><td data-cell="Ticket"><button class="table-link" data-open-order="${esc(job.order_id)}">${esc(job.ticket)}</button><div class="table-secondary">${esc(dateTime(job.created_at))} IST</div></td>
     <td data-cell="Document"><span class="table-primary">${esc(job.original_name)}</span><div class="table-secondary">${esc(job.page_count ?? "?")} source pages · ${esc(pretty(job.settings.color))} · ${esc(pretty(job.settings.sides))} · ${esc(job.settings.paper_size)} · ${esc(job.settings.copies)} copies</div><div class="${bindingRequired(job.settings) ? "binding-required" : "table-secondary"}">${esc(finishingLabel(job.settings))}</div></td>
-    <td data-cell="Payment">${statusBadge(job.payment_status)}</td><td data-cell="Job state">${statusBadge(job.status)}<div class="table-secondary">${esc(job.method)}${job.status === "queued" ? ` · Priority ${esc(job.priority ?? 0)}` : ""}</div></td>
+    <td data-cell="Payment">${statusBadge(job.payment_status)}</td><td data-cell="Job state">${statusBadge(job.status)}<div class="table-secondary">${esc(job.method)}${printerLabel ? ` · ${esc(printerLabel)}` : job.method === "automatic" ? " · Auto-match" : ""}${job.status === "queued" ? ` · Priority ${esc(job.priority ?? 0)}` : ""}</div>${job.routing_reason ? `<div class="table-secondary" title="${esc(job.routing_reason)}">${esc(job.routing_reason)}</div>` : ""}</td>
     <td data-cell="Actions"><div class="detail-actions">${job.status === "queued" ? `<button class="btn secondary small" data-queue-action="pause" data-job="${job.id}">Pause</button>` : ""}${job.status === "paused" ? `<button class="btn secondary small" data-queue-action="resume" data-job="${job.id}">Resume</button>` : ""}
       ${["queued", "paused"].includes(job.status) ? `<button class="btn subtle small" data-priority="-1" data-job="${job.id}" aria-label="Lower priority">↓</button><button class="btn subtle small" data-priority="1" data-job="${job.id}" aria-label="Raise priority">↑</button><button class="btn danger small" data-queue-action="cancel" data-job="${job.id}">Cancel job</button>` : ""}
       ${job.method === "automatic" && job.status === "failed" ? `<button class="btn secondary small" data-fallback="${job.order_id}">Move to manual</button>` : ""}
       ${job.method === "manual" && job.status === "queued" ? `<button class="btn secondary small" data-manual-start="${job.id}">Start manual</button>` : ""}
       ${job.method === "manual" && ["queued", "printing"].includes(job.status) ? `<button class="btn secondary small" data-manual-done="${job.id}" data-binding-required="${bindingRequired(job.settings)}">${bindingRequired(job.settings) ? "Confirm printed &amp; bound" : "Confirm printed"}</button>` : ""}
       ${job.method === "automatic" && job.status === "submitting" ? `<button class="btn secondary small" data-resolve-queue="${job.id}" data-result="printed" data-binding-required="${bindingRequired(job.settings)}">${bindingRequired(job.settings) ? "Printed &amp; bound" : "Printed"}</button><button class="btn secondary small" data-resolve-queue="${job.id}" data-result="not_printed">Not printed</button>` : ""}
-    </div></td></tr>`).join("") : "";
+    </div></td></tr>`;
+  }).join("") : "";
   const tabs = queueGroups.map(([id, label]) => `<button type="button" data-job-group="${id}" aria-pressed="${selected === id}">${esc(label)} <span>${periodCount(inventory.filter(j => jobInGroup(j, id)).length)}</span></button>`).join("");
   ownerContent(`<section class="surface counter-panel job-worklist"><div class="counter-panel-head"><div><span class="counter-kicker">Print floor</span><h2>Job worklist</h2><p>Separate work in progress from finished jobs.</p></div><button class="counter-link" type="button" data-refresh-queue>${icon("refresh")} Refresh</button></div>
     <div class="stage-shortcuts" role="group" aria-label="Filter print jobs">${tabs}</div><p class="micro worklist-caption">${selected === "check" ? "Failed, paused, submitting or submitted jobs. Check the local printer before resolving an uncertain submission." : selected === "history" ? "Finished and cancelled print jobs. Print completion does not confirm customer pickup." : "Queued jobs are listed first. Higher priority runs first among queued jobs."}</p>
@@ -824,16 +900,50 @@ async function loadPayments() {
     t.unknown_paid_time_paise ? "Older receipts totalling " + money(t.unknown_paid_time_paise) + " have no verified payment date and are excluded from period totals." : "",
     t.payment_exception_paise ? money(t.payment_exception_paise) + " in duplicate captured payments requires reconciliation." : "",
   ].filter(Boolean).map(message => ownerNotice(message)).join("");
+  const canVerify = ownerCan("payments.manage");
+  const pendingOrders = result.pending_orders || [];
+  const pendingRows = pendingOrders.map((po) => {
+    const modeNote = po.payment_method === "upi"
+      ? (po.claimed_at
+        ? `UPI claimed${po.customer_reference ? ` · UTR ${esc(po.customer_reference)}` : ""} (${esc(dateTime(po.claimed_at))})`
+        : "Waiting for customer UPI payment")
+      : "Cash at counter — stays Pending until full cash received";
+    const verifyMethod = po.payment_method === "upi" ? "upi" : "cash";
+    const actionBtn = canVerify
+      ? (verifyMethod === "upi"
+        ? `<div class="detail-actions"><button class="btn accent small" data-verify-pending="${esc(po.order_id)}" data-verify-method="upi" data-verify-amount="${po.amount_paise}" data-verify-ticket="${esc(po.ticket)}">Verify UPI &amp; Print</button>${po.claimed_at ? `<button class="btn danger small" data-reject-pending="${esc(po.order_id)}" data-reject-ticket="${esc(po.ticket)}">Reject</button>` : ""}</div>`
+        : `<button class="btn accent small" data-verify-pending="${esc(po.order_id)}" data-verify-method="cash" data-verify-amount="${po.amount_paise}" data-verify-ticket="${esc(po.ticket)}">Accept Cash &amp; Print</button>`)
+      : statusBadge("awaiting_payment");
+    return `<tr><td><button class="table-link" data-open-order="${esc(po.order_id)}">${esc(po.ticket)}</button><div class="table-secondary">${esc(po.customer_name || "Walk-in customer")}${po.customer_phone ? ` · ${esc(po.customer_phone)}` : ""}</div></td>
+      <td>${esc(modeNote)}${po.verification_note ? `<div class="table-secondary">${esc(po.verification_note)}</div>` : ""}</td><td>${money(po.amount_paise)}</td><td>${actionBtn}</td></tr>`;
+  }).join("");
   const paymentRows = result.payments.map((payment) => `<tr><td><button class="table-link" data-open-order="${esc(payment.order_id)}">${esc(payment.ticket)}</button><div class="table-secondary">${esc(payment.customer_name || "Customer")}</div></td>
-    <td>${esc(receivedBy(payment))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "—")}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(payment.paid_at ? dateTime(payment.paid_at) : ["paid", "captured"].includes(payment.status) ? "Date unavailable" : "—")}</td>
+    <td>${esc(receivedBy(payment))}</td><td>${esc(payment.provider_payment_id || payment.provider_order_id || payment.customer_reference || "—")}${payment.verified_by ? `<div class="table-secondary">Verified: ${esc(payment.verified_by)}</div>` : ""}</td><td>${money(payment.amount_paise)}</td><td>${statusBadge(payment.status)}</td><td>${esc(payment.paid_at ? dateTime(payment.paid_at) : ["paid", "captured"].includes(payment.status) ? "Date unavailable" : "—")}</td>
     <td>${payment.status === "captured" || payment.status === "paid" ? `<button class="btn secondary small" data-refund-payment="${payment.order_id}">Refund</button>` : ""}</td></tr>`).join("");
   const refundRows = result.refunds.map((refund) => `<tr><td><button class="table-link" data-open-order="${esc(refund.order_id)}">${esc(refund.ticket)}</button></td><td>${money(refund.amount_paise)}</td><td>${esc(refund.reason || "—")}</td><td>${esc(refund.provider_refund_id || "Counter refund")}</td><td>${statusBadge(refund.status)}</td><td>${esc(dateTime(refund.created_at))}</td></tr>`).join("");
   ownerContent(`<div class="stats-grid payment-stats">${cards.map(([label, value]) => `<article class="surface stat-card"><div class="stat-top">${esc(label)}</div><div class="stat-value">${esc(value)}</div></article>`).join("")}</div>${financeNotices}
-    <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
+    <section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Pending payment verifications (${pendingOrders.length})</h2><p>UPI claims wait for app verification; cash orders wait until you collect full payment and accept printing.</p></div></div>
+    ${pendingOrders.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Verification detail</th><th>Amount</th><th>Action</th></tr></thead><tbody>${pendingRows}</tbody></table></div>` : emptyState("No pending verifications", "All submitted UPI claims and counter cash requests are resolved.")}</section>
+    <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Payment history</h2><p>Verified gateway captures and staff recorded counter payments.</p></div><div class="detail-actions"><button class="btn secondary small" data-download-report>Orders CSV</button><button class="btn secondary small" data-download-payment-report>Payments CSV</button></div></div>
     ${result.payments.length ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Method</th><th>Transaction reference</th><th>Amount</th><th>State</th><th>Confirmed at</th><th></th></tr></thead><tbody>${paymentRows}</tbody></table></div>` : emptyState("No payments yet", "Verified online and counter collections will appear here.")}
     ${result.total > size || offset ? `<div class="pagination"><span>Showing ${periodCount(offset + (result.payments.length ? 1 : 0))}–${periodCount(offset + result.payments.length)} of ${periodCount(result.total)}</span><div class="detail-actions"><button class="btn secondary small" type="button" data-payment-page="-1" ${offset ? "" : "disabled"}>Newer</button><button class="btn secondary small" type="button" data-payment-page="1" ${offset + size < result.total ? "" : "disabled"}>Older</button></div></div>` : ""}</section>
     <section class="surface admin-panel detail-section spaced"><div class="admin-panel-head"><div><h2>Refund records</h2><p>Counter refunds are recorded by staff; Razorpay refunds are sent securely from the backend.</p></div></div>${refundRows ? `<div class="table-wrap"><table><thead><tr><th>Order</th><th>Amount</th><th>Reason</th><th>Provider ref.</th><th>State</th><th>Created</th></tr></thead><tbody>${refundRows}</tbody></table></div>` : emptyState("No refunds", "Refunds and counter adjustments will be recorded here.")}</section>`);
   document.querySelectorAll("[data-open-order]").forEach((button) => button.addEventListener("click", () => { state.ownerView = "orders"; state.selectedOrder = button.dataset.openOrder; updateOwnerViewChrome(); void loadOwnerView(); }));
+  document.querySelectorAll("[data-verify-pending]").forEach((button) => button.addEventListener("click", () => {
+    const method = button.dataset.verifyMethod, amount = money(Number(button.dataset.verifyAmount || 0)), ticket = button.dataset.verifyTicket || "this ticket";
+    const promptMsg = method === "upi"
+      ? `Verify ${amount} for ${ticket} arrived in your shop UPI app? This marks it paid and sends the print request.`
+      : `Confirm you received full cash (${amount}) for ${ticket}? This accepts the order and sends the print request.`;
+    if (!confirm(promptMsg)) return;
+    void mutateOrder(`/api/admin/orders/${button.dataset.verifyPending}/counter-payment`, "POST", { method, accept_and_print: true },
+      method === "upi" ? `${ticket} UPI verified & print request sent.` : `${ticket} cash accepted & print request sent.`);
+  }));
+  document.querySelectorAll("[data-reject-pending]").forEach((button) => button.addEventListener("click", () => {
+    const ticket = button.dataset.rejectTicket || "this ticket";
+    const reason = prompt(`Reject unverified UPI claim for ${ticket}? Reason for customer (optional):`, "Payment could not be matched in the shop UPI app. Check your UTR or pay cash.");
+    if (reason === null) return;
+    void mutateOrder(`/api/admin/orders/${button.dataset.rejectPending}/payment-reject`, "POST", { reason }, `Payment claim rejected for ${ticket}.`);
+  }));
   document.querySelectorAll("[data-refund-payment]").forEach((button) => button.addEventListener("click", async () => {
     const ctx = viewContext("refund-details");
     try {
@@ -922,10 +1032,16 @@ function startRefund(order) {
 
 async function loadSettings() {
   const ctx = viewContext("settings");
-  const [response, agents] = await Promise.all([api("/api/admin/settings"), api("/api/admin/agents").catch(() => ({ agents: [] }))]);
+  const [response, agents, printers] = await Promise.all([
+    api("/api/admin/settings"),
+    api("/api/admin/agents").catch(() => ({ agents: [] })),
+    api("/api/admin/printers").catch(() => null),
+  ]);
   if (!viewCurrent(ctx)) return;
   state.settings = response.settings;
+  state.paymentsMeta = response.payments || {};
   state.agents = agents.agents || [];
+  if (printers) state.printerData = printers;
   const tabs = [
     ...(ownerCan("settings.manage") ? [["profile", "Shop profile"], ["general", "Customer orders"], ["printing", "Printing"]] : []),
     ...(ownerCan("prices.manage") ? [["pricing", "Pricing"]] : []),
@@ -982,34 +1098,210 @@ function renderGeneralSettings() {
   const g = state.settings.general;
   const formats = ["pdf", "jpg", "jpeg", "png", "doc", "docx"];
   const sizes = ["A4", "A3", "LEGAL", "LETTER"];
+  const webhookUrl = `${location.origin}/api/public/shops/${encodeURIComponent(state.owner.shop.slug)}/upi-webhook`;
   return `<h2>Customer orders</h2><p>Control uploads and customer checkout for this shop.</p>
     <form class="settings-form" data-save-setting="general"><div class="field-row three"><label class="field"><span>Maximum file size (MB)</span><input name="max_file_mb" type="number" min="1" max="30" value="${(g.max_file_bytes / (1024 * 1024)).toFixed(0)}" required></label>
     <label class="field"><span>Maximum files per order</span><input name="max_files" type="number" min="1" max="30" value="${g.max_files}" required></label><label class="field"><span>Maximum pages per file</span><input name="max_pages" type="number" min="1" max="5000" value="${g.max_pages}" required></label></div>
-    <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow payment at the shop counter</label></div>
-    <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(g.upi_id || "")}" placeholder="shopname@okaxis" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? "Customers pay this ID directly and Blue Quire takes no share. You confirm each payment after checking your UPI app. Leave it empty to turn UPI off." : "Only the shop owner can change this."}</small></label>
+    <div class="field-row"><label class="field"><span>File retention (days)</span><input name="retention_days" type="number" min="1" max="90" value="${g.retention_days}" required></label><label class="checkbox-line"><input name="cash_allowed" type="checkbox" ${g.cash_allowed ? "checked" : ""}> Allow cash payment at counter (stays pending until accepted)</label></div>
+    <label class="field"><span>Your UPI ID</span><input name="upi_id" maxlength="50" autocomplete="off" spellcheck="false" value="${esc(g.upi_id || "")}" placeholder="shopname@okaxis" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? "Customers pay this ID directly and Blue Quire takes no share. Print requests start only after UPI verification." : "Only the shop owner can change this."}</small></label>
+    <label class="checkbox-line"><input name="require_upi_reference" type="checkbox" ${g.require_upi_reference ? "checked" : ""}> Require customers to enter a 6–40 char UPI transaction / UTR ID before requesting verification</label>
+    <label class="field"><span>Automatic UPI verification webhook secret <span class="micro">(optional, owner only)</span></span><input name="upi_webhook_secret" type="password" maxlength="128" autocomplete="new-password" spellcheck="false" value="${esc(g.upi_webhook_secret || "")}" placeholder="${state.paymentsMeta?.upi_webhook_configured && !isShopOwner() ? "Configured by shop owner" : "Optional 16+ char HMAC-SHA256 secret"}" ${isShopOwner() ? "" : "disabled"}><small class="micro">${isShopOwner() ? `Optional: connect your UPI/bank alert forwarder to <code>POST ${esc(webhookUrl)}</code> with header <code>X-UPI-Signature</code> to auto-verify UPI payments and dispatch print jobs immediately.` : "Only the shop owner can view or edit the UPI webhook secret."}</small></label>
+    <fieldset class="option-box"><legend>Counter location lock (Geofence)</legend>
+      <label class="checkbox-line"><input name="geofence_enabled" type="checkbox" ${g.geofence_enabled ? "checked" : ""}> Limit requests to customers inside the shop counter radius (turn off anytime to accept away orders when the shop is free)</label>
+      <div class="field-row three"><label class="field"><span>Allowed radius (meters)</span><input name="geofence_radius_meters" type="number" min="25" max="5000" step="5" value="${Number(g.geofence_radius_meters || 100)}" required></label>
+      <label class="field"><span>Shop latitude</span><input name="shop_latitude" type="number" min="-90" max="90" step="any" value="${g.shop_latitude ?? ""}" placeholder="e.g. 28.613900"></label>
+      <label class="field"><span>Shop longitude</span><input name="shop_longitude" type="number" min="-180" max="180" step="any" value="${g.shop_longitude ?? ""}" placeholder="e.g. 77.209000"></label></div>
+      <div class="detail-actions"><button type="button" class="btn secondary small" data-detect-shop-gps>${icon("pin")} Use current shop GPS</button><span class="micro">Set coordinates while at the counter, or paste decimal latitude/longitude from Google Maps.</span></div>
+    </fieldset>
     <fieldset class="option-box"><legend>Supported customer file types</legend><div class="option-grid">${formats.map((format) => `<label class="checkbox-line"><input type="checkbox" name="format" value="${format}" ${g.formats.includes(format) ? "checked" : ""} ${["doc", "docx"].includes(format) && !g.formats.includes(format) ? "disabled title=\"Word uploads are disabled unless explicitly enabled in a non-production environment\"" : ""}> ${format.toUpperCase()}${["doc", "docx"].includes(format) ? ", development only" : ""}</label>`).join("")}</div><p class="micro">Word uploads are disabled in production until an isolated document converter is available. Export Word files to PDF before submitting.</p></fieldset>
     <fieldset class="option-box"><legend>Paper sizes customers can select</legend><div class="option-grid">${sizes.map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper" value="${size}" ${g.enabled_paper_sizes.includes(size) ? "checked" : ""}> ${esc(size)}</label>`).join("")}</div></fieldset>
     <fieldset class="option-box"><legend>Finishing services</legend><p class="micro">Enable binding if your shop can bind each printed copy. Set its per-copy charge under Print prices. Staff must confirm binding is complete before closing those jobs.</p><div class="option-grid">${["binding", "stapling"].map((addon) => `<label class="checkbox-line"><input type="checkbox" name="addon" value="${addon}" ${g.enabled_add_ons.includes(addon) ? "checked" : ""}> ${esc(pretty(addon))}</label>`).join("")}</div></fieldset>
     <div class="action-row"><span class="micro">Currency is INR, time zone is Asia/Kolkata</span><button class="btn" type="submit">Save order settings</button></div></form>`;
 }
 
+function printerRoleLabel(role) {
+  return role === "bw" ? "B&W only" : role === "color" ? "Color only" : "Color + B&W";
+}
+
+function printerRoleBadgeClass(role) {
+  return role === "bw" ? "role-bw" : role === "color" ? "role-color" : "role-both";
+}
+
+function automationPresetKey(printing) {
+  if (!printing?.automatic_enabled) return "manual";
+  return printing.manual_approval ? "agent_approve" : "agent_auto";
+}
+
+function presetToPrintingFlags(preset) {
+  if (preset === "agent_auto") return { mode: "automatic", automatic_enabled: true, manual_approval: false };
+  if (preset === "agent_approve") return { mode: "automatic", automatic_enabled: true, manual_approval: true };
+  return { mode: "manual", automatic_enabled: false, manual_approval: true };
+}
+
+function renderRoutingPreviewStrip(rows) {
+  if (!rows || !rows.length) return "";
+  return `<div class="routing-preview-grid" aria-label="Auto-routing preview">${rows.map((row) => {
+    const ok = row.status === "ready" || row.status === "configured";
+    const sub = row.reason || (row.status === "ready" ? "Ready to print" : row.status === "configured" ? "Saved profile (agent offline)" : "Add or configure a matching printer");
+    return `<div class="routing-chip ${ok ? "ready" : "missing"}"><span class="routing-chip-label">${esc(row.label)}</span><strong>${esc(row.printer || "Not configured")}</strong><small>${esc(sub)}</small></div>`;
+  }).join("")}</div>`;
+}
+
+function renderAutomationPresetCards(printing, radioName = "workflow_preset") {
+  const current = automationPresetKey(printing);
+  const modes = [
+    ["manual", "Manual at counter", "Staff print prepared PDFs directly from the order page."],
+    ["agent_approve", "Agent + approval", "Owner clicks Approve once; Print Agent auto-picks B&W vs Color."],
+    ["agent_auto", "Full auto-route", "Paid orders route immediately to the matching B&W or Color printer."],
+  ];
+  return `<div class="automation-mode-grid" role="radiogroup" aria-label="Automation workflow mode">${modes.map(([value, title, desc]) =>
+    `<label class="mode-card ${current === value ? "selected" : ""}"><input type="radio" name="${esc(radioName)}" value="${value}" ${current === value ? "checked" : ""}><span><strong>${esc(title)}</strong><small>${esc(desc)}</small></span></label>`
+  ).join("")}</div>`;
+}
+
+function bindModeCards(form, onAdvancedChange = null) {
+  if (!form) return;
+  const syncCards = () => {
+    const picked = form.querySelector('input[type="radio"]:checked')?.value;
+    form.querySelectorAll(".mode-card, .role-option").forEach((card) => {
+      const input = card.querySelector('input[type="radio"]');
+      card.classList.toggle("selected", Boolean(input && input.value === picked));
+    });
+  };
+  form.querySelectorAll(".mode-card input[type='radio'], .role-option input[type='radio']").forEach((radio) => {
+    radio.addEventListener("change", () => {
+      syncCards();
+      if (radio.name === "workflow_preset" && form.elements.automatic_enabled) {
+        const flags = presetToPrintingFlags(radio.value);
+        if (form.elements.mode) form.elements.mode.value = flags.mode;
+        form.elements.automatic_enabled.checked = flags.automatic_enabled;
+        if (form.elements.manual_approval) form.elements.manual_approval.checked = flags.manual_approval;
+      }
+      if (onAdvancedChange) onAdvancedChange("preset");
+    });
+  });
+  ["mode", "automatic_enabled", "manual_approval"].forEach((name) => {
+    form.elements[name]?.addEventListener("change", () => {
+      if (form.elements.workflow_preset) {
+        const derived = automationPresetKey({
+          automatic_enabled: form.elements.automatic_enabled?.checked,
+          manual_approval: form.elements.manual_approval?.checked,
+        });
+        const targetRadio = form.querySelector(`input[name="workflow_preset"][value="${derived}"]`);
+        if (targetRadio) targetRadio.checked = true;
+        syncCards();
+      }
+      if (onAdvancedChange) onAdvancedChange("advanced");
+    });
+  });
+}
+
+function renderPrinterIssuesBanner(printerData) {
+  const issues = printerData?.issue_printers || [];
+  if (!issues.length) return "";
+  const items = issues.map((item) => `<li><strong>${esc(item.name)}</strong>: ${esc(item.detail)}</li>`).join("");
+  return `<div class="notice warning detail-section" role="status"><div><strong>Printer attention needed (automation paused safely for affected trays)</strong><ul class="plain-list">${items}</ul><p class="micro">Unaffected printers keep running. Waiting jobs will failover to healthy backups (if enabled) or resume automatically once paper/hardware is fixed.</p></div></div>`;
+}
+
+function renderDetectionBanner() {
+  const d = state.lastDetection;
+  if (!d) return "";
+  return `<div class="notice ${d.detected_count ? "success" : ""} detail-section" data-detection-banner><div><strong>Printer scan result (${esc(d.host_os || "Host")} · ${d.online_agents || 0} online Print Agent${d.online_agents === 1 ? "" : "s"})</strong><p>${esc(d.message)}</p>${d.unconfigured_count && ownerCan("settings.manage") ? `<div class="detail-actions"><button class="btn small" type="button" data-auto-configure>Auto-add ${d.unconfigured_count} detected printer${d.unconfigured_count === 1 ? "" : "s"}</button></div>` : ""}</div></div>`;
+}
+
+function renderUnattendedOptions(p) {
+  return `<div class="detail-section"><strong>Auto-routing &amp; unattended recovery</strong>
+    <label class="checkbox-line"><input name="auto_select_by_driver" type="checkbox" ${p.auto_select_by_driver !== false ? "checked" : ""}> Auto-route each document by B&amp;W vs Color and connected drivers</label>
+    <label class="checkbox-line"><input name="auto_retry_on_error" type="checkbox" ${p.auto_retry_on_error !== false ? "checked" : ""}> Auto-retry &amp; recover safely if a printer runs out of paper, disconnects, or restarts before spooling</label>
+    <label class="checkbox-line"><input name="fallback_to_color_on_bw_outage" type="checkbox" ${p.fallback_to_color_on_bw_outage ? "checked" : ""}> Failover B&amp;W jobs to Color printer (grayscale) if all B&amp;W printers are out of paper or offline</label>
+    <label class="checkbox-line"><input name="auto_complete_unattended" type="checkbox" ${p.auto_complete_unattended ? "checked" : ""}> Unattended completion: automatically mark non-binding orders Ready for Pickup after clean spooler submission</label>
+  </div>`;
+}
+
+async function runDetectPrinters(button, reloadFn) {
+  if (button) button.disabled = true;
+  try {
+    const res = await api("/api/admin/printers/detect", { method: "POST", body: {} });
+    state.printerData = res;
+    state.lastDetection = res.detection || null;
+    if (res.printing) state.settings = { ...(state.settings || {}), printing: res.printing };
+    toast(res.detection?.message || "Printer scan finished.", res.detection?.detected_count ? "success" : "info");
+    await reloadFn();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message, "error");
+  }
+}
+
+async function runAutoConfigurePrinters(button, reloadFn) {
+  if (button) button.disabled = true;
+  try {
+    const res = await api("/api/admin/printers/auto-configure", { method: "POST", body: {} });
+    const count = Number(res.added || 0);
+    toast(count ? `Auto-configured ${count} new printer${count === 1 ? "" : "s"}.` : "Synced connected printer profiles.", "success");
+    await reloadFn();
+  } catch (error) {
+    if (button) button.disabled = false;
+    toast(error.message, "error");
+  }
+}
+
 function renderPrintingSettings() {
   const p = state.settings.printing;
-  const printers = [...new Set(state.agents.flatMap((agent) => (agent.printers || []).map((printer) => printer.name)))];
-  const printerSelect = (name, label, current) => `<label class="field"><span>${esc(label)}</span><select name="${name}"><option value="">Use agent default printer</option>${printers.map((printer) => `<option value="${esc(printer)}" ${current === printer ? "selected" : ""}>${esc(printer)}</option>`).join("")}</select></label>`;
-  return `<h2>Printing and approval</h2><p>Manual printing is available without a local agent. Keep automatic jobs disabled until the shop computer has passed a test print.</p>
-    <form class="settings-form" data-save-setting="printing"><div class="field-row"><label class="field"><span>Preferred workflow</span><select name="mode"><option value="manual" ${p.mode === "manual" ? "selected" : ""}>Manual dashboard printing</option><option value="automatic" ${p.mode === "automatic" ? "selected" : ""}>Local Print Agent</option></select></label>
-    <label class="checkbox-line"><input name="automatic_enabled" type="checkbox" ${p.automatic_enabled ? "checked" : ""}> Allow automatic Print Agent jobs</label></div>
-    <label class="checkbox-line"><input name="manual_approval" type="checkbox" ${p.manual_approval ? "checked" : ""}> Require owner approval before a job is sent</label>
-    <div class="field-row"><label class="checkbox-line"><input name="approve_color" type="checkbox" ${p.approve_color ? "checked" : ""}> Require extra approval for color jobs</label><label class="checkbox-line"><input name="approve_large_jobs" type="checkbox" ${p.approve_large_jobs ? "checked" : ""}> Require extra approval for large jobs</label></div>
-    <div class="field-row">${printerSelect("default_printer", "Black & white / default printer", p.default_printer)}${printerSelect("color_printer", "Color printer", p.color_printer)}</div>
-    <div class="field-row three"><label class="field"><span>Large job threshold (pages)</span><input name="large_job_pages" type="number" min="1" max="5000" value="${p.large_job_pages}" required></label><label class="field"><span>Max pages per job</span><input name="max_pages_per_job" type="number" min="1" max="5000" value="${p.max_pages_per_job}" required></label><label class="field"><span>Max copies per file</span><input name="max_copies" type="number" min="1" max="99" value="${p.max_copies}" required></label></div>
-    <label class="field"><span>Automatic retry limit</span><input name="retry_limit" type="number" min="0" max="5" value="${p.retry_limit}" required></label>
-    <div class="action-row"><span class="micro">A spooler submission remains unverified until a staff member checks the paper output.</span><button class="btn" type="submit">Save print settings</button></div></form>
-    <div class="detail-section"><h2>Test the local printer</h2><p class="micro">On the shop computer, run <code>python3 print_agent/agent.py test</code>. The agent discovers the installed printer and sends a clearly labeled test page. Hardware output must be checked at the shop.</p><button class="btn secondary small" data-agent-open>Agent status and pairing</button></div>`;
+  const configured = state.printerData?.printers || [];
+  const printers = [...new Set([...configured.map((item) => item.name), ...state.agents.flatMap((agent) => (agent.printers || []).map((printer) => printer.name))])];
+  const printerSelect = (name, label, current) => `<label class="field"><span>${esc(label)}</span><select name="${name}"><option value="">Auto-match by driver</option>${printers.map((printer) => `<option value="${esc(printer)}" ${current === printer ? "selected" : ""}>${esc(printer)}</option>`).join("")}</select></label>`;
+  const summaryNames = configured.length ? configured.map((item) => `${item.display_name || item.name} (${printerRoleLabel(item.role)})`).join(" · ") : "";
+  return `<h2>Printing and automation</h2><p>Set up your B&amp;W and Color printers once, pick your workflow, and let Blue Quire route and recover jobs automatically.</p>
+    <div class="printer-summary-banner"><div class="admin-panel-head"><div><h3>${configured.length ? `Configured printers (${configured.length})` : "No printers configured yet"}</h3>
+      <p class="micro">${configured.length ? esc(summaryNames) : "Detect connected CUPS/Windows printers in one click or add B&amp;W and Color printers manually."}</p></div>
+      <div class="detail-actions"><button class="btn secondary small" type="button" data-detect-printers>Detect printers</button><button class="btn ${configured.length ? "secondary" : ""} small" type="button" data-agent-open>Manage printers &amp; routing</button></div></div></div>
+    ${renderPrinterIssuesBanner(state.printerData)}
+    ${renderDetectionBanner()}
+    ${renderRoutingPreviewStrip(state.printerData?.routing_preview)}
+    <form class="settings-form detail-section" data-save-setting="printing">
+      <div><strong>1. Choose printing workflow</strong>${renderAutomationPresetCards(p)}</div>
+      ${renderUnattendedOptions(p)}
+      <details class="agent-install-fold"><summary>Advanced approval, fallback printers &amp; limits</summary>
+        <div class="field-row"><label class="field"><span>Preferred workflow engine</span><select name="mode"><option value="manual" ${p.mode === "manual" ? "selected" : ""}>Manual dashboard printing</option><option value="automatic" ${p.mode === "automatic" ? "selected" : ""}>Local Print Agent</option></select></label>
+        <label class="checkbox-line"><input name="automatic_enabled" type="checkbox" ${p.automatic_enabled ? "checked" : ""}> Allow automatic Print Agent jobs</label></div>
+        <label class="checkbox-line"><input name="manual_approval" type="checkbox" ${p.manual_approval ? "checked" : ""}> Require owner approval before a job is sent</label>
+        <div class="field-row"><label class="checkbox-line"><input name="approve_color" type="checkbox" ${p.approve_color ? "checked" : ""}> Require extra approval for color jobs</label><label class="checkbox-line"><input name="approve_large_jobs" type="checkbox" ${p.approve_large_jobs ? "checked" : ""}> Require extra approval for large jobs</label></div>
+        <div class="field-row">${printerSelect("default_printer", "Fallback B&W / default printer", p.default_printer)}${printerSelect("color_printer", "Fallback Color printer", p.color_printer)}</div>
+        <div class="field-row three"><label class="field"><span>Large job threshold (pages)</span><input name="large_job_pages" type="number" min="1" max="5000" value="${p.large_job_pages}" required></label><label class="field"><span>Max pages per job</span><input name="max_pages_per_job" type="number" min="1" max="5000" value="${p.max_pages_per_job}" required></label><label class="field"><span>Max copies per file</span><input name="max_copies" type="number" min="1" max="99" value="${p.max_copies}" required></label></div>
+        <label class="field"><span>Automatic retry limit</span><input name="retry_limit" type="number" min="0" max="5" value="${p.retry_limit}" required></label>
+      </details>
+      <div class="action-row"><span class="micro">Enable unattended completion only after checking real output on a sample job.</span><button class="btn" type="submit">Save print settings</button></div></form>`;
 }
 
 function bindSettingsForm() {
+  let printingEditSource = "preset";
+  bindModeCards(document.querySelector('[data-save-setting="printing"]'), (source) => { printingEditSource = source; });
+  document.querySelector("[data-detect-shop-gps]")?.addEventListener("click", (event) => {
+    const btn = event.currentTarget;
+    if (!navigator.geolocation) { toast("Browser geolocation is unavailable on this device.", "error"); return; }
+    btn.disabled = true;
+    const prev = btn.textContent;
+    btn.textContent = "Reading GPS…";
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const form = btn.closest("form");
+        const latInput = form?.querySelector('[name="shop_latitude"]');
+        const lngInput = form?.querySelector('[name="shop_longitude"]');
+        if (latInput) latInput.value = String(Number(pos.coords.latitude.toFixed(6)));
+        if (lngInput) lngInput.value = String(Number(pos.coords.longitude.toFixed(6)));
+        btn.disabled = false; btn.textContent = prev;
+        toast(`Detected shop coordinates (±${Math.round(pos.coords.accuracy || 0)}m). Click Save order settings to apply.`, "success");
+      },
+      (err) => {
+        btn.disabled = false; btn.textContent = prev;
+        toast(err?.message || "Could not read GPS location. Check browser location permission or enter coordinates manually.", "error");
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+    );
+  });
+  document.querySelectorAll("[data-detect-printers]").forEach((btn) => btn.addEventListener("click", () => void runDetectPrinters(btn, loadSettings)));
+  document.querySelectorAll("[data-auto-configure]").forEach((btn) => btn.addEventListener("click", () => void runAutoConfigurePrinters(btn, loadSettings)));
   document.querySelectorAll("[data-save-setting]").forEach((form) => form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const key = form.dataset.saveSetting;
@@ -1022,16 +1314,36 @@ function bindSettingsForm() {
           service_available: data.has("service_available"), estimated_minutes: data.get("estimated_minutes") ? Number(data.get("estimated_minutes")) : null };
       } else if (key === "general") {
         const data = new FormData(form);
+        const rawLat = String(data.get("shop_latitude") ?? "").trim();
+        const rawLng = String(data.get("shop_longitude") ?? "").trim();
         value = { ...state.settings.general, max_file_bytes: Number(data.get("max_file_mb")) * 1024 * 1024,
           max_files: Number(data.get("max_files")), max_pages: Number(data.get("max_pages")), retention_days: Number(data.get("retention_days")),
-          cash_allowed: data.has("cash_allowed"), upi_id: (data.get("upi_id") ?? state.settings.general.upi_id ?? "").trim(), formats: [...new Set(data.getAll("format"))],
+          cash_allowed: data.has("cash_allowed"),
+          require_upi_reference: data.has("require_upi_reference"),
+          geofence_enabled: data.has("geofence_enabled"),
+          geofence_radius_meters: Number(data.get("geofence_radius_meters") || 100),
+          shop_latitude: rawLat ? Number(rawLat) : null,
+          shop_longitude: rawLng ? Number(rawLng) : null,
+          upi_id: (data.get("upi_id") ?? state.settings.general.upi_id ?? "").trim(),
+          formats: [...new Set(data.getAll("format"))],
           enabled_paper_sizes: data.getAll("paper"), enabled_add_ons: data.getAll("addon") };
+        if (isShopOwner()) value.upi_webhook_secret = (data.get("upi_webhook_secret") ?? "").trim();
+        else delete value.upi_webhook_secret;
       } else if (key === "printing") {
         const data = new FormData(form);
-        value = { ...state.settings.printing, mode: data.get("mode"), automatic_enabled: data.has("automatic_enabled"),
-          manual_approval: data.has("manual_approval"), approve_color: data.has("approve_color"), approve_large_jobs: data.has("approve_large_jobs"),
-          default_printer: data.get("default_printer"), color_printer: data.get("color_printer"), large_job_pages: Number(data.get("large_job_pages")),
-          max_pages_per_job: Number(data.get("max_pages_per_job")), max_copies: Number(data.get("max_copies")), retry_limit: Number(data.get("retry_limit")) };
+        const { printers: _keepPrinters, ...basePrinting } = state.settings.printing;
+        const workflowFlags = printingEditSource === "advanced"
+          ? { mode: data.get("mode"), automatic_enabled: data.has("automatic_enabled"), manual_approval: data.has("manual_approval") }
+          : presetToPrintingFlags(data.get("workflow_preset"));
+        value = { ...basePrinting, ...workflowFlags,
+          auto_select_by_driver: data.has("auto_select_by_driver"),
+          auto_retry_on_error: data.has("auto_retry_on_error"),
+          fallback_to_color_on_bw_outage: data.has("fallback_to_color_on_bw_outage"),
+          auto_complete_unattended: data.has("auto_complete_unattended"),
+          approve_color: data.has("approve_color"), approve_large_jobs: data.has("approve_large_jobs"),
+          default_printer: data.get("default_printer") || "", color_printer: data.get("color_printer") || "",
+          large_job_pages: Number(data.get("large_job_pages")), max_pages_per_job: Number(data.get("max_pages_per_job")),
+          max_copies: Number(data.get("max_copies")), retry_limit: Number(data.get("retry_limit")) };
       }
       await saveSetting(key, value);
 
@@ -1139,18 +1451,229 @@ async function downloadShopQr() {
   } catch (error) { toast(error.message, "error"); }
 }
 
+function showPrinterModal(existing = null, detected = null) {
+  const isEdit = Boolean(existing?.id);
+  const initial = existing || detected || {};
+  const role = initial.role || initial.recommended_role || (initial.color === true ? "color" : "bw");
+  const colorChecked = typeof initial.color === "boolean" ? initial.color : role !== "bw";
+  const duplexChecked = Boolean(initial.duplex);
+  const papers = Array.isArray(initial.paper_sizes) && initial.paper_sizes.length ? initial.paper_sizes.map((s) => String(s).toUpperCase()) : ["A4"];
+  const roles = [
+    ["bw", "B&W only", "Routes monochrome jobs here (e.g. Canon L3110). Color jobs never waste black-only trays."],
+    ["color", "Color only", "Dedicated to color jobs & photos (e.g. HP 540)."],
+    ["both", "Color + B&W", "Handles both color and B&W (B&W still prefers a dedicated B&W printer if available)."],
+  ];
+  showModal(
+    isEdit ? `Edit ${existing.display_name || existing.name}` : (detected ? `Configure driver: ${detected.name}` : "Add printer"),
+    `<form class="settings-form" data-printer-form>
+      <div class="field-row">
+        <label class="field"><span>System / spooler printer name</span><input name="name" maxlength="120" required value="${esc(initial.name || "")}" placeholder="e.g. Canon L3110 or HP 540"></label>
+        <label class="field"><span>Friendly label (optional)</span><input name="display_name" maxlength="120" value="${esc(initial.display_name || "")}" placeholder="e.g. Counter B&W"></label>
+      </div>
+      <div><strong>Routing role</strong>
+        <div class="role-radio-grid" role="radiogroup" aria-label="Printer routing role">${roles.map(([val, title, desc]) =>
+          `<label class="role-option ${role === val ? "selected" : ""}"><input type="radio" name="role" value="${val}" ${role === val ? "checked" : ""}><span><strong>${esc(title)}</strong><small>${esc(desc)}</small></span></label>`
+        ).join("")}</div>
+      </div>
+      <div class="field-row">
+        <label class="checkbox-line"><input type="checkbox" name="color" ${colorChecked ? "checked" : ""}> Printer driver supports color</label>
+        <label class="checkbox-line"><input type="checkbox" name="duplex" ${duplexChecked ? "checked" : ""}> Supports double-sided (duplex)</label>
+      </div>
+      <div class="field-row">
+        <label class="checkbox-line"><input type="checkbox" name="is_default" ${initial.is_default ? "checked" : ""}> Preferred default for this role</label>
+        <label class="checkbox-line"><input type="checkbox" name="enabled" ${initial.enabled !== false ? "checked" : ""}> Active in auto-routing</label>
+      </div>
+      <div class="paper-check-row"><strong>Supported paper sizes</strong>
+        <div class="option-grid">${["A4", "A3", "LEGAL", "LETTER"].map((size) => `<label class="checkbox-line"><input type="checkbox" name="paper_sizes" value="${size}" ${papers.includes(size) ? "checked" : ""}> ${size}</label>`).join("")}</div>
+      </div>
+      <label class="field"><span>Notes (optional)</span><input name="notes" maxlength="200" value="${esc(initial.notes || "")}" placeholder="e.g. A4 Tray 1 loaded with 75gsm"></label>
+      <div class="action-row"><button class="btn secondary" type="button" data-modal-close>Cancel</button><button class="btn" type="submit">${isEdit ? "Save changes" : "Save printer"}</button></div>
+    </form>`,
+  );
+  const form = document.querySelector("[data-printer-form]");
+  if (!form) return;
+  bindModeCards(form);
+  form.querySelectorAll('input[name="role"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (radio.value === "bw") form.elements.color.checked = false;
+      else if (radio.value === "color") form.elements.color.checked = true;
+    });
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const chosenPapers = data.getAll("paper_sizes");
+    const payload = {
+      name: String(data.get("name") || "").trim(),
+      display_name: String(data.get("display_name") || "").trim(),
+      role: String(data.get("role") || "bw"),
+      color: data.has("color"),
+      duplex: data.has("duplex"),
+      is_default: data.has("is_default"),
+      enabled: data.has("enabled"),
+      paper_sizes: chosenPapers.length ? chosenPapers : ["A4"],
+      notes: String(data.get("notes") || "").trim(),
+    };
+    if (!isEdit) {
+      payload.driver_name = initial.driver_name || "";
+      payload.source = detected ? "driver" : "manual";
+    }
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      if (isEdit) {
+        await api(`/api/admin/printers/${encodeURIComponent(existing.id)}`, { method: "PATCH", body: payload });
+        toast("Printer updated.", "success");
+      } else {
+        await api("/api/admin/printers", { method: "POST", body: payload });
+        toast("Printer added.", "success");
+      }
+      closeModal();
+      await loadAgents();
+    } catch (error) {
+      if (submitBtn) submitBtn.disabled = false;
+      toast(error.message, "error");
+    }
+  });
+}
+
 async function loadAgents() {
   const ctx = viewContext("agents");
-  const result = await api("/api/admin/agents");
+  const [result, printerData] = await Promise.all([api("/api/admin/agents"), api("/api/admin/printers")]);
   if (!viewCurrent(ctx)) return;
   state.agents = result.agents || [];
-  const cards = state.agents.map(renderAgentCard).join("");
+  state.printerData = printerData;
+  if (printerData?.printing) state.settings = { ...(state.settings || {}), printing: printerData.printing };
+  const canManage = ownerCan("settings.manage");
+  const configured = printerData?.printers || [];
+  const discovered = printerData?.discovered || [];
+  const unconfigured = printerData?.unconfigured || [];
+  const printing = printerData?.printing || state.settings?.printing || { automatic_enabled: false, manual_approval: true, auto_select_by_driver: true, auto_retry_on_error: true };
   const command = `python3 print_agent/agent.py pair --url ${location.origin} --name "Shop printer"`;
-  ownerContent(`<section class="surface admin-panel"><div class="admin-panel-head"><div><h2>Paired shop computers</h2><p>The agent uses outbound HTTPS polling; no public printer port is opened.</p></div><button class="btn" data-new-pairing>Generate pairing code</button></div>
-    ${state.pairing && ownerCan("settings.manage") ? `<div class="notice detail-section"><div><strong>Pairing code expires ${esc(dateTime(state.pairing.expires_at))}</strong><div class="code-box">${esc(state.pairing.code)}</div><p>Run this on the shop computer, then enter the code when prompted:</p><div class="code-box">${esc(command)}</div><button class="btn secondary small" data-copy-pair>Copy command</button></div></div>` : ""}
-    ${cards || emptyState("No Print Agent paired", "Generate a one-time code, then pair the agent from the shop computer.")}
-    <div class="content-grid equal detail-section"><div class="surface panel"><h2>Install and pair</h2><ol class="plain-list"><li>Copy this project to the Windows or Linux computer connected to the printer.</li><li>Run <code>python3 print_agent/agent.py pair --url ${esc(location.origin)} --name "Shop printer"</code>.</li><li>Run <code>python3 print_agent/agent.py test</code> and check the paper output.</li><li>Enable automatic printing only after the test and a paid sample order are verified.</li></ol><p class="micro">Windows needs Python and SumatraPDF configured through <code>SMX_SUMATRA_PATH</code>. Linux uses CUPS.</p></div>
-      <div class="surface panel"><h2>Run the worker</h2><p>After pairing, start the worker with <code>python3 print_agent/agent.py run</code>. It sends a heartbeat and checks for work every few seconds.</p><p class="micro">The worker stores its private device token locally with restrictive file permissions. Revoke any device that is lost or retired.</p><button class="btn secondary small" data-go-print-settings>Review print rules</button></div></div></section>`);
+  const cards = state.agents.map(renderAgentCard).join("");
+  const hardwareFaults = new Set(["out_of_paper", "paper_jam", "door_open", "toner_empty", "bin_full"]);
+  const printerCards = configured.map((p) => {
+    const status = p.enabled === false ? "paused" : (p.driver_status === "ready" ? "completed" : hardwareFaults.has(p.driver_status) ? "failed" : "offline");
+    const statusLabel = p.enabled === false ? "Paused" : (p.driver_status === "ready" ? "Ready" : pretty(p.driver_status));
+    const capText = `${p.color ? "Color" : "B&W"} · ${p.duplex ? "Duplex" : "Single-sided"} · ${(p.paper_sizes || ["A4"]).join(", ")}${p.agent_name ? ` · ${p.agent_name}` : ""}`;
+    return `<article class="printer-config-card ${p.enabled === false ? "is-paused" : ""}" data-printer-card="${esc(p.id)}">
+      <div class="printer-card-top">
+        <div>
+          <div class="printer-title-row"><strong>${esc(p.display_name || p.name)}</strong><span class="printer-tag ${printerRoleBadgeClass(p.role)}">${esc(printerRoleLabel(p.role))}</span>${p.is_default ? `<span class="printer-tag default-tag">Default</span>` : ""}</div>
+          ${p.display_name && p.display_name !== p.name ? `<div class="table-secondary">Queue: ${esc(p.name)}</div>` : ""}
+        </div>
+        <div class="printer-card-badges"><span class="status-badge ${esc(status)}">${esc(statusLabel)}</span></div>
+      </div>
+      <div class="printer-capabilities micro">${esc(capText)}</div>
+      ${p.driver_detail && p.driver_status !== "ready" ? `<div class="printer-route-note warning micro">${esc(p.driver_detail)}</div>` : ""}
+      ${p.driver_name ? `<div class="micro">Driver: ${esc(p.driver_name)}</div>` : ""}
+      ${p.notes ? `<div class="micro">${esc(p.notes)}</div>` : ""}
+      ${canManage ? `<div class="detail-actions">
+        <button class="btn secondary small" type="button" data-edit-printer="${esc(p.id)}">Edit</button>
+        <button class="btn subtle small" type="button" data-toggle-printer="${esc(p.id)}" data-next-enabled="${p.enabled === false ? "1" : "0"}">${p.enabled === false ? "Enable" : "Pause"}</button>
+        <button class="btn danger small" type="button" data-delete-printer="${esc(p.id)}">Remove</button>
+      </div>` : ""}
+    </article>`;
+  }).join("");
+  const unconfiguredRows = unconfigured.map((d, idx) => `<div class="discovered-driver-row">
+    <div><strong>${esc(d.name)}${d.is_default ? " (OS default)" : ""} <span class="status-badge ${d.status === "ready" ? "completed" : "offline"}">${esc(pretty(d.status))}</span></strong><span class="micro">${d.color === true ? "Color capable" : d.color === false ? "B&W driver" : "Color unknown"} · ${d.duplex ? "Duplex" : "Single-sided"} · Suggested: ${esc(printerRoleLabel(d.recommended_role || (d.color ? "color" : "bw")))}${d.driver_name ? ` · ${esc(d.driver_name)}` : ""}${d.status_detail && d.status !== "ready" ? ` · ${esc(d.status_detail)}` : ""}</span></div>
+    ${canManage ? `<button class="btn secondary small" type="button" data-import-driver="${idx}">Configure &amp; add</button>` : ""}
+  </div>`).join("");
+  ownerContent(`
+    <section class="surface admin-panel">
+      <div class="admin-panel-head">
+        <div><h2>Printers &amp; Automation</h2><p>Detect connected printers, assign B&amp;W vs Color, and keep unattended orders running even when a tray runs out of paper.</p></div>
+        <div class="detail-actions">
+          ${canManage ? `<button class="btn secondary small" type="button" data-detect-printers>Detect printers</button>` : `<button class="btn secondary small" type="button" data-refresh-printers>${icon("refresh")} Refresh</button>`}
+          ${canManage && discovered.length ? `<button class="btn secondary small" type="button" data-auto-configure>Auto-configure drivers (${discovered.length})</button>` : ""}
+          ${canManage ? `<button class="btn small" type="button" data-add-printer>Add printer</button>` : ""}
+        </div>
+      </div>
+      ${renderPrinterIssuesBanner(printerData)}
+      ${renderDetectionBanner()}
+      ${renderRoutingPreviewStrip(printerData?.routing_preview)}
+      ${canManage ? `<form class="workflow-bar" data-workflow-quick>
+        <div><strong>Quick automation mode</strong>${renderAutomationPresetCards(printing, "workflow_preset")}</div>
+        ${renderUnattendedOptions(printing)}
+        <div class="action-row"><span class="micro">Live B&amp;W / Color routing updates automatically when you add, edit, or refill a printer.</span><button class="btn secondary small" type="submit">Apply workflow</button></div>
+      </form>` : ""}
+    </section>
+    <section class="surface admin-panel detail-section">
+      <div class="admin-panel-head">
+        <div><h2>Configured shop printers</h2><p>${configured.length ? `${configured.length} printer${configured.length === 1 ? "" : "s"} saved for automatic routing.` : "Click Detect printers or Add printer above so every job picks the right tray."}</p></div>
+      </div>
+      ${printerCards ? `<div class="printer-cards-grid">${printerCards}</div>` : emptyState("No printers added yet", "Click Detect printers above to scan OS/agent drivers, or Add printer manually.")}
+    </section>
+    <section class="surface admin-panel detail-section">
+      <div class="admin-panel-head">
+        <div><h2>Connected drivers discovered</h2><p>${discovered.length ? `${discovered.length} OS printer driver${discovered.length === 1 ? "" : "s"} detected from paired agent or host spooler.` : "No live OS printer driver is visible right now."}</p></div>
+        <div class="detail-actions">
+          ${canManage ? `<button class="btn secondary small" type="button" data-detect-printers>Detect printers</button>` : ""}
+          ${canManage && unconfigured.length ? `<button class="btn small" type="button" data-auto-configure>Auto-configure all (${unconfigured.length})</button>` : ""}
+        </div>
+      </div>
+      ${unconfiguredRows ? `<div class="discovered-driver-list">${unconfiguredRows}</div>` : `<p class="micro">${discovered.length ? "Every detected driver is already configured above." : "Connect your printer via USB/network and click Detect printers above, or run the Print Agent on a separate shop PC."}</p>`}
+    </section>
+    <section class="surface admin-panel detail-section">
+      <div class="admin-panel-head"><div><h2>Paired shop computers</h2><p>The agent uses outbound HTTPS polling; no public printer port is opened.</p></div>${canManage ? `<button class="btn secondary small" data-new-pairing>Generate pairing code</button>` : ""}</div>
+      ${state.pairing && canManage ? `<div class="notice detail-section"><div><strong>Pairing code expires ${esc(dateTime(state.pairing.expires_at))}</strong><div class="code-box">${esc(state.pairing.code)}</div><p>Run this on the shop computer, then enter the code when prompted:</p><div class="code-box">${esc(command)}</div><button class="btn secondary small" data-copy-pair>Copy command</button></div></div>` : ""}
+      ${cards || emptyState("No Print Agent paired", "Generate a one-time code, then pair the agent from the shop computer.")}
+      <details class="agent-install-fold detail-section"><summary>How to connect your Windows or Linux shop PC</summary>
+        <div class="content-grid equal detail-section"><div class="surface panel"><h2>Install and pair</h2><ol class="plain-list"><li>Copy this project to the Windows or Linux computer connected to the printer.</li><li>Inspect detected drivers anytime with <code>python3 print_agent/agent.py discover</code>.</li><li>Run <code>python3 print_agent/agent.py pair --url ${esc(location.origin)} --name "Shop printer"</code>.</li><li>Run <code>python3 print_agent/agent.py test</code> and check the paper output.</li></ol><p class="micro">Windows uses Get-Printer + SumatraPDF (<code>SMX_SUMATRA_PATH</code>). Linux uses CUPS (<code>lpstat</code>/<code>lpoptions</code>). Set <code>SMX_AUTO_ENABLE_CUPS=1</code> on Linux if CUPS pauses USB queues on sleep.</p></div>
+        <div class="surface panel"><h2>Run the worker</h2><p>After pairing, start the worker with <code>python3 print_agent/agent.py run</code>. It detects out-of-paper/jams before spooling, auto-fails over to backup printers, and recovers safely.</p><p class="micro">Revoke any device that is lost or retired.</p><button class="btn secondary small" data-go-print-settings>Open full Print Settings</button></div></div>
+      </details>
+    </section>`);
+  const quickForm = document.querySelector("[data-workflow-quick]");
+  bindModeCards(quickForm);
+  quickForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = new FormData(quickForm);
+    const flags = presetToPrintingFlags(data.get("workflow_preset"));
+    const { printers: _keepPrinters, ...basePrinting } = state.settings?.printing || {};
+    const value = {
+      ...basePrinting,
+      ...flags,
+      auto_select_by_driver: data.has("auto_select_by_driver"),
+      auto_retry_on_error: data.has("auto_retry_on_error"),
+      fallback_to_color_on_bw_outage: data.has("fallback_to_color_on_bw_outage"),
+      auto_complete_unattended: data.has("auto_complete_unattended"),
+    };
+    try {
+      await api("/api/admin/settings", { method: "PUT", body: { key: "printing", value } });
+      state.settings = { ...(state.settings || {}), printing: { ...(state.settings?.printing || {}), ...value } };
+      toast("Printing workflow updated.", "success");
+      await loadAgents();
+    } catch (error) { toast(error.message, "error"); }
+  });
+  document.querySelector("[data-refresh-printers]")?.addEventListener("click", (e) => { e.currentTarget.disabled = true; void loadAgents(); });
+  document.querySelectorAll("[data-detect-printers]").forEach((btn) => btn.addEventListener("click", () => void runDetectPrinters(btn, loadAgents)));
+  document.querySelector("[data-add-printer]")?.addEventListener("click", () => showPrinterModal());
+  document.querySelectorAll("[data-edit-printer]").forEach((btn) => btn.addEventListener("click", () => {
+    const existing = configured.find((p) => p.id === btn.dataset.editPrinter);
+    if (existing) showPrinterModal(existing);
+  }));
+  document.querySelectorAll("[data-toggle-printer]").forEach((btn) => btn.addEventListener("click", async () => {
+    const enabled = btn.dataset.nextEnabled === "1";
+    try {
+      await api(`/api/admin/printers/${encodeURIComponent(btn.dataset.togglePrinter)}`, { method: "PATCH", body: { enabled } });
+      toast(enabled ? "Printer enabled." : "Printer paused.", "success");
+      await loadAgents();
+    } catch (error) { toast(error.message, "error"); }
+  }));
+  document.querySelectorAll("[data-delete-printer]").forEach((btn) => btn.addEventListener("click", async () => {
+    const existing = configured.find((p) => p.id === btn.dataset.deletePrinter);
+    if (!confirm(`Remove printer '${existing?.display_name || existing?.name || "this printer"}' from shop routing?`)) return;
+    try {
+      await api(`/api/admin/printers/${encodeURIComponent(btn.dataset.deletePrinter)}`, { method: "DELETE" });
+      toast("Printer removed.", "success");
+      await loadAgents();
+    } catch (error) { toast(error.message, "error"); }
+  }));
+  document.querySelectorAll("[data-import-driver]").forEach((btn) => btn.addEventListener("click", () => {
+    const driver = unconfigured[Number(btn.dataset.importDriver)];
+    if (driver) showPrinterModal(null, driver);
+  }));
+  document.querySelectorAll("[data-auto-configure]").forEach((btn) => btn.addEventListener("click", () => void runAutoConfigurePrinters(btn, loadAgents)));
   document.querySelector("[data-new-pairing]")?.addEventListener("click", async () => {
     try { state.pairing = { ...(await api("/api/admin/agents/pairing-code", { method: "POST", body: {} })), code: "" }; state.pairing.code = state.pairing.pairing_code; await loadAgents(); }
     catch (error) { toast(error.message, "error"); }
@@ -1168,7 +1691,7 @@ async function loadAgents() {
 }
 
 function renderAgentCard(agent) {
-  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? ", default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"}, ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
+  const printers = (agent.printers || []).length ? agent.printers.map((printer) => `<div class="printer-line"><span class="status-badge ${printer.status === "ready" ? "completed" : "offline"}">${esc(pretty(printer.status))}</span><span>${esc(printer.name)}${printer.is_default ? ", default" : ""}</span><small>${printer.color === null ? "color unknown" : printer.color ? "color" : "B&W"}, ${printer.duplex === null ? "duplex unknown" : printer.duplex ? "duplex" : "simplex"}${printer.recommended_role ? ` · ${esc(printerRoleLabel(printer.recommended_role))}` : ""}${printer.status_detail && printer.status !== "ready" ? ` · ${esc(printer.status_detail)}` : ""}</small></div>`).join("") : `<p class="micro">No printer has reported yet. Start the local agent to discover printers.</p>`;
   return `<article class="agent-card"><div class="agent-card-head"><div><strong>${esc(agent.name)}</strong><div class="table-secondary">${esc(agent.version || "Agent version unknown")}, last heartbeat ${esc(dateTime(agent.last_heartbeat_at))}</div></div>${statusBadge(agent.revoked_at ? "revoked" : agent.status)}</div>
     <div class="printer-list">${printers}</div>${agent.active_job_id ? `<p class="micro">Active job: ${esc(agent.active_job_id)}</p>` : ""}${agent.last_error ? ownerNotice(agent.last_error, "error") : ""}
     ${!agent.revoked_at ? `<div class="detail-actions"><button class="btn danger small" data-revoke-agent="${esc(agent.id)}">Revoke device</button></div>` : ""}</article>`;
@@ -1222,12 +1745,37 @@ async function loadStaff() {
 
 function showChangePassword() {
   if (!state.owner) return;
-  showModal("Account security", `${window.AccountPages.twoStepRow()}<h3>Change password</h3><p class="micro">Changing your password signs you out of all sessions, including this one.</p>
+  showModal("Account security", `${window.AccountPages.twoStepRow()}<h3>Active sessions</h3>
+    <div class="session-panel"><div data-sessions-list><p class="micro">Loading active sessions…</p></div>
+    <div class="detail-actions"><button type="button" class="btn secondary small" data-logout-all>Sign out all devices</button></div></div>
+    <h3>Change password</h3><p class="micro">Changing your password signs you out of all sessions, including this one.</p>
     <form class="settings-form" data-password-form><label class="field"><span>Current password</span><input name="current_password" type="password" autocomplete="current-password" maxlength="256" required></label>
     <label class="field"><span>New password (at least 12 characters)</span><input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
     <label class="field"><span>Confirm new password</span><input name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
     <div data-password-error role="alert"></div><div class="detail-actions"><button type="button" class="btn secondary" data-modal-close>Cancel</button><button type="submit" class="btn accent">Change password</button></div></form>`);
   window.AccountPages.bindTwoStep();
+  void api("/api/auth/sessions").then((res) => {
+    const target = document.querySelector("[data-sessions-list]");
+    if (!target) return;
+    const rows = res.sessions || [];
+    target.innerHTML = rows.length ? `<ul class="session-list">${rows.map((s) => `<li><strong>${s.current ? "This session" : `Session ${esc(s.id)}`}</strong><span class="micro">Active ${esc(dateTime(s.last_seen_at))} · Expires ${esc(dateTime(s.expires_at))}</span></li>`).join("")}</ul>` : '<p class="micro">No active sessions found.</p>';
+  }).catch(() => {
+    const target = document.querySelector("[data-sessions-list]");
+    if (target) target.innerHTML = '<p class="micro">Could not load active sessions.</p>';
+  });
+  document.querySelector("[data-logout-all]")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    try {
+      await api("/api/auth/logout-all", { method: "POST", body: {} });
+      closeModal();
+      state.selectedOrder = null;
+      renderOwnerLogin("Signed out of all devices.", true);
+    } catch (error) {
+      btn.disabled = false;
+      toast(error.message, "error");
+    }
+  });
   document.querySelector("[data-password-form]")?.addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.currentTarget, data = new FormData(form);

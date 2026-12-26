@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import gzip
+import hashlib
 import ipaddress
 import logging
 import re
@@ -13,9 +15,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from smarth_xerox import assets, config
+from smarth_xerox.cache import CACHE
+from smarth_xerox.db import close_pools
 from smarth_xerox.http_app import Application, Response, json_response
+from smarth_xerox.jobs import acquire_leader_lock, worker_loop
+from smarth_xerox.observability import METRICS, configure_logging
 from smarth_xerox.retention import cleanup_expired
-from smarth_xerox.telemetry import JsonLines, route_name
+from smarth_xerox.telemetry import route_name
 
 UPLOAD_PATH = re.compile(r"/api/public/shops/[A-Za-z0-9-]+/documents(?:/parts|/[a-f0-9-]{36}/replace)?/?")
 UPLOAD_SLOTS = threading.BoundedSemaphore(config.UPLOAD_WORKERS)
@@ -62,7 +68,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 256
 
     def __init__(self, server_address, handler_class):
         self._workers = threading.BoundedSemaphore(config.MAX_HTTP_WORKERS)
@@ -84,6 +90,10 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         try:
+            try:
+                request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             super().process_request(request, client_address)
         except BaseException:
             self._workers.release()
@@ -94,6 +104,33 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._workers.release()
+
+
+def _negotiate_encoding(headers) -> str:
+    raw = headers.get("Accept-Encoding", "") if headers else ""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    tokens = {part.split(";", 1)[0].strip().lower() for part in raw.split(",")}
+    if "br" in tokens:
+        return "br"
+    if "gzip" in tokens:
+        return "gzip"
+    return ""
+
+
+def _csp_header() -> str:
+    cdn = ""
+    raw_cdn = getattr(config, "CDN_BASE_URL", "").strip().rstrip("/")
+    if raw_cdn:
+        parsed = urlsplit(raw_cdn)
+        if parsed.scheme in ("https", "http") and parsed.netloc:
+            cdn = f" {parsed.scheme}://{parsed.netloc}"
+    return (
+        f"default-src 'self'; img-src 'self'{cdn} data: blob:; style-src 'self'{cdn}; "
+        f"script-src 'self'{cdn} https://checkout.razorpay.com; connect-src 'self' https://api.razorpay.com; "
+        "frame-src blob: https://api.razorpay.com https://checkout.razorpay.com; object-src 'none'; "
+        "base-uri 'self'; frame-ancestors 'none'; form-action 'self' https://api.razorpay.com"
+    )
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -179,7 +216,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise RequestRejected(400, "invalid_host", "The request Host header is invalid.")
         # Plain loopback health checks remain usable in production. All user-facing
         # routes use the public canonical host, even when incoming TLS terminates at a proxy.
-        health = path in ("/api/health", "/api/live") and self.command in ("GET", "HEAD")
+        health = path in ("/api/health", "/api/live", "/api/health/live", "/api/health/ready") and self.command in ("GET", "HEAD")
         if config.is_public() and not health:
             if host_origin != config.origin_tuple(config.PUBLIC_BASE_URL):
                 if config.VERCEL and self.command in ("GET", "HEAD") and path in assets.ROUTES:
@@ -191,6 +228,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         return path
 
     def _serve(self, method: str) -> None:
+        started = time.perf_counter()
+        route = getattr(self, "path", "/")
         try:
             route = self._validate_target()
             length = self._body_length(method, route)
@@ -202,15 +241,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if headers["ETag"] in self.headers.get("If-None-Match", ""):
                     response = Response(304, b"", content_type, headers)
                 else:
-                    content, encoding = assets.compress(content, content_type, self.headers.get("Accept-Encoding", ""))
+                    encoding = {}
+                    if method != "HEAD":
+                        content, encoding = assets.compress(content, content_type, self.headers.get("Accept-Encoding", ""))
                     response = Response(200, content, content_type, {**headers, **encoding})
-            elif method == "HEAD" and route not in ("/api/health", "/api/live"):
+            elif method == "HEAD" and route not in ("/api/health", "/api/live", "/api/health/live", "/api/health/ready"):
                 # Do not turn a HEAD into a potentially state-changing agent GET.
                 response = json_response(405, {"error": {"code": "method_not_allowed", "message": "HEAD is not supported for this route."}})
             else:
                 response = self._dispatch("GET" if method == "HEAD" else method, length)
                 # Sign-in answers carry secrets, whose length compression could reveal.
-                if response.status == 200 and not route.startswith("/api/auth/"):
+                if (response.status == 200 and method != "HEAD" and not route.startswith("/api/auth/")
+                        and "Content-Range" not in response.headers and "Content-Encoding" not in response.headers):
                     response.body, encoding = assets.compress(response.body, response.content_type,
                                                               self.headers.get("Accept-Encoding", ""), fast=True)
                     response.headers = {**response.headers, **encoding}
@@ -220,6 +262,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
             response = json_response(503, {"error": {"code": "service_unavailable", "message": "The service is temporarily unavailable."}})
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        METRICS.observe_request(method, route_name(route), response.status, elapsed_ms)
         self._send(response)
 
     def do_HEAD(self) -> None:
@@ -262,30 +306,33 @@ class RequestHandler(BaseHTTPRequestHandler):
             return json_response(400, {"error": {"code": "incomplete_body", "message": "The request body is incomplete."}})
         if application is None:
             return json_response(503, {"error": {"code": "not_ready", "message": "The application is starting."}})
+        if not self.headers.get("X-Request-Id"):
+            self.headers["X-Request-Id"] = self.request_id
         return application.handle(method, self.path, self.headers, body, request_client_ip(self.client_address[0], self.headers))
 
     def _send(self, response) -> None:
         try:
+            body = response.body
+            headers = dict(response.headers)
             self.send_response(response.status)
             self.send_header("Content-Type", response.content_type)
-            self.send_header("Content-Length", str(len(response.body)))
+            if response.status != 304:
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; "
-                             "script-src 'self' https://checkout.razorpay.com; connect-src 'self' https://api.razorpay.com; "
-                             "frame-src blob: https://api.razorpay.com https://checkout.razorpay.com; object-src 'none'; "
-                             "base-uri 'self'; frame-ancestors 'none'; form-action 'self' https://api.razorpay.com")
+            self.send_header("Content-Security-Policy", _csp_header())
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-            self.send_header("X-Request-ID", self.request_id)
-            self.send_header("Cache-Control", response.headers.get("Cache-Control", "no-store"))
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+            self.send_header("X-Request-ID", headers.get("X-Request-Id", self.request_id))
+            self.send_header("Cache-Control", headers.get("Cache-Control", "no-store"))
             if config.ENV.lower() == "trial":
                 self.send_header("X-Robots-Tag", "noindex")
             if config.SECURE_COOKIES:
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
-            for key, value in response.headers.items():
-                if key.lower() in ("cache-control", "cross-origin-resource-policy", "content-length", "content-type"):
+            for key, value in headers.items():
+                if key.lower() in ("cache-control", "cross-origin-resource-policy", "content-length", "content-type", "x-request-id"):
                     continue
                 if isinstance(value, list):
                     for item in value:
@@ -295,8 +342,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.close_connection = True
             self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(response.body)
+            if self.command != "HEAD" and response.status != 304:
+                self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             LOGGER.debug("request_id=%s connection ended before response", self.request_id)
 
@@ -309,33 +356,42 @@ class RequestRejected(Exception):
 
 def main() -> None:
     global application
-    output = logging.StreamHandler()
-    output.setFormatter(JsonLines())
-    logging.basicConfig(level=logging.INFO, handlers=[output])
+    configure_logging()
     config.validate_runtime()
     from smarth_xerox.legal import validate_legal_launch
     validate_legal_launch()
     application = Application()
-    if not config.VERCEL:  # There, a daily visit to /api/maintenance does this.
+    if not config.VERCEL and acquire_leader_lock("retention_cleanup_boot", ttl_seconds=300):
         cleanup_expired()
     stop_cleanup = threading.Event()
+    stop_worker = threading.Event()
 
     def cleanup_loop() -> None:
         while not stop_cleanup.wait(24 * 60 * 60):
             try:
-                cleanup_expired()
+                if acquire_leader_lock("retention_cleanup_daily", ttl_seconds=3600):
+                    cleanup_expired()
             except Exception as error:
                 logging.getLogger("copera.retention").error("Scheduled cleanup failed (%s)", type(error).__name__)
 
     threading.Thread(target=cleanup_loop, daemon=True, name="copera-retention").start()
+    worker_thread = None
+    if getattr(config, "INLINE_WORKER", True):
+        worker_thread = threading.Thread(
+            target=worker_loop, args=(stop_worker,), daemon=True, name="bluequire-worker"
+        )
+        worker_thread.start()
     server = BoundedHTTPServer((config.HOST, config.PORT), RequestHandler)
     stopping = threading.Event()
 
     def stop_server(signum, _frame):
         if not stopping.is_set():
             stopping.set()
+            if application is not None:
+                application.is_draining = True
             stop_cleanup.set()
-            LOGGER.info("Graceful shutdown requested")
+            stop_worker.set()
+            LOGGER.info("Graceful shutdown requested (signal=%s)", signum)
             # Calling shutdown from the serve_forever thread would deadlock.
             threading.Thread(target=server.shutdown, daemon=True, name="copera-shutdown").start()
 
@@ -346,7 +402,12 @@ def main() -> None:
         server.serve_forever(poll_interval=0.5)
     finally:
         stop_cleanup.set()
+        stop_worker.set()
+        if worker_thread is not None:
+            worker_thread.join(timeout=5.0)
         server.server_close()
+        close_pools()
+        CACHE.close()
 
 
 if __name__ == "__main__":

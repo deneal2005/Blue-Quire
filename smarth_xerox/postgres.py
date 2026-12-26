@@ -23,6 +23,19 @@ from psycopg.pq import TransactionStatus
 _WRITE_LOCK = 7_310_001
 _WAIT = "10s"
 _MAX_IDLE = 8
+_WRITE_EPOCH = 0
+_WRITE_EPOCH_LOCK = threading.Lock()
+
+
+def _bump_write_epoch() -> None:
+    global _WRITE_EPOCH
+    with _WRITE_EPOCH_LOCK:
+        _WRITE_EPOCH += 1
+
+
+def write_epoch() -> int:
+    with _WRITE_EPOCH_LOCK:
+        return _WRITE_EPOCH
 
 
 class _BoolAsInteger(Dumper):
@@ -115,6 +128,8 @@ def _translated(error: psycopg.Error) -> Exception:
 
 
 class Connection:
+    _is_postgres = True
+
     def __init__(self, raw, release):
         self._raw, self._release = raw, release
 
@@ -123,6 +138,9 @@ class Connection:
         return self._raw.info.transaction_status != TransactionStatus.IDLE
 
     def execute(self, sql, parameters=()):
+        verb = sql.lstrip()[:7].upper()
+        if verb.startswith(("INSERT", "UPDATE", "DELETE", "ALTER ", "CREATE", "DROP ")):
+            _bump_write_epoch()
         try:
             if sql == "BEGIN IMMEDIATE":
                 self._raw.execute(f"BEGIN; SET LOCAL lock_timeout = '{_WAIT}'; SELECT pg_advisory_xact_lock({_WRITE_LOCK})")
@@ -136,6 +154,7 @@ class Connection:
             raise _translated(error) from error
 
     def raw(self, sql):
+        _bump_write_epoch()
         try:
             self._raw.execute(sql)
         except psycopg.Error as error:
@@ -167,12 +186,19 @@ class Connection:
 
 
 class Pool:
-    """Reuse a few connections. Opening one costs several network round trips."""
+    """Bounded thread-safe PostgreSQL connection pool with health checks and metrics."""
 
-    def __init__(self, url: str, **options):
+    def __init__(self, url: str, *, max_size: int | None = None, max_idle: int | None = None,
+                 wait_timeout: float = 10.0, **options):
+        from . import config
         self._url, self._options = url, options
+        self._max_size = max(1, max_size if max_size is not None else getattr(config, "DB_POOL_MAX", 24))
+        self._max_idle = max(1, min(self._max_size, max_idle if max_idle is not None else getattr(config, "DB_POOL_IDLE", _MAX_IDLE)))
+        self._wait_timeout = wait_timeout
+        self._statement_timeout_ms = getattr(config, "DB_STATEMENT_TIMEOUT_MS", 15000)
         self._idle: list[tuple[float, psycopg.Connection]] = []
-        self._lock = threading.Lock()
+        self._active = 0
+        self._cond = threading.Condition()
 
     def _open(self):
         raw = psycopg.connect(self._url, autocommit=True, prepare_threshold=None, connect_timeout=10,
@@ -180,24 +206,43 @@ class Pool:
         raw.adapters.register_dumper(bool, _BoolAsInteger)
         raw.adapters.register_loader("bool", _BooleanLoader)
         raw.adapters.register_loader("numeric", _NumericLoader)
+        try:
+            raw.execute(f"SET statement_timeout = {int(self._statement_timeout_ms)}")
+        except psycopg.Error:
+            pass
         return raw
 
     def _give_back(self, raw):
+        keep = False
         try:
             if raw.info.transaction_status != TransactionStatus.IDLE:
                 raw.execute("ROLLBACK")
+            keep = True
         except psycopg.Error:
-            raw.close()
-            return
-        with self._lock:
-            if len(self._idle) < _MAX_IDLE:
+            pass
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            if keep and len(self._idle) < self._max_idle:
                 self._idle.append((time.monotonic(), raw))
-                return
-        raw.close()
+                raw = None
+            self._cond.notify()
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
 
     def connect(self) -> Connection:
+        deadline = time.monotonic() + self._wait_timeout
+        with self._cond:
+            while self._active >= self._max_size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise sqlite3.OperationalError("database connection pool exhausted")
+                self._cond.wait(remaining)
+            self._active += 1
         while True:
-            with self._lock:
+            with self._cond:
                 since, raw = self._idle.pop() if self._idle else (0.0, None)
             if raw is None:
                 break
@@ -207,14 +252,27 @@ class Pool:
                 raw.execute("SELECT 1")
                 return Connection(raw, self._give_back)
             except psycopg.Error:
-                raw.close()
+                try:
+                    raw.close()
+                except Exception:
+                    pass
         try:
             return Connection(self._open(), self._give_back)
         except psycopg.Error as error:
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._cond.notify()
             raise sqlite3.OperationalError("database unavailable") from error
 
+    def stats(self) -> dict[str, int]:
+        with self._cond:
+            return {"backend": "postgres", "active": self._active, "idle": len(self._idle), "max_size": self._max_size}
+
     def close(self):
-        with self._lock:
+        with self._cond:
             idle, self._idle = self._idle, []
         for _, raw in idle:
-            raw.close()
+            try:
+                raw.close()
+            except Exception:
+                pass
